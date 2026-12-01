@@ -198,20 +198,24 @@ pub(super) fn parse(
                 members.push(i);
             }
         }
-        if members.is_empty()
-            && matches!(&b.outbounds[p.index].kind, OutboundKind::Group(g) if g.kind == GroupKind::Smart)
-        {
-            return Err(ConfigError(format!(
-                "smart group {} has no usable members",
-                p.name
-            )));
-        }
         if members.is_empty() {
-            b.warn(format!(
-                "group `{}` has no usable members and behaves as DIRECT",
-                p.name
-            ));
-            members.push(direct);
+            let reject_when_empty = matches!(
+                &b.outbounds[p.index].kind,
+                OutboundKind::Group(g) if matches!(g.kind, GroupKind::Smart | GroupKind::UrlTest { .. })
+            );
+            if reject_when_empty {
+                b.warn(format!(
+                    "group `{}` has no usable members and behaves as REJECT",
+                    p.name
+                ));
+                members.push(reject);
+            } else {
+                b.warn(format!(
+                    "group `{}` has no usable members and behaves as DIRECT",
+                    p.name
+                ));
+                members.push(direct);
+            }
         }
         if let OutboundKind::Group(g) = &mut b.outbounds[p.index].kind {
             g.members = members;
@@ -255,6 +259,7 @@ pub(super) fn parse(
                         g.smart.server_strategy,
                         crate::ServerStrategy::V4Only | crate::ServerStrategy::V6Only
                     ))
+                    && !matches!(member.kind, OutboundKind::Reject)
                     && !crate::smart_family_capable(&member.kind, member.dialer.is_some())
                 {
                     return Err(ConfigError(format!(

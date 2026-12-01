@@ -499,10 +499,42 @@ mod tests {
     }
     #[test]
     fn smart_empty_group_never_falls_back_to_direct() {
-        assert!(crate::parse_config(
-            "proxy-groups: [{name: Smart, type: smart, proxies: []}]\nrules: [MATCH,Smart]"
+        let cfg = crate::parse_config(
+            "proxy-groups: [{name: Smart, type: smart, proxies: []}]\nrules: [MATCH,Smart]",
         )
-        .is_err());
+        .unwrap();
+        let idx = cfg.outbound_index("Smart").unwrap();
+        let OutboundKind::Group(g) = &cfg.outbounds[idx].kind else {
+            panic!();
+        };
+        let members: Vec<&str> = g
+            .members
+            .iter()
+            .map(|&i| cfg.outbounds[i].name.as_str())
+            .collect();
+        assert_eq!(members, ["REJECT"]);
+        assert!(cfg
+            .warnings
+            .iter()
+            .any(|w| w == "group `Smart` has no usable members and behaves as REJECT"));
+
+        // 即使启用了严格地址族控制，空 smart 组也按 REJECT 处理，不导致启动失败。
+        let strict_empty = crate::parse_config(
+            "proxy-groups: [{name: SmartStrict, type: smart, proxies: [], smart: {server-ip: ipv6_only, require-family-control: true}}]\nrules: [MATCH,SmartStrict]",
+        )
+        .unwrap();
+        let idx = strict_empty.outbound_index("SmartStrict").unwrap();
+        let OutboundKind::Group(g) = &strict_empty.outbounds[idx].kind else {
+            panic!();
+        };
+        assert_eq!(
+            g.members
+                .iter()
+                .map(|&i| strict_empty.outbounds[i].name.as_str())
+                .collect::<Vec<_>>(),
+            ["REJECT"]
+        );
+
         assert!(crate::parse_config("proxy-groups: [{name: Smart, type: smart, proxies: [DIRECT], smart: {server-ip: ipv6_only}}]").is_err());
     }
 }

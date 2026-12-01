@@ -985,6 +985,10 @@ pub fn build(
     let mut candidates = Vec::new();
     for (&index, outbound) in group.members.iter().zip(members) {
         let spec = &config.outbounds[index];
+        // REJECT 不作为可调度候选，避免进入 smart_usage / smart_explain。
+        if matches!(spec.kind, oryn_config::OutboundKind::Reject) {
+            continue;
+        }
         let node = identity(index, config);
         let factor = group.smart.factor(outbound.tag());
         let precise = oryn_config::smart_family_capable(&spec.kind, spec.dialer.is_some());
@@ -2700,6 +2704,88 @@ rules: ['MATCH,Auto']",
             network: Network::Tcp,
         };
         assert_eq!(smart.pick(&meta).unwrap().tag(), "zz");
+    }
+
+    #[tokio::test]
+    async fn empty_smart_and_url_test_groups_resolve_to_reject() {
+        let cfg = oryn_config::parse_config(
+            r#"
+proxies:
+  - {name: HK, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: Softbank, type: smart, include-all: true, filter: "Softbank"}
+  - {name: AutoJP, type: url-test, include-all: true, filter: "JP"}
+  - {name: Manual, type: select, include-all: true, filter: "None"}
+  - {name: FallbackEmpty, type: fallback, include-all: true, filter: "None"}
+  - {name: LbEmpty, type: load-balance, include-all: true, filter: "None"}
+rules:
+  - MATCH,Softbank
+"#,
+        )
+        .unwrap();
+        let ctx = crate::BuildContext {
+            proxy_resolver: Arc::new(LocalDns),
+            direct_resolver: Arc::new(LocalDns),
+            health: Arc::new(crate::HealthStore::default()),
+            selections: HashMap::new(),
+            mieru_sessions: 64,
+        };
+        let outbounds = crate::build_outbounds(&cfg, &ctx);
+        let find = |tag: &str| outbounds.iter().find(|o| o.tag() == tag).unwrap().clone();
+        let target = TargetAddr::Domain("example.com".into(), 443);
+
+        for name in ["Softbank", "AutoJP"] {
+            let group = find(name);
+            for network in [Network::Tcp, Network::Udp] {
+                let resolved = crate::resolve(
+                    &group,
+                    &PickMeta {
+                        source: None,
+                        target: &target,
+                        network,
+                    },
+                )
+                .expect("empty smart/url-test should resolve to REJECT");
+                assert!(resolved.leaf.is_reject(), "{name} ({network:?})");
+                assert_eq!(resolved.chain, [name, "REJECT"]);
+            }
+            assert_eq!(
+                group.connect_tcp(&target).await.err().unwrap().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+            assert_eq!(
+                group.bind_udp(&target).await.err().unwrap().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+        }
+
+        let smart_group = find("Softbank");
+        let g = smart_group.as_group().unwrap();
+        assert_eq!(g.smart_usage().unwrap()["nodes"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            g.smart_explain(&target, Network::Tcp).unwrap()["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        g.smart_probe(0).await;
+
+        // select / fallback / load-balance 仍保持退回 DIRECT。
+        for name in ["Manual", "FallbackEmpty", "LbEmpty"] {
+            let group = find(name);
+            let resolved = crate::resolve(
+                &group,
+                &PickMeta {
+                    source: None,
+                    target: &target,
+                    network: Network::Tcp,
+                },
+            )
+            .unwrap();
+            assert_eq!(resolved.leaf.kind(), "direct", "{name}");
+            assert_eq!(resolved.chain, [name, "DIRECT"]);
+        }
     }
 }
 

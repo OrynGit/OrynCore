@@ -2080,10 +2080,14 @@ proxy-providers:
 proxy-groups:
   - {name: G, type: url-test, use: [sub, local]}
 "#;
-    // 没有缓存：集合为空，组退回 DIRECT
+    // 没有缓存：集合为空，url-test 组退回 REJECT
     let empty = parse_config(text).unwrap();
     assert!(!empty.proxy_providers[0].loaded);
-    assert_eq!(members_of(&empty, "G"), ["DIRECT"]);
+    assert_eq!(members_of(&empty, "G"), ["REJECT"]);
+    assert!(empty
+        .warnings
+        .iter()
+        .any(|w| w == "group `G` has no usable members and behaves as REJECT"));
 
     let load = |path: &str| -> Option<String> {
         if path == "providers/local.yaml" {

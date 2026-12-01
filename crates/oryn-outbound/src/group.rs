@@ -348,6 +348,13 @@ impl GroupOutbound {
             return None;
         }
         if self.kind == GroupKind::Smart {
+            if let Some(reject) = self
+                .members
+                .first()
+                .filter(|_| self.members.iter().all(|m| m.is_reject()))
+            {
+                return Some(reject.clone());
+            }
             return self.smart.as_ref().and_then(|smart| smart.pick(meta));
         }
         let i = match self.kind {
@@ -414,10 +421,7 @@ impl GroupOutbound {
     }
 
     pub fn status(&self) -> GroupStatus {
-        let now = match self.kind {
-            GroupKind::LoadBalance(_) | GroupKind::Smart => None,
-            _ => Some(self.members[self.current_index()].tag().to_string()),
-        };
+        let now = self.current_member_name();
         GroupStatus {
             name: self.name.clone(),
             kind: self.kind.type_name(),
