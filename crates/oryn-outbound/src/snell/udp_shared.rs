@@ -198,7 +198,10 @@ async fn read_loop(
     mut inbuf: BytesMut,
     mut queue: VecDeque<Vec<u8>>,
 ) {
-    let v4 = matches!(cfg.spec.version, 4 | 5);
+    let v4 = matches!(
+        cfg.spec.version,
+        oryn_config::SnellVersion::V4 | oryn_config::SnellVersion::V5
+    );
     let mut tick = tokio::time::interval(IDLE_CHECK);
     tick.tick().await;
     let mut tmp = vec![0u8; READ_CHUNK];
@@ -309,7 +312,7 @@ mod tests {
     use super::super::{Config, Frame, SnellOutbound};
     use super::*;
     use crate::{Dialer, Outbound, Resolver};
-    use oryn_config::{SnellMode, SnellSpec};
+    use oryn_config::{SnellMode, SnellSpec, SnellVersion};
     use std::future::Future;
     use std::net::IpAddr;
     use std::sync::atomic::AtomicUsize;
@@ -320,9 +323,11 @@ mod tests {
         SnellSpec {
             server: TargetAddr::Domain("snell.test".into(), 443),
             psk: "test-psk-0123456789".into(),
-            version: 4,
+            version: SnellVersion::V4,
             obfs: None,
             mode: SnellMode::Default,
+            userkey: None,
+            client_fingerprint: "chrome".into(),
             reuse: false,
             udp: true,
         }
@@ -427,7 +432,14 @@ mod tests {
             close_after_handshake: AtomicBool::new(false),
             mapped_replies: AtomicBool::new(false),
         });
-        let out = SnellOutbound::new("S".into(), spec(), dialer.clone(), Arc::new(FakeResolver));
+        let out = SnellOutbound::new(
+            "S".into(),
+            spec(),
+            dialer.clone(),
+            Arc::new(FakeResolver),
+            Arc::new(FakeResolver),
+            Arc::new(oryn_udp::UdpFactory),
+        );
         (out, dialer)
     }
 

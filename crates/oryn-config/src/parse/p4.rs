@@ -162,9 +162,10 @@ fn naive(p: &Yaml, name: &str, b: &mut Builder) -> Result<OutboundKind, ConfigEr
     }))
 }
 
-/// mihomo 的 Snell 写法：`psk`、`version`、`obfs-opts`（`mode: http / tls`、`host`）、`reuse`、`udp`；
-/// Oryn 扩展 `version: 6` 与 v6 的 `mode`（default / unshaped / unsafe-raw，与 sing-box 相同）。
-/// 与 mihomo 一样，版本缺省为 1、5 按 4 处理；v1–v3 没有可用的对端，节点被忽略。
+/// mihomo 的 Snell 写法：`psk`、`version`（4 / 5 / 6）、`obfs-opts`（v4/v5：`http` / `tls` / `shadow-tls`）、
+/// `reuse`、`udp`、`client-fingerprint`（可选，默认 `chrome`）；
+/// v6 支持 `mode`（default / unshaped / unsafe-raw）与 `userkey`（ClientID，v6 专属）。
+/// 与 mihomo 一样，版本缺省为 1；v1–v3 没有可用的对端，节点被忽略。
 fn snell(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, ConfigError> {
     let version = match get(p, "version") {
         None => 1,
@@ -177,8 +178,9 @@ fn snell(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, 
             ));
             return Ok(None);
         }
-        4 | 5 => version as u8,
-        6 => 6,
+        4 => SnellVersion::V4,
+        5 => SnellVersion::V5,
+        6 => SnellVersion::V6,
         _ => return Err(error(name, "invalid snell version")),
     };
     let server = server(p, name)?;
@@ -188,6 +190,26 @@ fn snell(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, 
     if psk.len() > 1024 {
         return Err(error(name, "snell psk is too long"));
     }
+    let client_fingerprint = str_of(p, "client-fingerprint")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "chrome".into());
+    if !CLIENT_FINGERPRINTS.contains(&client_fingerprint.as_str()) {
+        return Err(error(name, "unsupported client-fingerprint"));
+    }
+    let userkey = match str_of(p, "userkey").filter(|s| !s.is_empty()) {
+        Some(key) if key.len() > 255 => {
+            return Err(error(name, "snell userkey is too long"));
+        }
+        Some(key) if version == SnellVersion::V6 => Some(key),
+        Some(_) => {
+            b.warn(format!(
+                "proxy {name}: ignored userkey; it only applies to snell v6"
+            ));
+            None
+        }
+        None => None,
+    };
     let mut obfs = None;
     if let Some(opts) = get(p, "obfs-opts") {
         let mode = str_of(opts, "mode")
@@ -196,13 +218,52 @@ fn snell(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, 
         let host = str_of(opts, "host").unwrap_or_default();
         match mode.as_str() {
             "" | "none" => {}
-            "http" | "tls" if matches!(version, 4 | 5) => {
-                obfs = Some(ObfsSpec {
+            "http" | "tls" if matches!(version, SnellVersion::V4 | SnellVersion::V5) => {
+                if host.len() > 253 || host.bytes().any(|c| c <= 32 || c == 127) {
+                    return Err(error(name, "invalid obfs host"));
+                }
+                obfs = Some(SnellObfs::Simple(ObfsSpec {
                     tls: mode == "tls",
                     host,
-                })
+                }))
             }
-            "http" | "tls" => b.warn(format!(
+            "shadow-tls" if matches!(version, SnellVersion::V4 | SnellVersion::V5) => {
+                let st_version = match get(opts, "version") {
+                    None => 2,
+                    Some(_) => int_of(opts, "version").unwrap_or(0),
+                };
+                if !(1..=3).contains(&st_version) {
+                    return Err(error(name, "ShadowTLS version must be 1, 2 or 3"));
+                }
+                let st_host = str_of(opts, "host")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| error(name, "ShadowTLS requires host"))?;
+                let password = if st_version == 1 {
+                    password_value(opts).unwrap_or_default()
+                } else {
+                    password_value(opts)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| error(name, "missing password"))?
+                };
+                let alpn = crate::yaml::list_of(opts, "alpn");
+                if st_host.len() > 253
+                    || alpn.len() > 16
+                    || alpn.iter().any(|s| s.len() > 255)
+                {
+                    return Err(error(name, "invalid ShadowTLS host or ALPN"));
+                }
+                obfs = Some(SnellObfs::ShadowTls(ShadowTlsSpec {
+                    version: st_version as u8,
+                    host: st_host,
+                    password,
+                    alpn,
+                    skip_cert_verify: bool_of(opts, "skip-cert-verify")
+                        .or_else(|| bool_of(p, "skip-cert-verify"))
+                        .unwrap_or(false),
+                    client_fingerprint: Some(client_fingerprint.clone()),
+                }));
+            }
+            "http" | "tls" | "shadow-tls" => b.warn(format!(
                 "proxy {name}: ignored obfs-opts; snell v6 has no obfs"
             )),
             _ => {
@@ -223,14 +284,9 @@ fn snell(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, 
         "unsafe-raw" => SnellMode::UnsafeRaw,
         _ => return Err(error(name, "invalid snell mode")),
     };
-    if matches!(version, 4 | 5) && get(p, "mode").is_some() {
+    if matches!(version, SnellVersion::V4 | SnellVersion::V5) && get(p, "mode").is_some() {
         b.warn(format!(
             "proxy {name}: ignored mode; it only applies to snell v6"
-        ));
-    }
-    if str_of(p, "client-fingerprint").is_some() {
-        b.warn(format!(
-            "proxy {name}: ignored unsupported client-fingerprint"
         ));
     }
     Ok(Some(OutboundKind::Snell(SnellSpec {
@@ -239,6 +295,8 @@ fn snell(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, 
         version,
         obfs,
         mode,
+        userkey,
+        client_fingerprint,
         // 缺省开启连接复用（与 mihomo 的缺省 false 不同）：复用省掉每个请求的 TCP 握手，
         // 并且不会因测速等并发场景一次新建几十条连接而触发云服务器按新建连接速率的限速。
         reuse: bool_of(p, "reuse").unwrap_or(true),

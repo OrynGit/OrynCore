@@ -320,6 +320,8 @@ pub struct ShadowTlsSpec {
     /// v1 没有密码。
     pub password: String,
     pub alpn: Vec<String>,
+    /// 可选浏览器 ClientHello 指纹（如 `chrome`）。
+    pub client_fingerprint: Option<String>,
 }
 
 /// simple-obfs：在 TCP 上伪装成 HTTP 或 TLS 握手。
@@ -563,6 +565,34 @@ pub struct MieruSpec {
     pub traffic_pattern: crate::MieruTrafficPattern,
 }
 
+/// Snell 协议版本：v4、v5 与 v6 明确区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnellVersion {
+    /// v4 记录层，常规 TCP / UDP-over-TCP，无 QUIC Proxy Mode。
+    V4,
+    /// v4 兼容记录层，并启用 v5 专属 QUIC Proxy Mode（UDP-over-UDP）。
+    V5,
+    /// v6 记录层，支持流量画像模式与 v6 专属 `userkey`（ClientID），无 obfs。
+    V6,
+}
+
+impl SnellVersion {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::V4 => 4,
+            Self::V5 => 5,
+            Self::V6 => 6,
+        }
+    }
+}
+
+/// Snell v4 / v5 的混淆层配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnellObfs {
+    Simple(ObfsSpec),
+    ShadowTls(ShadowTlsSpec),
+}
+
 /// Snell v6 的记录模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnellMode {
@@ -578,12 +608,15 @@ pub enum SnellMode {
 pub struct SnellSpec {
     pub server: TargetAddr,
     pub psk: String,
-    /// 4、5 或 6。v5 使用 v4 兼容记录层，但保留声明版本供 v5 专用能力判断。
-    pub version: u8,
-    /// v4 的 `obfs-opts`（simple-obfs 的 http / tls）。
-    pub obfs: Option<ObfsSpec>,
+    pub version: SnellVersion,
+    /// v4 / v5 的 `obfs-opts`（simple-obfs http / tls 或 shadow-tls）。v6 无 obfs。
+    pub obfs: Option<SnellObfs>,
     /// v6 的 `mode`。
     pub mode: SnellMode,
+    /// v6 专属：Snell 客户端标识（ClientID，最多 255 字节），随连接发送。
+    pub userkey: Option<String>,
+    /// 可选客户端指纹，默认 `chrome`（用于 shadow-tls 等 TLS 混淆层）。
+    pub client_fingerprint: String,
     pub reuse: bool,
     pub udp: bool,
 }

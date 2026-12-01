@@ -1,19 +1,20 @@
-//! Snell 出站：v4（兼容 Surge 的 v4 / v5 服务端）与 v6（default / unshaped / unsafe-raw 三种模式）。
+//! Snell 出站：v4、v5（v4 兼容记录层 + 独立 QUIC Proxy Mode）与 v6（default / unshaped / unsafe-raw 及 v6 专属 userkey）。
 //!
-//! 移植自 sagernet/sing-snell（commit 20f2eaec77c328b7eb7e937fa9c894ee9c8a0057）的客户端部分：
+//! 基础客户端记录层与请求格式移植自 sagernet/sing-snell（commit 20f2eaec77c328b7eb7e937fa9c894ee9c8a0057 / bc5a12ac736f）的客户端部分：
 //! snell.go、crypto.go、request.go、address.go、internal/reuse/reuse.go、snellv4/{client,packet,reuse}.go、
 //! snellv6/{client,packet,reuse,handshake}.go。
 //! Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //!
-//! v4 的 `obfs-opts`（http / tls）就是 simple-obfs 的线格式，与 mihomo 一样复用 `oryn-transport` 的实现。
-//! v1–v3 没有可用的独立对端（官方 snell-server 闭源），不实现。
+//! v4 / v5 的 `obfs-opts` 支持 simple-obfs（http / tls，复用 `oryn-transport`）与 shadow-tls（复用 `oryn-tls` 并接入 `client-fingerprint`）。
+//! v5 QUIC Proxy Mode 实现在 `v5.rs`；v1–v3 没有可用的独立对端（官方 snell-server 闭源），不实现。
 //!
-//! 请求：版本 1、命令（TCP 5 / UDP 6）、客户端 ID 长度与内容、TCP 目标（长度前缀主机名 + 端口）。
+//! 请求：版本 1、命令（TCP 5 / UDP 6）、客户端 ID 长度与内容（v6 可选 `userkey`）、TCP 目标（长度前缀主机名 + 端口）。
 //! 回复是对端第一条记录的首字节：0 隧道（其后即数据）、2 错误（错误码 + 消息）。
 //! 半关闭写一个零长记录；`reuse` 时双方都收到零长记录后，这条 TCP 回到连接池给下一个请求用。
 mod udp_shared;
 mod v4;
+mod v5;
 mod v6;
 
 use std::collections::VecDeque;
@@ -25,7 +26,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::BytesMut;
-use oryn_config::{SnellMode, SnellSpec, TargetAddr};
+use oryn_config::{SnellMode, SnellObfs, SnellSpec, SnellVersion, TargetAddr};
+use oryn_udp::DatagramFactory;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
@@ -38,7 +40,7 @@ pub(super) const TAG: usize = 16;
 pub(super) const HEADER_CIPHER: usize = HEADER_PLAIN + TAG;
 pub(super) const SALT: usize = 16;
 
-const REQUEST_VERSION: u8 = 0x01;
+pub(super) const REQUEST_VERSION: u8 = 0x01;
 const COMMAND_CONNECT_V2: u8 = 0x05;
 const COMMAND_UDP: u8 = 0x06;
 const REPLY_TUNNEL: u8 = 0x00;
@@ -233,29 +235,45 @@ impl Config {
 
     fn new_tx(&self) -> io::Result<Tx> {
         Ok(match (self.spec.version, self.spec.mode) {
-            (4 | 5, _) => Tx::V4(v4::Writer::new(self.psk())?),
-            (_, SnellMode::Default) => Tx::Shaped(v6::ShapedWriter::new(
+            (SnellVersion::V4 | SnellVersion::V5, _) => Tx::V4(v4::Writer::new(self.psk())?),
+            (SnellVersion::V6, SnellMode::Default) => Tx::Shaped(v6::ShapedWriter::new(
                 self.profile.clone().unwrap(),
                 self.psk(),
             )?),
-            (_, SnellMode::Unshaped) => Tx::Unshaped(v6::UnshapedWriter::new(self.psk())?),
-            (_, SnellMode::UnsafeRaw) => Tx::Raw,
+            (SnellVersion::V6, SnellMode::Unshaped) => {
+                Tx::Unshaped(v6::UnshapedWriter::new(self.psk())?)
+            }
+            (SnellVersion::V6, SnellMode::UnsafeRaw) => Tx::Raw,
         })
     }
 
     fn new_rx(&self) -> Rx {
         match (self.spec.version, self.spec.mode) {
-            (4 | 5, _) => Rx::V4(v4::Reader::new()),
-            (_, SnellMode::Default) => {
+            (SnellVersion::V4 | SnellVersion::V5, _) => Rx::V4(v4::Reader::new()),
+            (SnellVersion::V6, SnellMode::Default) => {
                 Rx::Shaped(v6::ShapedReader::new(self.profile.clone().unwrap()))
             }
-            (_, SnellMode::Unshaped) => Rx::Unshaped(v6::UnshapedReader::new()),
-            (_, SnellMode::UnsafeRaw) => Rx::Raw,
+            (SnellVersion::V6, SnellMode::Unshaped) => Rx::Unshaped(v6::UnshapedReader::new()),
+            (SnellVersion::V6, SnellMode::UnsafeRaw) => Rx::Raw,
         }
     }
 
     fn request(&self, command: u8, target: Option<&TargetAddr>) -> io::Result<Vec<u8>> {
-        let mut out = vec![REQUEST_VERSION, command, 0];
+        let client_id = match (self.spec.version, self.spec.userkey.as_deref()) {
+            (SnellVersion::V6, Some(key)) if !key.is_empty() => key.as_bytes(),
+            _ => &[],
+        };
+        if client_id.len() > 255 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snell: userkey too long",
+            ));
+        }
+        let mut out = Vec::with_capacity(3 + client_id.len() + 32);
+        out.push(REQUEST_VERSION);
+        out.push(command);
+        out.push(client_id.len() as u8);
+        out.extend_from_slice(client_id);
         if let Some(target) = target {
             let host = match target {
                 TargetAddr::Domain(host, _) => host.clone(),
@@ -424,13 +442,19 @@ impl Drop for DrainSlot {
 }
 
 pub(crate) struct SnellOutbound {
+    self_ref: Weak<Self>,
     name: String,
     cfg: Arc<Config>,
     dialer: Arc<dyn Dialer>,
     pool: Option<Arc<Pool>>,
+    /// 解析代理服务器地址（v5 QUIC Proxy Mode 直连服务器 UDP 端口时使用）。
+    proxy_resolver: Arc<dyn Resolver>,
     /// 解析 UDP 目标域名（完整 DNS 流程）：共用 UDP 连接按 IP 路由回包。
     resolver: Arc<dyn Resolver>,
+    /// v5 QUIC Proxy Mode 的 UDP 数据报工厂（直连 UDP 或 `dialer-proxy`）。
+    datagrams: Arc<dyn DatagramFactory>,
     udp_hub: Arc<udp_shared::UdpHub>,
+    quic_hub: Arc<v5::QuicHub>,
 }
 
 impl SnellOutbound {
@@ -438,18 +462,24 @@ impl SnellOutbound {
         name: String,
         spec: SnellSpec,
         dialer: Arc<dyn Dialer>,
+        proxy_resolver: Arc<dyn Resolver>,
         resolver: Arc<dyn Resolver>,
+        datagrams: Arc<dyn DatagramFactory>,
     ) -> Arc<Self> {
-        let profile = (spec.version == 6 && spec.mode == SnellMode::Default)
+        let profile = (spec.version == SnellVersion::V6 && spec.mode == SnellMode::Default)
             .then(|| Arc::new(v6::Profile::new(spec.psk.as_bytes())));
         let pool = spec.reuse.then(|| Arc::new(Pool::default()));
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            self_ref: me.clone(),
             name,
             cfg: Arc::new(Config { spec, profile }),
             dialer,
             pool,
+            proxy_resolver,
             resolver,
+            datagrams,
             udp_hub: Arc::new(udp_shared::UdpHub::default()),
+            quic_hub: Arc::new(v5::QuicHub::default()),
         })
     }
 
@@ -580,7 +610,7 @@ async fn dial_session(cfg: Arc<Config>, dialer: Arc<dyn Dialer>) -> io::Result<S
     );
     let io: BoxStream = match &cfg.spec.obfs {
         None => stream,
-        Some(obfs) if obfs.tls => {
+        Some(SnellObfs::Simple(obfs)) if obfs.tls => {
             let host = if obfs.host.is_empty() {
                 "cloudfront.net"
             } else {
@@ -588,7 +618,7 @@ async fn dial_session(cfg: Arc<Config>, dialer: Arc<dyn Dialer>) -> io::Result<S
             };
             Box::new(oryn_transport::TlsObfs::new(stream, host))
         }
-        Some(obfs) => {
+        Some(SnellObfs::Simple(obfs)) => {
             let host = if obfs.host.is_empty() {
                 "bing.com"
             } else {
@@ -600,6 +630,11 @@ async fn dial_session(cfg: Arc<Config>, dialer: Arc<dyn Dialer>) -> io::Result<S
                 cfg.spec.server.port(),
             ))
         }
+        Some(SnellObfs::ShadowTls(spec)) => match spec.version {
+            1 => Box::new(oryn_tls::shadowtls::connect_v1(stream, spec).await?),
+            2 => Box::new(oryn_tls::shadowtls::connect_v2(stream, spec).await?),
+            _ => Box::new(oryn_tls::shadowtls::connect(stream, spec).await?),
+        },
     };
     Ok(Session {
         io,
@@ -607,6 +642,35 @@ async fn dial_session(cfg: Arc<Config>, dialer: Arc<dyn Dialer>) -> io::Result<S
         rx: cfg.new_rx(),
         inbuf: BytesMut::new(),
     })
+}
+
+impl SnellOutbound {
+    /// 常规 Snell UDP-over-TCP：优先共用连接池，满载 / 冲突 / 解析失败时回退独占连接。
+    async fn bind_udp_over_tcp(&self, target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
+        // 共用连接：目标解析成 IP 后挂到少数几条 Snell UDP 连接上，避免每个会话占一条到节点的连接
+        if let Some(addr) = self.udp_target_addr(target).await {
+            if let Some(session) = self.bind_shared_udp(addr).await? {
+                return Ok(Box::new(session));
+            }
+            log::debug!(
+                "snell {}: shared UDP connections full or conflicting, using a dedicated one",
+                self.name
+            );
+        }
+        // 独占连接：先发 UDP 请求并读到回复，之后才能收发数据报（与 sing-snell 相同）
+        let (session, tx, queue) = self.open_udp().await?;
+        let (read, write) = tokio::io::split(session.io);
+        Ok(Box::new(SnellPacket {
+            cfg: self.cfg.clone(),
+            write: tokio::sync::Mutex::new(PacketWriter::new(write, tx)),
+            read: tokio::sync::Mutex::new(PacketReader {
+                io: read,
+                rx: session.rx,
+                inbuf: session.inbuf,
+                queue,
+            }),
+        }))
+    }
 }
 
 #[async_trait]
@@ -621,6 +685,7 @@ impl Outbound for SnellOutbound {
         Some(Arc::new(PoolControl {
             pool: self.pool.clone(),
             udp: self.udp_hub.clone(),
+            quic: self.quic_hub.clone(),
         }))
     }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
@@ -663,29 +728,13 @@ impl Outbound for SnellOutbound {
                 "snell udp is disabled",
             ));
         }
-        // 共用连接：目标解析成 IP 后挂到少数几条 Snell UDP 连接上，避免每个会话占一条到节点的连接
-        if let Some(addr) = self.udp_target_addr(target).await {
-            if let Some(session) = self.bind_shared_udp(addr).await? {
-                return Ok(Box::new(session));
+        // v5 专属：延迟按首包分流——QUIC Initial 走 UDP-over-UDP QUIC Proxy Mode，普通 UDP 走 UDP-over-TCP。
+        if self.cfg.spec.version == SnellVersion::V5 {
+            if let Some(outbound) = self.self_ref.upgrade() {
+                return Ok(Box::new(v5::V5Packet::new(outbound, target.clone())));
             }
-            log::debug!(
-                "snell {}: shared UDP connections full or conflicting, using a dedicated one",
-                self.name
-            );
         }
-        // 独占连接：先发 UDP 请求并读到回复，之后才能收发数据报（与 sing-snell 相同）
-        let (session, tx, queue) = self.open_udp().await?;
-        let (read, write) = tokio::io::split(session.io);
-        Ok(Box::new(SnellPacket {
-            cfg: self.cfg.clone(),
-            write: tokio::sync::Mutex::new(PacketWriter::new(write, tx)),
-            read: tokio::sync::Mutex::new(PacketReader {
-                io: read,
-                rx: session.rx,
-                inbuf: session.inbuf,
-                queue,
-            }),
-        }))
+        self.bind_udp_over_tcp(target).await
     }
 }
 
@@ -693,6 +742,7 @@ impl Outbound for SnellOutbound {
 struct PoolControl {
     pool: Option<Arc<Pool>>,
     udp: Arc<udp_shared::UdpHub>,
+    quic: Arc<v5::QuicHub>,
 }
 
 impl PoolControl {
@@ -701,6 +751,7 @@ impl PoolControl {
             pool.clear();
         }
         self.udp.clear();
+        self.quic.clear();
     }
 }
 
@@ -1248,7 +1299,7 @@ impl PacketConn for SnellPacket {
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
         let mut guard = self.read.lock().await;
         let reader = &mut *guard;
-        let v4 = matches!(self.cfg.spec.version, 4 | 5);
+        let v4 = matches!(self.cfg.spec.version, SnellVersion::V4 | SnellVersion::V5);
         loop {
             if let Some(record) = reader.queue.pop_front() {
                 if let Some((from, payload)) = decode_udp_response(&record, v4)? {
@@ -1352,14 +1403,72 @@ mod tests {
             spec: SnellSpec {
                 server: TargetAddr::Domain("snell.test".into(), 443),
                 psk: "test-psk-0123456789".into(),
-                version: 4,
+                version: SnellVersion::V4,
                 obfs: None,
                 mode: SnellMode::Default,
+                userkey: None,
+                client_fingerprint: "chrome".into(),
                 reuse: true,
                 udp: false,
             },
             profile: None,
         })
+    }
+
+    #[test]
+    fn v6_request_carries_userkey_as_client_id_for_tcp_and_udp() {
+        let mut spec = v4_config().spec.clone();
+        spec.version = SnellVersion::V6;
+        spec.userkey = Some("user-42".into());
+        let cfg = Config {
+            spec,
+            profile: None,
+        };
+        let tcp_req = cfg
+            .request(COMMAND_CONNECT_V2, Some(&TargetAddr::Domain("a.test".into(), 443)))
+            .unwrap();
+        assert_eq!(
+            tcp_req,
+            [
+                REQUEST_VERSION,
+                COMMAND_CONNECT_V2,
+                7,
+                b'u',
+                b's',
+                b'e',
+                b'r',
+                b'-',
+                b'4',
+                b'2',
+                6,
+                b'a',
+                b'.',
+                b't',
+                b'e',
+                b's',
+                b't',
+                0x01,
+                0xbb,
+            ]
+        );
+        let udp_req = cfg.request(COMMAND_UDP, None).unwrap();
+        assert_eq!(
+            udp_req,
+            [REQUEST_VERSION, COMMAND_UDP, 7, b'u', b's', b'e', b'r', b'-', b'4', b'2']
+        );
+
+        // v4 / v5 即使 spec 里带 userkey 也不发送 ClientID
+        let mut v5_spec = v4_config().spec.clone();
+        v5_spec.version = SnellVersion::V5;
+        v5_spec.userkey = Some("ignored".into());
+        let v5_cfg = Config {
+            spec: v5_spec,
+            profile: None,
+        };
+        assert_eq!(
+            v5_cfg.request(COMMAND_UDP, None).unwrap(),
+            [REQUEST_VERSION, COMMAND_UDP, 0]
+        );
     }
 
     fn target() -> TargetAddr {
@@ -1370,16 +1479,16 @@ mod tests {
     async fn cancelled_udp_write_preserves_all_record_modes() {
         use std::future::Future;
         for (version, mode) in [
-            (4, SnellMode::Default),
-            (5, SnellMode::Default),
-            (6, SnellMode::Default),
-            (6, SnellMode::Unshaped),
-            (6, SnellMode::UnsafeRaw),
+            (SnellVersion::V4, SnellMode::Default),
+            (SnellVersion::V5, SnellMode::Default),
+            (SnellVersion::V6, SnellMode::Default),
+            (SnellVersion::V6, SnellMode::Unshaped),
+            (SnellVersion::V6, SnellMode::UnsafeRaw),
         ] {
             let mut spec = v4_config().spec.clone();
             spec.version = version;
             spec.mode = mode;
-            let profile = (version == 6 && mode == SnellMode::Default)
+            let profile = (version == SnellVersion::V6 && mode == SnellMode::Default)
                 .then(|| Arc::new(v6::Profile::new(spec.psk.as_bytes())));
             let cfg = Arc::new(Config { spec, profile });
             let (client, mut server) = tokio::io::duplex(32);

@@ -33,20 +33,24 @@ fn equal(a: &[u8], b: &[u8; 4]) -> bool {
 #[derive(Debug)]
 struct Hello {
     password: String,
+    browser: Option<browser::BrowserHello>,
 }
 impl rustls::crypto::OrynClientHello for Hello {
     fn customize(
         &self,
         body: &[u8],
-        _: Option<&dyn rustls::crypto::ActiveKeyExchange>,
+        key: Option<&dyn rustls::crypto::ActiveKeyExchange>,
         retry: bool,
     ) -> Result<Vec<u8>, rustls::Error> {
+        let mut body = match &self.browser {
+            Some(browser) => browser.customize(body, key, retry)?,
+            None => body.to_vec(),
+        };
         if retry || body.len() < 67 || body[34] != 32 {
             return Err(rustls::Error::General(
                 "ShadowTLS requires TLS 1.3 session ID without retry".into(),
             ));
         }
-        let mut body = body.to_vec();
         SystemRandom::new()
             .fill(&mut body[35..63])
             .map_err(|_| rustls::Error::General("random source failed".into()))?;
@@ -59,6 +63,24 @@ impl rustls::crypto::OrynClientHello for Hello {
         body[63..67].copy_from_slice(&tag(&h));
         Ok(body)
     }
+}
+
+fn shadowtls_browser_hello(
+    spec: &oryn_config::ShadowTlsSpec,
+    config: &mut ClientConfig,
+) -> io::Result<Option<browser::BrowserHello>> {
+    let Some(fp) = spec.client_fingerprint.as_deref() else {
+        return Ok(None);
+    };
+    let profile = browser::choose(fp).map_err(io::Error::other)?;
+    if spec.alpn.is_empty() {
+        config.alpn_protocols = browser::default_alpn(profile);
+    }
+    Ok(Some(browser::BrowserHello::new(
+        profile,
+        None,
+        Arc::default(),
+    )))
 }
 struct Records<S> {
     stream: S,
@@ -180,8 +202,10 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     // （ihciah --v3 默认 lossy 模式），仍可完成认证握手并进入 HMAC 保护的数据中继；
     // 若协商出 TLS 1.3，则严格校验握手期间服务端修改后的 ApplicationData 标签。
     let mut config = shadowtls_config(&alpn, spec.skip_cert_verify, Versions::Default)?;
+    let browser = shadowtls_browser_hello(spec, &mut config)?;
     config.oryn_client_hello = Some(Arc::new(Hello {
         password: spec.password.clone(),
+        browser,
     }));
     let wire = Records {
         stream,
@@ -369,7 +393,10 @@ pub async fn connect_v1<S: AsyncRead + AsyncWrite + Unpin>(
     spec: &oryn_config::ShadowTlsSpec,
 ) -> io::Result<S> {
     let alpn: Vec<&[u8]> = spec.alpn.iter().map(|a| a.as_bytes()).collect();
-    let config = shadowtls_config(&alpn, spec.skip_cert_verify, Versions::Tls12)?;
+    let mut config = shadowtls_config(&alpn, spec.skip_cert_verify, Versions::Tls12)?;
+    if let Some(browser) = shadowtls_browser_hello(spec, &mut config)? {
+        config.oryn_client_hello = Some(Arc::new(browser));
+    }
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(server_name(&spec.host)?, stream)
         .await?;
@@ -423,7 +450,15 @@ pub async fn connect_v2<S: AsyncRead + AsyncWrite + Unpin>(
     spec: &oryn_config::ShadowTlsSpec,
 ) -> io::Result<V2Stream<S>> {
     let alpn: Vec<&[u8]> = spec.alpn.iter().map(|a| a.as_bytes()).collect();
-    let config = shadowtls_config(&alpn, spec.skip_cert_verify, Versions::Default)?;
+    let versions = if spec.client_fingerprint.as_deref() == Some("android") {
+        Versions::Tls12
+    } else {
+        Versions::Default
+    };
+    let mut config = shadowtls_config(&alpn, spec.skip_cert_verify, versions)?;
+    if let Some(browser) = shadowtls_browser_hello(spec, &mut config)? {
+        config.oryn_client_hello = Some(Arc::new(browser));
+    }
     let hashed = HashRead {
         stream,
         hmac: hmac::Context::with_key(&hmac::Key::new(
@@ -876,6 +911,7 @@ mod tests {
             password: "pw".into(),
             alpn: vec![],
             skip_cert_verify: true,
+            client_fingerprint: None,
         };
         let mut st = connect_v2(client_io, &spec).await.unwrap();
         switched_rx.await.unwrap();
@@ -895,6 +931,7 @@ mod tests {
             password: "pw".into(),
             alpn: vec![],
             skip_cert_verify: true,
+            client_fingerprint: None,
         };
 
         // 1. 面对未改写 ApplicationData 的裸 TLS 1.3 服务端（相当于劫持或密码错），必须拒绝
@@ -967,5 +1004,96 @@ mod tests {
         let st = connect(c12, &spec).await.unwrap();
         drop(st);
         t12.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v3_with_chrome_client_fingerprint_authenticates_session_id() {
+        let spec = oryn_config::ShadowTlsSpec {
+            version: 3,
+            host: "cover.example".into(),
+            password: "pw".into(),
+            alpn: vec![],
+            skip_cert_verify: true,
+            client_fingerprint: Some("chrome".into()),
+        };
+        let srv12 = self_signed_server_config(&[&rustls::version::TLS12]);
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let mut hdr = [0u8; 5];
+            server.read_exact(&mut hdr).await.unwrap();
+            let ch_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut ch = vec![0u8; ch_len];
+            server.read_exact(&mut ch).await.unwrap();
+            // 校验 ShadowTLS v3 的 session_id HMAC tag（前 4 字节是 handshake 头）
+            assert_eq!(ch[0], 1);
+            assert_eq!(ch[4 + 34], 32);
+            let received_tag: [u8; 4] = ch[4 + 63..4 + 67].try_into().unwrap();
+            let mut zeroed = ch.clone();
+            zeroed[4 + 63..4 + 67].fill(0);
+            let mut h = context("pw", &[]);
+            h.update(&zeroed);
+            assert_eq!(received_tag, tag(&h), "ShadowTLS v3 session_id HMAC mismatch");
+            // 校验 Chrome 模板特征：解析 ClientHello 并确认包含 Chrome GREASE 密码套件与扩展集合
+            let parsed = browser::Hello::parse(&ch[4..]).unwrap();
+            assert!(
+                parsed.ciphers.len() >= 30 && parsed.extensions.len() >= 10,
+                "expected Chrome ClientHello profile, got {} cipher bytes and {} extensions",
+                parsed.ciphers.len(),
+                parsed.extensions.len()
+            );
+            struct Prefix<S> {
+                prefix: Vec<u8>,
+                pos: usize,
+                inner: S,
+            }
+            impl<S: AsyncRead + Unpin> AsyncRead for Prefix<S> {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    if self.pos < self.prefix.len() {
+                        let n = buf.remaining().min(self.prefix.len() - self.pos);
+                        buf.put_slice(&self.prefix[self.pos..self.pos + n]);
+                        self.pos += n;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Pin::new(&mut self.inner).poll_read(cx, buf)
+                }
+            }
+            impl<S: AsyncWrite + Unpin> AsyncWrite for Prefix<S> {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    Pin::new(&mut self.inner).poll_write(cx, buf)
+                }
+                fn poll_flush(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+            let full = [hdr.as_slice(), ch.as_slice()].concat();
+            let _ = tokio_rustls::TlsAcceptor::from(srv12)
+                .accept(Prefix {
+                    prefix: full,
+                    pos: 0,
+                    inner: server,
+                })
+                .await
+                .unwrap();
+        });
+        let st = connect(client, &spec).await.unwrap();
+        drop(st);
+        task.await.unwrap();
     }
 }

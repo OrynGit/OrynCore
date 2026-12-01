@@ -1697,6 +1697,7 @@ fn ss_plugin(p: &Yaml, name: &str, server: &TargetAddr) -> Result<SsPlugin, Conf
                 skip_cert_verify: bool_of(opts, "skip-cert-verify")
                     .or_else(|| bool_of(p, "skip-cert-verify"))
                     .unwrap_or(false),
+                client_fingerprint: None,
             }))
         }
         "obfs" | "simple-obfs" => {

@@ -511,7 +511,7 @@ fn swift_generated_fixture() {
         matches!(kind("SSR"), OutboundKind::Ssr(s) if s.cipher == "aes-256-cfb" && s.protocol == "auth_aes128_md5" && s.obfs_param == "cover.example")
     );
     assert!(
-        matches!(kind("Snell"), OutboundKind::Snell(s) if s.version == 6 && s.mode == SnellMode::Unshaped && s.reuse)
+        matches!(kind("Snell"), OutboundKind::Snell(s) if s.version == SnellVersion::V6 && s.mode == SnellMode::Unshaped && s.reuse)
     );
     assert!(
         matches!(kind("Naive"), OutboundKind::Naive(s) if s.username == "user" && s.tls.client_fingerprint.as_deref() == Some("chrome"))
@@ -1587,22 +1587,67 @@ fn snell_versions_and_options() {
     assert!(snell(", version: 3").is_err());
     let v4 =
         snell(", version: 4, obfs-opts: {mode: tls, host: b.com}, reuse: true, udp: true").unwrap();
-    assert_eq!(v4.version, 4);
+    assert_eq!(v4.version, SnellVersion::V4);
     assert_eq!(
         v4.obfs,
-        Some(ObfsSpec {
+        Some(SnellObfs::Simple(ObfsSpec {
             tls: true,
             host: "b.com".into()
-        })
+        }))
     );
+    assert_eq!(v4.client_fingerprint, "chrome");
+    assert_eq!(v4.userkey, None);
     assert!(v4.reuse && v4.udp);
+    let v5 = snell(", version: 5, client-fingerprint: Firefox").unwrap();
+    assert_eq!(v5.version, SnellVersion::V5, "v5 与 v4 明确剥离");
+    assert_eq!(v5.client_fingerprint, "firefox");
+    let v6 = snell(", version: 6, mode: unsafe-raw, userkey: client-a").unwrap();
     assert_eq!(
-        snell(", version: 5").unwrap().version,
-        5,
-        "v5 保留声明版本并使用 v4 记录层"
+        (v6.version, v6.mode, v6.userkey.as_deref()),
+        (SnellVersion::V6, SnellMode::UnsafeRaw, Some("client-a"))
     );
-    let v6 = snell(", version: 6, mode: unsafe-raw").unwrap();
-    assert_eq!((v6.version, v6.mode), (6, SnellMode::UnsafeRaw));
+    assert_eq!(v6.client_fingerprint, "chrome");
+    // userkey 仅 v6 生效：v4 / v5 上给出警告并忽略；超过 255 字节报配置错误
+    let cfg_v5_uk =
+        parse_config("proxies: [{name: P, type: snell, server: a.com, port: 443, psk: secret, version: 5, userkey: u}]")
+            .unwrap();
+    assert!(
+        cfg_v5_uk
+            .warnings
+            .iter()
+            .any(|w| w.contains("ignored userkey; it only applies to snell v6")),
+        "{:?}",
+        cfg_v5_uk.warnings
+    );
+    assert!(matches!(
+        &cfg_v5_uk.outbounds[cfg_v5_uk.outbound_index("P").unwrap()].kind,
+        OutboundKind::Snell(s) if s.version == SnellVersion::V5 && s.userkey.is_none()
+    ));
+    let long_uk = "a".repeat(256);
+    assert!(snell(&format!(", version: 6, userkey: {long_uk}")).is_err());
+    // client-fingerprint 缺省 chrome，不再产生忽略警告；非法值报错
+    let cfg_fp = parse_config(
+        "proxies: [{name: P, type: snell, server: a.com, port: 443, psk: secret, version: 6, client-fingerprint: safari}]",
+    )
+    .unwrap();
+    assert!(cfg_fp.warnings.is_empty(), "{:?}", cfg_fp.warnings);
+    assert!(snell(", version: 6, client-fingerprint: unknown").is_err());
+    // shadow-tls 混淆接入 client-fingerprint（v4 / v5）
+    let stls = snell(
+        ", version: 5, client-fingerprint: edge, obfs-opts: {mode: shadow-tls, host: cover.example, password: stpw, version: 3, skip-cert-verify: true, alpn: [h2]}",
+    )
+    .unwrap();
+    assert_eq!(
+        stls.obfs,
+        Some(SnellObfs::ShadowTls(ShadowTlsSpec {
+            version: 3,
+            host: "cover.example".into(),
+            password: "stpw".into(),
+            alpn: vec!["h2".into()],
+            skip_cert_verify: true,
+            client_fingerprint: Some("edge".into()),
+        }))
+    );
     // reuse 缺省开启，显式 false 才关闭
     assert!(snell(", version: 4").unwrap().reuse);
     assert!(snell(", version: 6").unwrap().reuse);
@@ -1615,12 +1660,36 @@ fn snell_versions_and_options() {
             .is_none(),
         "v6 没有 obfs"
     );
+    assert!(
+        snell(", version: 6, obfs-opts: {mode: shadow-tls, host: a.com, password: p}")
+            .unwrap()
+            .obfs
+            .is_none(),
+        "v6 没有 obfs"
+    );
     assert!(snell(", version: 6, mode: fancy").is_err());
     assert!(snell(", version: 7").is_err());
     assert!(
         snell(", version: 4, obfs-opts: {mode: shadow-tls}").is_err(),
+        "缺少必填 host 的 shadow-tls 报错"
+    );
+    assert!(
+        snell(", version: 4, obfs-opts: {mode: restls}").is_err(),
         "不支持的 obfs 忽略节点"
     );
+    // snell:// 分享链接支持 userkey 与 client-fingerprint
+    let link_cfg = parse_config_with(
+        "proxy-providers: {sub: {type: file, path: links.txt}}\nproxy-groups: [{name: G, type: select, use: [sub]}]",
+        &|_| Some("snell://a.com:443?psk=secret&version=6&userkey=uk1&client-fingerprint=firefox#S6\n".into()),
+    )
+    .unwrap();
+    assert!(matches!(
+        &link_cfg.outbounds[link_cfg.outbound_index("S6").unwrap()].kind,
+        OutboundKind::Snell(s)
+            if s.version == SnellVersion::V6
+                && s.userkey.as_deref() == Some("uk1")
+                && s.client_fingerprint == "firefox"
+    ));
     assert!(
         kind_of("type: snell, server: a.com, port: 443, version: 4").is_err(),
         "psk 必填"
@@ -2416,7 +2485,7 @@ fn proxy_provider_sing_box() {
     {{"type": "ssh", "tag": "SSH", "server": "s.example.com", "server_port": 22, "user": "root", "password": "pw"}},
     {{"type": "snell", "tag": "Snell v6", "server": "sn.example.com", "server_port": 443, "version": 6, "psk": "pw", "mode": "unshaped", "reuse": true, "tcp_fast_open": true}},
     {{"type": "snell", "tag": "Snell v5", "server": "sn.example.com", "server_port": 444, "version": 5, "psk": "pw", "obfs_mode": "http", "obfs_host": "bing.com", "network": "tcp"}},
-    {{"type": "snell", "tag": "Bad Snell", "server": "sn.example.com", "server_port": 445, "version": 6, "psk": "pw", "userkey": "u"}},
+    {{"type": "snell", "tag": "Snell v6 UK", "server": "sn.example.com", "server_port": 445, "version": 6, "psk": "pw", "userkey": "u"}},
     {{"type": "wireguard", "tag": "WG Legacy", "server": "wg.example.com", "server_port": 51820, "local_address": ["10.0.0.2/32", "fd00::2/128"], "private_key": "{key}", "peer_public_key": "{key}", "reserved": [1, 2, 3], "mtu": 1408}},
     {{"type": "tor", "tag": "Tor"}},
     {{"type": "trojan", "tag": "Bad Cert", "server": "b.example.com", "server_port": 443, "password": "pw", "tls": {{"enabled": true, "certificate": "x"}}}},
@@ -2455,6 +2524,7 @@ fn proxy_provider_sing_box() {
             "SSH",
             "Snell v6",
             "Snell v5",
+            "Snell v6 UK",
             "WG Legacy",
             "WG"
         ],
@@ -2465,7 +2535,6 @@ fn proxy_provider_sing_box() {
         "`tor` type",
         "tls.certificate",
         "http transport without TLS",
-        "Snell userkey",
     ] {
         assert!(
             c.warnings.iter().any(|w| w.contains(reason)),
@@ -2475,8 +2544,13 @@ fn proxy_provider_sing_box() {
     }
     let snell = &c.outbounds[c.outbound_index("Snell v6").unwrap()].kind;
     assert!(
-        matches!(snell, OutboundKind::Snell(s) if s.version == 6 && s.mode == SnellMode::Unshaped && s.udp),
+        matches!(snell, OutboundKind::Snell(s) if s.version == SnellVersion::V6 && s.mode == SnellMode::Unshaped && s.udp),
         "{snell:?}"
+    );
+    let snell_uk = &c.outbounds[c.outbound_index("Snell v6 UK").unwrap()].kind;
+    assert!(
+        matches!(snell_uk, OutboundKind::Snell(s) if s.version == SnellVersion::V6 && s.userkey.as_deref() == Some("u")),
+        "{snell_uk:?}"
     );
     let stls = &c.outbounds[c.outbound_index("SS STLS").unwrap()];
     assert!(

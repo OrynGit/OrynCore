@@ -321,7 +321,9 @@ pub(crate) fn build_leaf(
             name,
             spec.clone(),
             dialer.clone(),
+            deps.proxy_resolver.clone(),
             deps.direct_resolver.clone(),
+            datagrams.clone(),
         ),
         OutboundKind::Naive(spec) => naive::NaiveOutbound::new(
             name,

@@ -597,8 +597,11 @@ fn outbound(
             if let Some(reuse) = f.bool("reuse") {
                 set(&mut h, "reuse", Yaml::Boolean(reuse));
             }
-            if f.str("userkey").is_some() {
-                return Err("Snell userkey is not supported".into());
+            if let Some(userkey) = f.str("userkey").filter(|s| !s.is_empty()) {
+                set_str(&mut h, "userkey", userkey);
+            }
+            if let Some(fp) = f.str("client_fingerprint").filter(|s| !s.is_empty()) {
+                set_str(&mut h, "client-fingerprint", fp.to_ascii_lowercase());
             }
         }
         _ => unreachable!("mapped above"),

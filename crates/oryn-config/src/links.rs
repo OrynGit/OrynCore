@@ -774,6 +774,12 @@ fn snell(rest: &str) -> Result<Hash, String> {
     if let Some(mode) = q.get("mode").filter(|m| m != "default") {
         set_str(&mut h, "mode", mode);
     }
+    if let Some(userkey) = q.get("userkey").filter(|u| !u.is_empty()) {
+        set_str(&mut h, "userkey", userkey);
+    }
+    if let Some(fp) = q.get("client-fingerprint").filter(|f| !f.is_empty()) {
+        set_str(&mut h, "client-fingerprint", fp.to_ascii_lowercase());
+    }
     let obfs = q.get("obfs").unwrap_or_else(|| "none".into());
     if obfs != "none" {
         let mut opts = Hash::new();
@@ -791,6 +797,8 @@ fn snell(rest: &str) -> Result<Hash, String> {
         "psk",
         "version",
         "mode",
+        "userkey",
+        "client-fingerprint",
         "obfs",
         "obfs-host",
         "host",
