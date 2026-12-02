@@ -1,9 +1,9 @@
 //! 模块与依赖资源在配置发布前加载。失败保留已验证的磁盘缓存，数据面不下载源码。
 use crate::context::EngineCtx;
 use oryn_config::RuntimeConfig;
-use oryn_http::{fetch, Options, OutboundConnector, Request};
+use oryn_http::{fetch, Connector, Options, Request};
 use oryn_module::{ModuleFormat, MAX_MODULE_BYTES};
-use oryn_outbound::{resolve, PickMeta};
+use oryn_outbound::{resolve, BoxStream, PickMeta};
 use oryn_router::{DomainSource, FlowContext, Network};
 use sha2::{Digest, Sha256};
 use std::{
@@ -626,40 +626,12 @@ async fn resource(
         mode.deferred.set(true);
         return cached.ok_or_else(|| DEFERRED.into());
     }
-    let url = url::Url::parse(source).map_err(|e| e.to_string())?;
-    let host = url.host_str().ok_or("missing resource host")?;
-    let port = url.port_or_known_default().unwrap_or(443);
+    let _ = url::Url::parse(source).map_err(|e| e.to_string())?;
     let state = ctx.state();
-    let target = oryn_config::TargetAddr::from_host(host, port);
-    let mut flow = FlowContext::new(
-        0,
-        Network::Tcp,
-        "127.0.0.1:0".parse().unwrap(),
-        format!("0.0.0.0:{port}").parse().unwrap(),
-    );
-    flow.set_domain(host.into(), DomainSource::Sniffed);
-    if state.router().needs_ip_resolution(&flow) {
-        if let Ok(Ok(ips)) = tokio::time::timeout(
-            Duration::from_secs(5),
-            ctx.dns.resolve_direct_target(host),
-        )
-        .await
-        {
-            if let Some(ip) = ips.first() {
-                flow.destination.set_ip(*ip);
-            }
-        }
-    }
-    let route = state.router().route(&flow);
-    let out = resolve(
-        &state.routing.outbounds[route.outbound],
-        &PickMeta {
-            source: None,
-            target: &target,
-            network: Network::Tcp,
-        },
-    )
-    .ok_or("module resource route rejected")?;
+    let connector = ModuleConnector {
+        routing: state.routing.clone(),
+        dns: ctx.dns.clone(),
+    };
     let options = Options {
         max_body: max,
         timeout: Duration::from_secs(15),
@@ -672,7 +644,7 @@ async fn resource(
         headers: &[("User-Agent", MODULE_USER_AGENT)],
         body: &[],
     };
-    match fetch(&OutboundConnector(out.leaf), request, &options).await {
+    match fetch(&connector, request, &options).await {
         Ok(r) if r.is_success() => {
             let tmp = file.with_extension("tmp");
             std::fs::write(&tmp, &r.body)
@@ -683,6 +655,64 @@ async fn resource(
         }
         Ok(r) => cached.ok_or_else(|| format!("resource HTTP status {}", r.status)),
         Err(e) => cached.ok_or_else(|| e.to_string()),
+    }
+}
+
+/// 模块与依赖资源下载连接器：每一跳（含 GitHub Releases 等跨主机重定向）按当前规则路由，
+/// 命中 IP 规则前先解析域名，被拒绝时附带命中的规则与出站链便于定位。
+struct ModuleConnector {
+    routing: Arc<oryn_dns::Routing>,
+    dns: Arc<oryn_dns::DnsEngine>,
+}
+
+#[async_trait::async_trait]
+impl Connector for ModuleConnector {
+    async fn connect(&self, host: &str, port: u16) -> std::io::Result<BoxStream> {
+        let target = oryn_config::TargetAddr::from_host(host, port);
+        let mut flow = FlowContext::new(
+            0,
+            Network::Tcp,
+            "127.0.0.1:0".parse().unwrap(),
+            std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+        );
+        flow.set_domain(host.into(), DomainSource::Sniffed);
+        if self.routing.router.needs_ip_resolution(&flow) {
+            if let Ok(Ok(ips)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.dns.resolve_direct_target(host),
+            )
+            .await
+            {
+                if let Some(ip) = ips.first() {
+                    flow.destination.set_ip(*ip);
+                }
+            }
+        }
+        let route = self.routing.router.route(&flow);
+        let rule_text = self.routing.router.rule_text(route.rule);
+        let out = resolve(
+            &self.routing.outbounds[route.outbound],
+            &PickMeta {
+                source: None,
+                target: &target,
+                network: Network::Tcp,
+            },
+        )
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                format!("module resource route rejected ({host}:{port}, {rule_text})"),
+            )
+        })?;
+        if out.leaf.is_reject() {
+            let chain = out.chain.join(" → ");
+            log::warn!("module resource {host}:{port} rejected by rule ({rule_text} → {chain})");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                format!("rejected by rule ({rule_text} → {chain})"),
+            ));
+        }
+        out.leaf.connect_tcp(&target).await
     }
 }
 fn read_bounded(p: &Path, max: usize) -> Result<Vec<u8>, String> {

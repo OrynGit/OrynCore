@@ -1486,6 +1486,11 @@ impl Default for MitmSpec {
 }
 impl MitmSpec {
     pub fn matches(&self, host: &str, port: u16) -> bool {
+        self.matches_with_force_http(host, port, false)
+    }
+
+    /// 当连接命中 `force-http-engine-hosts` 时，未写端口的 MITM 主机项同样匹配该连接端口。
+    pub fn matches_with_force_http(&self, host: &str, port: u16, force_http: bool) -> bool {
         if !self.enabled {
             return false;
         }
@@ -1494,7 +1499,7 @@ impl MitmSpec {
             let (exclude, pattern) = item
                 .strip_prefix('-')
                 .map_or((false, item.as_str()), |p| (true, p));
-            if !crate::mitm_listed_host_matches(pattern, Some(host), port) {
+            if !crate::mitm_listed_host_matches_with_force_http(pattern, Some(host), port, force_http) {
                 continue;
             }
             if exclude {

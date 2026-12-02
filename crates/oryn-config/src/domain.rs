@@ -221,6 +221,17 @@ pub fn mitm_hostname_matches(pattern: &str, host: &str) -> bool {
 
 /// MITM 列表项匹配（默认端口 443，`:0` 表示任意端口，支持多级 `*.` 通配）。
 pub fn mitm_listed_host_matches(item: &str, domain: Option<&str>, port: u16) -> bool {
+    mitm_listed_host_matches_with_force_http(item, domain, port, false)
+}
+
+/// 同 [`mitm_listed_host_matches`]；当连接命中 `force-http-engine-hosts`（`force_http = true`）时，
+/// 未显式声明端口的 MITM 主机项（如 `*.mcdn.bilivideo.cn`）同样覆盖该非 443 端口（如 `:8082`、`:4483`）。
+pub fn mitm_listed_host_matches_with_force_http(
+    item: &str,
+    domain: Option<&str>,
+    port: u16,
+    force_http: bool,
+) -> bool {
     let item = item.trim();
     if item.is_empty() {
         return false;
@@ -232,7 +243,7 @@ pub fn mitm_listed_host_matches(item: &str, domain: Option<&str>, port: u16) -> 
             .map(|parsed| (host, parsed))
     }) {
         Some(split) => split,
-        None => (item, 443),
+        None => (item, if force_http { port } else { 443 }),
     };
     if wanted != 0 && port != wanted {
         return false;
@@ -431,5 +442,21 @@ mod tests {
         assert!(spec.has_port(443));
         assert!(spec.has_port(4483));
         assert!(!spec.has_port(8443));
+
+        let redirect = crate::MitmSpec {
+            enabled: true,
+            hostnames: vec![
+                "*.mcdn.bilivideo.cn".into(),
+                "-skip.mcdn.bilivideo.cn".into(),
+                "custom.bilivideo.cn:8443".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(!redirect.matches("xy1.mcdn.bilivideo.cn", 8082));
+        assert!(redirect.matches_with_force_http("xy1.mcdn.bilivideo.cn", 8082, true));
+        assert!(redirect.matches_with_force_http("xy1.mcdn.bilivideo.cn", 4483, true));
+        assert!(!redirect.matches_with_force_http("skip.mcdn.bilivideo.cn", 8082, true));
+        assert!(!redirect.matches_with_force_http("custom.bilivideo.cn", 8082, true));
+        assert!(redirect.matches_with_force_http("custom.bilivideo.cn", 8443, true));
     }
 }

@@ -168,9 +168,6 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             .clone()
             .unwrap_or_else(|| destination.ip().to_string()),
     );
-    let mut mitm = tls_host
-        .as_deref()
-        .is_some_and(|h| state.config.mitm.matches(h, destination.port()));
     let list_match = |items: &[String]| {
         items.iter().any(|s| {
             oryn_config::listed_host_matches(
@@ -182,12 +179,16 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         })
     };
     let raw = list_match(&state.config.raw_tcp_hosts);
-    mitm &= !raw;
+    let force_http = list_match(&state.config.force_http_hosts);
+    let mut mitm = !raw
+        && tls_host
+            .as_deref()
+            .is_some_and(|h| state.config.mitm.matches_with_force_http(h, destination.port(), force_http));
     let inspect = !raw
         && (mitm
             || state.config.mitm.has_port(destination.port())
             || !state.http_plan.is_empty() && matches!(destination.port(), 80 | 443 | 8080)
-            || list_match(&state.config.force_http_hosts));
+            || force_http);
     if inspect && first.is_empty() {
         let mut buf = [0u8; 4096];
         if let Ok(Ok(n)) =
@@ -201,7 +202,20 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         loop {
             match oryn_sniff::sniff_tls(&first) {
                 oryn_sniff::Sniff::Found(host) => {
-                    mitm = state.config.mitm.matches(&host, destination.port());
+                    let sni_force_http = force_http
+                        || state.config.force_http_hosts.iter().any(|s| {
+                            oryn_config::listed_host_matches(
+                                s,
+                                Some(host.as_str()),
+                                destination.port(),
+                                oryn_config::ListedPort::Connection,
+                            )
+                        });
+                    mitm = !raw
+                        && state
+                            .config
+                            .mitm
+                            .matches_with_force_http(&host, destination.port(), sni_force_http);
                     tls_host = Some(host);
                     break;
                 }

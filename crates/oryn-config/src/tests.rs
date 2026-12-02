@@ -2404,6 +2404,25 @@ modules:
 }
 
 #[test]
+fn module_mitm_h2_field_respects_device_http2_setting() {
+    let base = |http2: bool, field: &str| {
+        let yaml = format!(
+            "rules: ['MATCH,DIRECT']\nmitm:\n  enabled: true\n  http2: {http2}\nmodules:\n  - format: surge\n    inline: |\n      [MITM]\n      hostname = %APPEND% grpc.example.test\n      {field}\n"
+        );
+        let mut c = parse_config(&yaml).unwrap();
+        merge_module_patches(&mut c).unwrap();
+        c.warnings
+    };
+    assert!(base(true, "h2 = true").is_empty());
+    assert!(base(false, "h2 = true")
+        .iter()
+        .any(|w| w.contains("MITM HTTP/2 is disabled")));
+    assert!(base(true, "h2 = false")
+        .iter()
+        .any(|w| w.contains("cannot override device CA/settings")));
+}
+
+#[test]
 fn fake_ip_range_custom_and_fallback() {
     let range = |value: &str| {
         let c = parse_config(&format!(

@@ -259,53 +259,111 @@ impl ScriptHost {
             .clone()
             .map(|(r, d)| (Some(r), Some(d)))
             .unwrap_or((None, None));
-        let (output,_permit)=tokio::task::spawn_blocking(move||{let result=oryn_script::run(code.as_str(),input,move |options|{
-            if let Some(name)=options["control"].as_str(){return control(routing.as_deref(),name,&options).map(HostReply::Control)}
-            let url=options["url"].as_str().ok_or("script HTTP URL missing")?;
-            let mut headers=options["headers"].as_object().map(|o|o.iter().filter_map(|(k,v)|Some((k.as_str(),v.as_str()?))).collect::<Vec<_>>()).unwrap_or_default();
-            // 脚本未指定 UA 时与 Surge 一致，带上模块下载同款 UA（部分站点只放行 Surge / Loon / Clash 系）。
-            if !headers.iter().any(|(k,_)|k.eq_ignore_ascii_case("user-agent")){headers.push(("User-Agent",crate::modules::MODULE_USER_AGENT));}
-            let body = if let Some(b64) = options["body_base64"].as_str() {
-                use base64::Engine as _;
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("invalid script HTTP binary body: {e}"))?
-            } else {
-                match &options["body"] {
-                    Value::String(s) => s.as_bytes().to_vec(),
-                    Value::Null => vec![],
-                    v => v.to_string().into_bytes(),
+        let (output, _permit) = tokio::task::spawn_blocking(move || {
+            let result = oryn_script::run(code.as_str(), input, move |options| {
+                if let Some(name) = options["control"].as_str() {
+                    return control(routing.as_deref(), name, &options).map(HostReply::Control);
                 }
-            };
-            let mut selected=outbound.clone();
-            if let Some(routing)=&routing {
-                let parsed=url::Url::parse(url).map_err(|e|e.to_string())?;let host=parsed.host_str().ok_or("HTTP host missing")?;let port=parsed.port_or_known_default().unwrap_or(443);let target=oryn_config::TargetAddr::from_host(host,port);
-                let policy_name = options["policy"].as_str().or_else(|| options["node"].as_str()).map(str::trim).filter(|s| !s.is_empty());
-                let index=if let Some(policy)=policy_name{routing.outbounds.iter().position(|o|o.tag()==policy).ok_or("unknown script policy")?}else{
-                    let mut flow=oryn_router::FlowContext::new(0,oryn_router::Network::Tcp,"127.0.0.1:0".parse().unwrap(),std::net::SocketAddr::from(([0,0,0,0],port)));flow.set_domain(host.into(),oryn_router::DomainSource::Sniffed);
-                    if routing.router.needs_ip_resolution(&flow){if let Some(dns)=&dns{if let Ok(Ok(ips))=handle.block_on(tokio::time::timeout(deadline.saturating_duration_since(std::time::Instant::now()),dns.resolve_direct_target(host))){if let Some(ip)=ips.first(){flow.destination.set_ip(*ip);}}}}
-                    routing.router.route(&flow).outbound
+                let url = options["url"].as_str().ok_or("script HTTP URL missing")?;
+                let headers: Vec<(String, String)> = options["headers"]
+                    .as_object()
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|(k, v)| match v {
+                                Value::String(s) => Some((k.clone(), s.clone())),
+                                Value::Number(n) => Some((k.clone(), n.to_string())),
+                                Value::Bool(b) => Some((k.clone(), b.to_string())),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let body = if let Some(b64) = options["body_base64"].as_str() {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| format!("invalid script HTTP binary body: {e}"))?
+                } else {
+                    match &options["body"] {
+                        Value::String(s) => s.as_bytes().to_vec(),
+                        Value::Null => vec![],
+                        v => v.to_string().into_bytes(),
+                    }
                 };
-                selected=oryn_outbound::resolve(&routing.outbounds[index],&oryn_outbound::PickMeta{source:None,target:&target,network:oryn_router::Network::Tcp}).ok_or("script HTTP route rejected")?.leaf;
-            }
-            let max_redirects = if options["auto-redirect"].as_bool() == Some(false) { 0 } else { 8 };
-            let req=oryn_http::Request{method:options["method"].as_str().unwrap_or("GET"),url,headers:&headers,body:&body};
-            let response=handle.block_on(oryn_http::fetch(&oryn_http::OutboundConnector(selected),req,&oryn_http::Options{max_body:host_max_body,timeout:deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(30)),max_redirects,skip_verify:false})).map_err(|e|e.to_string())?;
-            let binary=options["binary-mode"].as_bool()==Some(true);
-            let body=if binary{
-                BodyData::Binary(response.body)
-            }else{
-                let text=match String::from_utf8(response.body){
-                    Ok(s)=>s,
-                    Err(e)=>String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                let policy_name = options["policy"]
+                    .as_str()
+                    .or_else(|| options["node"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        POLICY_HEADERS.iter().find_map(|name| {
+                            headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                                .map(|(_, v)| v.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                    });
+                let max_redirects = if options["auto-redirect"]
+                    .as_bool()
+                    .or_else(|| options["redirection"].as_bool())
+                    == Some(false)
+                {
+                    0
+                } else {
+                    8
                 };
-                BodyData::Text(text)
-            };
-            Ok(HostReply::Http(HttpReply{status:response.status,headers:response.headers.into_iter().collect(),body,binary}))
-        });
-        // 脚本堆在本线程分配，用完就把空页还给系统
-        crate::alloc::trim();
-        (result,permit)}).await.map_err(io::Error::other)?;
+                let remaining = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_secs(30));
+                let timeout = options["timeout"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .map(|secs| Duration::from_secs_f64(secs.min(30.0)).min(remaining))
+                    .unwrap_or(remaining);
+                let binary = options["binary-mode"].as_bool() == Some(true)
+                    || options["binary-mode"].as_i64() == Some(1);
+                let method = options["method"].as_str().unwrap_or("GET");
+                let response = handle
+                    .block_on(script_http_fetch(ScriptHttpParams {
+                        method,
+                        url,
+                        headers: &headers,
+                        body: &body,
+                        policy: policy_name.as_deref(),
+                        max_redirects,
+                        max_body: host_max_body,
+                        timeout,
+                        skip_verify: false,
+                        fallback_outbound: &outbound,
+                        routing: routing.as_ref(),
+                        dns: dns.as_ref(),
+                    }))
+                    .map_err(|e| e.to_string())?;
+                let body = if binary {
+                    BodyData::Binary(response.body)
+                } else {
+                    let text = match String::from_utf8(response.body) {
+                        Ok(s) => s,
+                        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                    };
+                    BodyData::Text(text)
+                };
+                Ok(HostReply::Http(HttpReply {
+                    status: response.status,
+                    headers: response.headers.into_iter().collect(),
+                    body,
+                    binary,
+                }))
+            });
+            // 脚本堆在本线程分配，用完就把空页还给系统
+            crate::alloc::trim();
+            (result, permit)
+        })
+        .await
+        .map_err(io::Error::other)?;
         let output = output.map_err(io::Error::other)?;
         if self.generation.load(std::sync::atomic::Ordering::Relaxed) != epoch {
             return Err(io::Error::other("script cancelled by reload"));
@@ -701,6 +759,471 @@ fn control(
     }
 }
 
+struct ScriptHttpParams<'a> {
+    method: &'a str,
+    url: &'a str,
+    headers: &'a [(String, String)],
+    body: &'a [u8],
+    policy: Option<&'a str>,
+    max_redirects: u8,
+    max_body: usize,
+    timeout: Duration,
+    skip_verify: bool,
+    fallback_outbound: &'a Arc<dyn Outbound>,
+    routing: Option<&'a Arc<oryn_dns::Routing>>,
+    dns: Option<&'a Arc<oryn_dns::DnsEngine>>,
+}
+
+struct ScriptHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+/// `$httpClient` 专用请求执行：支持 HTTPS ALPN `h2` + `http/1.1`（覆盖 gRPC 请求与 HTTP/2
+/// trailers 合并）、透明解压 `Content-Encoding`、清洗重复 `Host`/`Content-Length` 与逐跳重定向路由。
+async fn script_http_fetch(params: ScriptHttpParams<'_>) -> io::Result<ScriptHttpResponse> {
+    tokio::time::timeout(params.timeout, script_http_fetch_inner(&params))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out"))?
+}
+
+async fn script_http_fetch_inner(params: &ScriptHttpParams<'_>) -> io::Result<ScriptHttpResponse> {
+    let mut current = url::Url::parse(params.url)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mut method = params.method.to_ascii_uppercase();
+    let mut body = params.body;
+    let origin = (
+        current.scheme().to_owned(),
+        current.host_str().unwrap_or("").to_ascii_lowercase(),
+        current.port_or_known_default().unwrap_or(0),
+    );
+    let stripped_headers: Vec<(String, String)> = params
+        .headers
+        .iter()
+        .filter(|(k, _)| {
+            !["authorization", "proxy-authorization", "cookie"]
+                .iter()
+                .any(|s| k.eq_ignore_ascii_case(s))
+        })
+        .cloned()
+        .collect();
+
+    for hop in 0..=params.max_redirects {
+        let https = match current.scheme() {
+            "https" => true,
+            "http" => false,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported URL scheme {other}"),
+                ));
+            }
+        };
+        let raw_host = current
+            .host_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "HTTP host missing"))?;
+        let host = raw_host.trim_matches(['[', ']']);
+        let port = current
+            .port_or_known_default()
+            .unwrap_or(if https { 443 } else { 80 });
+        let target = oryn_config::TargetAddr::from_host(host, port);
+        let selected = if let Some(routing) = params.routing {
+            let index = if let Some(policy) = params.policy {
+                routing
+                    .outbounds
+                    .iter()
+                    .position(|o| o.tag() == policy)
+                    .ok_or_else(|| io::Error::other(format!("unknown script policy {policy}")))?
+            } else {
+                let mut flow = oryn_router::FlowContext::new(
+                    0,
+                    oryn_router::Network::Tcp,
+                    "127.0.0.1:0".parse().unwrap(),
+                    std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+                );
+                flow.set_domain(host.into(), oryn_router::DomainSource::Sniffed);
+                if routing.router.needs_ip_resolution(&flow) {
+                    if let Some(dns) = params.dns {
+                        if let Ok(Ok(ips)) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            dns.resolve_direct_target(host),
+                        )
+                        .await
+                        {
+                            if let Some(ip) = ips.first() {
+                                flow.destination.set_ip(*ip);
+                            }
+                        }
+                    }
+                }
+                routing.router.route(&flow).outbound
+            };
+            oryn_outbound::resolve(
+                &routing.outbounds[index],
+                &oryn_outbound::PickMeta {
+                    source: None,
+                    target: &target,
+                    network: oryn_router::Network::Tcp,
+                },
+            )
+            .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "script HTTP route rejected"))?
+            .leaf
+        } else {
+            Arc::clone(params.fallback_outbound)
+        };
+
+        let same_origin = (
+            current.scheme(),
+            raw_host.to_ascii_lowercase(),
+            port,
+        ) == (origin.0.as_str(), origin.1.clone(), origin.2);
+        let hop_headers = if same_origin {
+            params.headers
+        } else {
+            &stripped_headers[..]
+        };
+
+        let resp = script_http_once(
+            &selected,
+            &method,
+            &current,
+            https,
+            host,
+            raw_host,
+            port,
+            hop_headers,
+            body,
+            params.max_body,
+            params.skip_verify,
+        )
+        .await?;
+
+        if hop < params.max_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some((_, loc)) = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            {
+                let next = current
+                    .join(loc)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if https && next.scheme() != "https" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "HTTPS redirect downgrade rejected",
+                    ));
+                }
+                current = next;
+                if resp.status == 303
+                    || ((resp.status == 301 || resp.status == 302) && method == "POST")
+                {
+                    method = "GET".into();
+                    body = &[];
+                }
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err(io::Error::other("too many redirects"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn script_http_once(
+    outbound: &Arc<dyn Outbound>,
+    method: &str,
+    url: &url::Url,
+    https: bool,
+    host: &str,
+    raw_host: &str,
+    port: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    max_body: usize,
+    skip_verify: bool,
+) -> io::Result<ScriptHttpResponse> {
+    use bytes::Bytes;
+    use http::{Request, Version};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let target = oryn_config::TargetAddr::from_host(host, port);
+    let tcp = outbound.connect_tcp(&target).await?;
+    let (stream, h2): (oryn_outbound::BoxStream, bool) = if https {
+        let tls = oryn_tls::connect(tcp, host, &[b"h2", b"http/1.1"], skip_verify).await?;
+        let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+        (Box::new(tls), h2)
+    } else {
+        (tcp, false)
+    };
+
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let uri = if h2 {
+        url.as_str().to_owned()
+    } else {
+        path_and_query
+    };
+    let parsed_method: http::Method = method
+        .parse()
+        .map_err(|e: http::method::InvalidMethod| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut outgoing = Request::builder()
+        .method(parsed_method)
+        .uri(&uri)
+        .version(if h2 {
+            Version::HTTP_2
+        } else {
+            Version::HTTP_11
+        })
+        .body(Full::new(Bytes::copy_from_slice(body)))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let is_grpc = crate::http::is_grpc_content_type(headers);
+    let mut has_ua = false;
+    for (k, v) in headers {
+        let trimmed = k.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if POLICY_HEADERS
+            .iter()
+            .any(|p| trimmed.eq_ignore_ascii_case(p))
+        {
+            continue;
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "host"
+                | "content-length"
+                | "connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "proxy-connection"
+                | "upgrade"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+        ) {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("te") && (!h2 || !v.eq_ignore_ascii_case("trailers")) {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("user-agent") {
+            has_ua = true;
+        }
+        let Ok(name) = http::header::HeaderName::from_bytes(trimmed.as_bytes()) else {
+            continue;
+        };
+        let Ok(val) = http::header::HeaderValue::from_str(v) else {
+            continue;
+        };
+        outgoing.headers_mut().append(name, val);
+    }
+    if !has_ua {
+        outgoing.headers_mut().insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static(crate::modules::MODULE_USER_AGENT),
+        );
+    }
+    crate::http::sanitize_accept_encoding(outgoing.headers_mut());
+    if h2 {
+        if is_grpc && !outgoing.headers().contains_key("te") {
+            outgoing
+                .headers_mut()
+                .insert("te", http::HeaderValue::from_static("trailers"));
+        }
+    } else {
+        let default_port = if https { 443 } else { 80 };
+        let host_header = if port == default_port {
+            raw_host.to_owned()
+        } else {
+            format!("{raw_host}:{port}")
+        };
+        outgoing.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_str(&host_header)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+        );
+        if !body.is_empty() || method == "POST" || method == "PUT" {
+            outgoing.headers_mut().insert(
+                http::header::CONTENT_LENGTH,
+                http::HeaderValue::from_str(&body.len().to_string()).unwrap(),
+            );
+        }
+        outgoing.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("close"),
+        );
+    }
+
+    let (parts, mut resp_body, trailers) = if h2 {
+        let (mut tx, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(65535)
+            .initial_connection_window_size(262144)
+            .max_send_buf_size(32768)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let resp_fut = tx.send_request(outgoing);
+        tokio::pin!(conn, resp_fut);
+        let mut conn_done = false;
+        let response = loop {
+            tokio::select! {
+                res = &mut resp_fut => break res.map_err(|e| io::Error::other(e.to_string()))?,
+                res = &mut conn, if !conn_done => {
+                    conn_done = true;
+                    res.map_err(|e| io::Error::other(e.to_string()))?;
+                }
+            }
+        };
+        let (parts, mut incoming) = response.into_parts();
+        let mut data = Vec::new();
+        let mut trailers: Option<http::HeaderMap> = None;
+        loop {
+            let next = tokio::select! {
+                f = incoming.frame() => Some(f),
+                res = &mut conn, if !conn_done => {
+                    conn_done = true;
+                    if let Err(e) = res {
+                        return Err(io::Error::other(e.to_string()));
+                    }
+                    None
+                }
+            };
+            let Some(frame) = next else { continue };
+            match frame {
+                Some(Ok(f)) => {
+                    if let Some(chunk) = f.data_ref() {
+                        if data.len().saturating_add(chunk.len()) > max_body {
+                            return Err(io::Error::other("HTTP response body too large"));
+                        }
+                        data.extend_from_slice(chunk);
+                    } else if let Some(t) = f.trailers_ref() {
+                        trailers = Some(t.clone());
+                    }
+                }
+                Some(Err(e)) => return Err(io::Error::other(e.to_string())),
+                None => break,
+            }
+        }
+        (parts, data, trailers)
+    } else {
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let resp_fut = tx.send_request(outgoing);
+        tokio::pin!(conn, resp_fut);
+        let mut conn_done = false;
+        let response = loop {
+            tokio::select! {
+                res = &mut resp_fut => break res.map_err(|e| io::Error::other(e.to_string()))?,
+                res = &mut conn, if !conn_done => {
+                    conn_done = true;
+                    res.map_err(|e| io::Error::other(e.to_string()))?;
+                }
+            }
+        };
+        let (parts, mut incoming) = response.into_parts();
+        let mut data = Vec::new();
+        let mut trailers: Option<http::HeaderMap> = None;
+        loop {
+            let next = tokio::select! {
+                f = incoming.frame() => Some(f),
+                res = &mut conn, if !conn_done => {
+                    conn_done = true;
+                    if let Err(e) = res {
+                        return Err(io::Error::other(e.to_string()));
+                    }
+                    None
+                }
+            };
+            let Some(frame) = next else { continue };
+            match frame {
+                Some(Ok(f)) => {
+                    if let Some(chunk) = f.data_ref() {
+                        if data.len().saturating_add(chunk.len()) > max_body {
+                            return Err(io::Error::other("HTTP response body too large"));
+                        }
+                        data.extend_from_slice(chunk);
+                    } else if let Some(t) = f.trailers_ref() {
+                        trailers = Some(t.clone());
+                    }
+                }
+                Some(Err(e)) => return Err(io::Error::other(e.to_string())),
+                None => break,
+            }
+        }
+        (parts, data, trailers)
+    };
+
+    let mut resp_headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    if let Some(t) = trailers {
+        for (k, v) in t.iter() {
+            let key = k.as_str().to_owned();
+            let val = String::from_utf8_lossy(v.as_bytes()).into_owned();
+            if let Some(existing) = resp_headers
+                .iter_mut()
+                .find(|(ek, _)| ek.eq_ignore_ascii_case(&key))
+            {
+                existing.1 = val;
+            } else {
+                resp_headers.push((key, val));
+            }
+        }
+    }
+
+    // 透明解压 HTTP Content-Encoding（gzip / deflate / br），不影响 gRPC 的 grpc-encoding。
+    if !resp_body.is_empty()
+        && resp_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+    {
+        let probe = Message {
+            url: url.as_str().to_owned(),
+            method: method.to_owned(),
+            status: Some(parts.status.as_u16()),
+            headers: resp_headers.clone(),
+            body: std::mem::take(&mut resp_body),
+        };
+        match oryn_http_inspect::decode_body_cow(&probe, max_body) {
+            Ok(Cow::Owned(decoded)) => {
+                resp_body = decoded;
+                resp_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                if let Some(cl) = resp_headers
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                {
+                    cl.1 = resp_body.len().to_string();
+                }
+            }
+            Ok(Cow::Borrowed(_)) => {
+                resp_body = probe.body;
+            }
+            Err(_) => {
+                resp_body = probe.body;
+            }
+        }
+    }
+
+    Ok(ScriptHttpResponse {
+        status: parts.status.as_u16(),
+        headers: resp_headers,
+        body: resp_body,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,5 +1389,143 @@ mod tests {
         assert_eq!(host.runtime_warnings(), vec!["script foo: timeout"]);
         host.clear_runtime_warnings();
         assert_eq!(host.runtime_warning_count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_http_fetch_supports_h2_grpc_trailers_and_gzip_decompression() {
+        use bytes::Bytes;
+        use http::{Request, Response, Version};
+        use http_body_util::{BodyExt, Full};
+        use hyper::{body::Incoming, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use std::convert::Infallible;
+
+        struct LoopbackOutbound(std::net::SocketAddr);
+        #[async_trait::async_trait]
+        impl Outbound for LoopbackOutbound {
+            fn tag(&self) -> &str { "loopback" }
+            fn kind(&self) -> &'static str { "direct" }
+            async fn connect_tcp(&self, _: &oryn_config::TargetAddr) -> io::Result<oryn_outbound::BoxStream> {
+                Ok(Box::new(tokio::net::TcpStream::connect(self.0).await?))
+            }
+            async fn bind_udp(&self, _: &oryn_config::TargetAddr) -> io::Result<Box<dyn oryn_outbound::PacketConn>> {
+                Err(io::Error::other("unused"))
+            }
+        }
+
+        // 1. HTTPS HTTP/2 gRPC 服务端：验证 ALPN h2、te: trailers、无重复 Host/Content-Length，以及 trailers 合并。
+        let mut ca = oryn_mitm::CertificateAuthority::generate("Oryn Test CA").unwrap();
+        let server_cfg = ca.server_config("grpc.fixture.test", true).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+        let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_listener.local_addr().unwrap();
+        let h2_task = tokio::spawn(async move {
+            let (socket, _) = h2_listener.accept().await.unwrap();
+            let tls = acceptor.accept(socket).await.unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            let service = service_fn(|req: Request<Incoming>| async move {
+                assert_eq!(req.version(), Version::HTTP_2);
+                assert_eq!(req.headers().get("te").and_then(|v| v.to_str().ok()), Some("trailers"));
+                assert!(req.headers().get("host").is_none());
+                assert!(req.headers().get("x-surge-policy").is_none());
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body, Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 0x01]));
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                trailers.insert("grpc-message", http::HeaderValue::from_static("ok"));
+                let resp_body = Full::new(Bytes::from_static(&[0, 0, 0, 0, 1, 0x7f]))
+                    .map_err(|e: Infallible| -> io::Error { match e {} })
+                    .with_trailers(std::future::ready(Some(Ok(trailers))));
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .body(resp_body)
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await;
+        });
+
+        let fallback: Arc<dyn Outbound> = Arc::new(LoopbackOutbound(h2_addr));
+        let grpc_resp = script_http_fetch(ScriptHttpParams {
+            method: "POST",
+            url: "https://grpc.fixture.test/bilibili.app.viewunite.v1.View/View",
+            headers: &[
+                ("Host".into(), "grpc.fixture.test".into()),
+                ("Content-Length".into(), "999".into()),
+                ("Content-Type".into(), "application/grpc".into()),
+                ("X-Surge-Policy".into(), "HK".into()),
+            ],
+            body: &[0, 0, 0, 0, 2, 0x08, 0x01],
+            policy: None,
+            max_redirects: 4,
+            max_body: 1024 * 1024,
+            timeout: Duration::from_secs(5),
+            skip_verify: true,
+            fallback_outbound: &fallback,
+            routing: None,
+            dns: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(grpc_resp.status, 200);
+        assert_eq!(grpc_resp.body, vec![0, 0, 0, 0, 1, 0x7f]);
+        assert!(grpc_resp.headers.iter().any(|(k, v)| k == "grpc-status" && v == "0"));
+        assert!(grpc_resp.headers.iter().any(|(k, v)| k == "grpc-message" && v == "ok"));
+        let _ = h2_task.await;
+
+        // 2. HTTP/1.1 gzip 压缩响应：自动解压正文并移除 Content-Encoding。
+        let h1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1_addr = h1_listener.local_addr().unwrap();
+        let h1_task = tokio::spawn(async move {
+            let (socket, _) = h1_listener.accept().await.unwrap();
+            let service = service_fn(|req: Request<Incoming>| async move {
+                assert_eq!(req.headers().get_all("host").iter().count(), 1);
+                let ae = req.headers().get("accept-encoding").and_then(|v| v.to_str().ok()).unwrap_or("");
+                assert!(!ae.contains("zstd"), "unsupported zstd must be stripped: {ae}");
+                // 预压缩 {"ok":true} 的合法 gzip 帧
+                let gz: Vec<u8> = vec![
+                    31, 139, 8, 0, 20, 241, 15, 107, 2, 255, 171, 86, 202, 207, 86, 178, 42, 41,
+                    42, 77, 173, 5, 0, 144, 95, 212, 167, 11, 0, 0, 0,
+                ];
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", "application/json")
+                        .header("content-encoding", "gzip")
+                        .body(Full::new(Bytes::from(gz)))
+                        .unwrap(),
+                )
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+        });
+
+        let fallback_h1: Arc<dyn Outbound> = Arc::new(LoopbackOutbound(h1_addr));
+        let json_resp = script_http_fetch(ScriptHttpParams {
+            method: "GET",
+            url: "http://api.fixture.test/weather",
+            headers: &[
+                ("Host".into(), "old.example".into()),
+                ("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()),
+            ],
+            body: &[],
+            policy: None,
+            max_redirects: 4,
+            max_body: 1024 * 1024,
+            timeout: Duration::from_secs(5),
+            skip_verify: false,
+            fallback_outbound: &fallback_h1,
+            routing: None,
+            dns: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(json_resp.status, 200);
+        assert_eq!(json_resp.body, br#"{"ok":true}"#);
+        assert!(!json_resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")));
+        let _ = h1_task.await;
     }
 }

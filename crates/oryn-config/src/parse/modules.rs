@@ -326,6 +326,20 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                     })
                     .collect();
                 merge_hosts(&mut config.mitm.hostnames, hosts);
+            } else if k.trim().eq_ignore_ascii_case("h2") {
+                let v = value.trim();
+                if v.eq_ignore_ascii_case("true") || v == "1" {
+                    if !config.mitm.http2 {
+                        b.warn(format!(
+                            "module {label}: requests MITM HTTP/2 (h2 = true), but MITM HTTP/2 is disabled"
+                        ));
+                    }
+                } else {
+                    b.warn(format!(
+                        "module MITM field {} cannot override device CA/settings",
+                        k.trim()
+                    ));
+                }
             } else {
                 b.warn(format!(
                     "module MITM field {} cannot override device CA/settings",

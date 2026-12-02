@@ -734,9 +734,20 @@ fn legacy(
                     if let Some(parsed) = decoded {
                         Ok(parsed)
                     } else {
-                        warnings.push(format!(
-                            "Map Local bare header `{trimmed}` treated as Content-Type (legacy fallback)"
-                        ));
+                        let is_mime = trimmed.split_once('/').is_some_and(|(ty, sub)| {
+                            !ty.is_empty()
+                                && !sub.is_empty()
+                                && !sub.contains('/')
+                                && trimmed.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric()
+                                        || b"!#$%&'*+-.^_`|~/; =".contains(&b)
+                                })
+                        });
+                        if !is_mime {
+                            warnings.push(format!(
+                                "Map Local bare header `{trimmed}` treated as Content-Type (legacy fallback)"
+                            ));
+                        }
                         Ok(vec![validate_header("Content-Type", trimmed)?])
                     }
                 }
@@ -1604,6 +1615,11 @@ other = type=http-request, pattern=^http://ad\\.test/x, ability=dns, script-path
         assert_eq!(plan.scripts.len(), 2, "{:?}", plan.warnings);
         assert!(plan.warnings.iter().any(|w| w.contains("ability dns")), "{:?}", plan.warnings);
         assert!(plan.warnings.iter().all(|w| !w.contains("skipped")), "{:?}", plan.warnings);
+        assert!(
+            plan.warnings.iter().all(|w| !w.contains("legacy fallback")),
+            "standard MIME bare header should not warn: {:?}",
+            plan.warnings
+        );
         let Action::Mock { headers, body, .. } = &plan.request[0].actions[0] else { panic!("expected map local") };
         assert_eq!(headers, &[("Content-Type".into(), "application/json".into())]);
         assert_eq!(body, b"{}");

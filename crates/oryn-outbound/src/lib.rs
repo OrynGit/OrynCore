@@ -340,8 +340,11 @@ pub(crate) fn build_leaf(
             deps.data_dir,
         ) {
             Ok(o) => o,
-            // 私钥 / 主机公钥无法解析：节点不可用，按拒绝处理
-            Err(_) => Arc::new(RejectOutbound::new(name)),
+            // 私钥 / 主机公钥无法解析：节点不可用，按拒绝处理并记录告警便于排查
+            Err(e) => {
+                log::warn!("outbound {name}: invalid SSH configuration ({e}); using REJECT");
+                Arc::new(RejectOutbound::new(name))
+            }
         },
         OutboundKind::AnyTls(spec) => {
             let carrier = Arc::new(anytls::AnyCarrier::new(name, spec.clone(), dialer.clone()));

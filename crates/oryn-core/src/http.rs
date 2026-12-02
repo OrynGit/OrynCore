@@ -243,7 +243,7 @@ impl Inspector {
         // 完整Rewrite只执行一次；请求脚本按改写后的URL/headers选择。
         let (mock, body_rewritten) = self.plan.apply_request_with_effects(&mut message)?;
         if let Some(mock) = mock {
-            return self.local_response(mock, _transaction, permit);
+            return self.local_response(mock, downstream_h2, _transaction, permit);
         }
         let scripts = self
             .plan
@@ -266,7 +266,7 @@ impl Inspector {
                 .await
             {
                 Ok(done) if done.message.as_ref().is_some_and(|m| m.status.is_some()) => {
-                    return self.local_response(done.message.unwrap(), _transaction, permit)
+                    return self.local_response(done.message.unwrap(), downstream_h2, _transaction, permit)
                 }
                 Ok(done) => {
                     if let Some(mut updated) = done.message {
@@ -507,6 +507,22 @@ impl Inspector {
                 }
             }
         }
+        let mut response_trailers = response_trailers;
+        if buffered && downstream_h2 && is_grpc_content_type(&msg.headers) && !msg.body.is_empty() {
+            // gRPC 响应带有正文时，grpc-status / grpc-message 等必须作为 HTTP/2 trailers 发送；
+            // 脚本（如 Fix Headers）补写进 headers 的 grpc-* 合并到 trailers，不在初始头重复出现。
+            if let Some(extra) = extract_grpc_trailers(&mut msg.headers) {
+                let target = response_trailers.get_or_insert_with(http::HeaderMap::new);
+                for (k, v) in extra {
+                    if let Some(name) = k {
+                        target.entry(name).or_insert(v);
+                    }
+                }
+            }
+            if response_trailers.is_some() {
+                msg.delete_header("Content-Length");
+            }
+        }
         let body = if buffered {
             full_trailers(std::mem::take(&mut msg.body), response_trailers)
         } else {
@@ -537,7 +553,8 @@ impl Inspector {
     }
     fn local_response(
         &self,
-        message: Message,
+        mut message: Message,
+        downstream_h2: bool,
         transaction: Option<OwnedSemaphorePermit>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> io::Result<Response<BoxBody>> {
@@ -558,11 +575,52 @@ impl Inspector {
                 Err(_) => return Ok(error_response(503)),
             },
         };
-        let mut response = response_from_message(message, full(vec![]), true, None)?;
+        let grpc_trailers =
+            if downstream_h2 && is_grpc_content_type(&message.headers) && !message.body.is_empty() {
+                extract_grpc_trailers(&mut message.headers)
+            } else {
+                None
+            };
+        let mut response = if let Some(trailers) = grpc_trailers {
+            // 带正文的本地 gRPC 响应（Map Local 或请求脚本 $done({response})）在 HTTP/2 下须将
+            // grpc-status 等放到 trailing HEADERS，避免客户端判定缺少 gRPC 状态尾帧。
+            message.delete_header("Content-Length");
+            let data = std::mem::take(&mut message.body);
+            response_from_message(message, full_trailers(data, Some(trailers)), false, None)?
+        } else {
+            response_from_message(message, full(vec![]), true, None)?
+        };
         let body = std::mem::replace(response.body_mut(), full(vec![]));
         *response.body_mut() = DrivenBody::new(body, None, transaction, Some(permit)).boxed_unsync();
         Ok(response)
     }
+}
+pub(crate) fn is_grpc_content_type(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type") && {
+            let ct = v.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            ct == "application/grpc" || ct.starts_with("application/grpc+")
+        }
+    })
+}
+fn extract_grpc_trailers(headers: &mut Vec<(String, String)>) -> Option<http::HeaderMap> {
+    let mut trailers = http::HeaderMap::new();
+    headers.retain(|(k, v)| {
+        let is_trailer = k.eq_ignore_ascii_case("grpc-status")
+            || k.eq_ignore_ascii_case("grpc-message")
+            || k.eq_ignore_ascii_case("grpc-status-details-bin");
+        if is_trailer {
+            if let (Ok(name), Ok(val)) = (
+                http::header::HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
+                http::HeaderValue::from_str(v),
+            ) {
+                trailers.append(name, val);
+                return false;
+            }
+        }
+        true
+    });
+    (!trailers.is_empty()).then_some(trailers)
 }
 fn strip_default_port<'a>(scheme: &str, authority: &'a str) -> &'a str {
     let default = match scheme {
@@ -572,7 +630,7 @@ fn strip_default_port<'a>(scheme: &str, authority: &'a str) -> &'a str {
     };
     authority.strip_suffix(default).unwrap_or(authority)
 }
-fn sanitize_accept_encoding(h: &mut http::HeaderMap) {
+pub(crate) fn sanitize_accept_encoding(h: &mut http::HeaderMap) {
     let Some(raw) = h
         .get("accept-encoding")
         .and_then(|v| v.to_str().ok())
@@ -1878,6 +1936,143 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
             assert_eq!(got, Bytes::from_static(br#"{"ok":1}"#));
             let ae = seen_ae.lock().unwrap().clone();
             assert_eq!(ae, "gzip, deflate, br");
+            drop(client);
+            driving.abort();
+            serving.abort();
+            peer.abort();
+        }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn grpc_over_http2_local_and_script_responses_send_status_in_trailers() {
+        tokio::task::LocalSet::new().run_until(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = tokio::task::spawn_local(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::task::spawn_local(async move {
+                        let service = service_fn(|_req: Request<Incoming>| async move {
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header("content-type", "application/grpc")
+                                    .body(full_trailers(vec![0, 0, 0, 0, 1, 0x2a], Some(trailers)))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(socket), service)
+                            .await;
+                    });
+                }
+            });
+
+            let mut resources = oryn_http_inspect::Resources::new();
+            resources.insert(
+                "empty.js".into(),
+                Arc::<[u8]>::from(
+                    &b"$done({response:{status:200,headers:{'Content-Type':'application/grpc','grpc-status':'0','grpc-message':''}}});"[..],
+                ),
+            );
+            resources.insert(
+                "resp.js".into(),
+                Arc::<[u8]>::from(
+                    &b"const h=Object.assign({},$response.headers);h['grpc-status']='0';$done({headers:h,body:$response.body});"[..],
+                ),
+            );
+            let ir = oryn_module::parse(
+                "[Map Local]\n\
+                 ^http://grpc\\.test/svc/DefaultWords$ data-type=base64 data=\"AAAAAAA=\" status-code=200 header=\"Content-Type:application/grpc|Content-Length:5|grpc-status:0\"\n\
+                 [Script]\n\
+                 empty = type=http-request, pattern=^http://grpc\\.test/svc/Empty$, script-path=empty.js\n\
+                 resp = type=http-response, pattern=^http://grpc\\.test/svc/View$, requires-body=1, binary-body-mode=1, script-path=resp.js\n",
+                Some(oryn_module::ModuleFormat::Surge),
+            )
+            .unwrap();
+            let plan = oryn_http_inspect::compile_module(&ir, &Default::default(), &resources).unwrap();
+            let inspector = Inspector {
+                scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                plan: Rc::new(plan),
+                outbound: Arc::new(Peer(addr)),
+                origin: "http://grpc.test".into(),
+                skip_verify: false,
+                transactions: Some(Arc::new(Semaphore::new(16))),
+                upstream_establish: Arc::new(Semaphore::new(8)),
+                bodies: Arc::new(Semaphore::new(body_budget_pages(6 * 1024 * 1024))),
+                max_body: oryn_http_inspect::MAX_BODY,
+            };
+            let (app, server) = tokio::io::duplex(65536);
+            let serving = tokio::task::spawn_local(inspector.serve(server, true));
+            let (mut client, driver) =
+                hyper::client::conn::http2::handshake(LocalExecutor, TokioIo::new(app))
+                    .await
+                    .unwrap();
+            let driving = tokio::task::spawn_local(driver);
+
+            // 1. Map Local 带 5 字节空帧的 gRPC 响应：grpc-status 在 HTTP/2 trailers 中。
+            let r1 = client
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("http://grpc.test/svc/DefaultWords")
+                        .header("content-type", "application/grpc")
+                        .body(full(vec![0, 0, 0, 0, 0]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), 200);
+            assert!(r1.headers().get("grpc-status").is_none());
+            let c1 = r1.into_body().collect().await.unwrap();
+            assert_eq!(
+                c1.trailers().and_then(|t| t.get("grpc-status")).and_then(|v| v.to_str().ok()),
+                Some("0")
+            );
+            assert_eq!(c1.to_bytes(), Bytes::from_static(&[0, 0, 0, 0, 0]));
+
+            // 2. 空正文 gRPC 本地响应（Trailers-Only）：grpc-status 留在初始头中。
+            let r2 = client
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("http://grpc.test/svc/Empty")
+                        .header("content-type", "application/grpc")
+                        .body(full(vec![0, 0, 0, 0, 0]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), 200);
+            assert_eq!(
+                r2.headers().get("grpc-status").and_then(|v| v.to_str().ok()),
+                Some("0")
+            );
+            let c2 = r2.into_body().collect().await.unwrap();
+            assert!(c2.to_bytes().is_empty());
+
+            // 3. 上游 gRPC 响应经 response 脚本改写（脚本往 headers 补写了 grpc-status）：
+            //    初始头不重复带 grpc-status，trailers 正确送达 grpc-status: 0。
+            let r3 = client
+                .send_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri("http://grpc.test/svc/View")
+                        .header("content-type", "application/grpc")
+                        .body(full(vec![0, 0, 0, 0, 0]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r3.status(), 200);
+            assert!(r3.headers().get("grpc-status").is_none());
+            let c3 = r3.into_body().collect().await.unwrap();
+            assert_eq!(
+                c3.trailers().and_then(|t| t.get("grpc-status")).and_then(|v| v.to_str().ok()),
+                Some("0")
+            );
+            assert_eq!(c3.to_bytes(), Bytes::from_static(&[0, 0, 0, 0, 1, 0x2a]));
+
             drop(client);
             driving.abort();
             serving.abort();
