@@ -281,12 +281,14 @@ impl Client {
         config.transport_config(Arc::new(transport));
         let endpoint = match self.via() {
             Via::Direct => {
-                let local: SocketAddr = if self.addr.is_ipv6() {
-                    "[::]:0".parse().unwrap()
-                } else {
-                    "0.0.0.0:0".parse().unwrap()
-                };
-                quinn::Endpoint::client(local)?
+                // 通过 bind_std_udp 绑定并注册 Android protect_fd / 物理接口，防止直连 DoQ / DoH3 回流进 TUN。
+                let socket = oryn_udp::iface::bind_std_udp(self.addr.is_ipv6())?;
+                quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    socket,
+                    Arc::new(quinn::TokioRuntime),
+                )?
             }
             Via::Proxy(o) => {
                 let pc = o.bind_udp(&TargetAddr::Ip(self.addr)).await?;

@@ -94,14 +94,15 @@ impl RuleSet {
         use_ip: bool,
     ) -> bool {
         let ip = dst.ip();
+        let match_ip = use_ip && !ip.is_unspecified();
         match self {
             RuleSet::Domain(d) => ctx.domain.as_deref().is_some_and(|x| d.contains(x)),
-            RuleSet::IpCidr(s) => use_ip && s.contains(ip),
+            RuleSet::IpCidr(s) => match_ip && s.contains(ip),
             RuleSet::Classical(c) => {
                 ctx.domain.as_deref().is_some_and(|d| c.matches_domain(d))
-                    || use_ip && c.ips.contains(ip)
-                    || use_ip && geo.matches_any(c.geoip.iter().map(String::as_str), ip)
-                    || (use_ip
+                    || match_ip && c.ips.contains(ip)
+                    || match_ip && geo.matches_any(c.geoip.iter().map(String::as_str), ip)
+                    || (match_ip
                         && !c.asns.is_empty()
                         && asn
                             .asn(ip)
@@ -700,5 +701,30 @@ mod tests {
         store.slot(0).unwrap().set(set, SystemTime::now());
         assert!(store.matches_domain(0, "X.A.COM."));
         assert_eq!(store.slot(0).unwrap().info().count, 1);
+    }
+
+    #[test]
+    fn unspecified_ip_does_not_match_lan_or_cidr_rule_sets() {
+        let geo = GeoIp::default();
+        let asn = GeoIp::default();
+        let (classical, _) = build_inline(
+            &[
+                "GEOIP,LAN".to_string(),
+                "IP-CIDR,0.0.0.0/8".to_string(),
+                "IP-CIDR,198.18.0.0/15".to_string(),
+                "DOMAIN-SUFFIX,lan.test".to_string(),
+            ],
+            Behavior::Classical,
+        );
+        let (ipcidr, _) = build_inline(&["0.0.0.0/8".to_string(), "::/128".to_string()], Behavior::IpCidr);
+        let unknown_v4 = flow("0.0.0.0:443", Some("v2ex.com"), Network::Tcp);
+        let unknown_v6 = flow("[::]:443", Some("v2ex.com"), Network::Tcp);
+        assert!(!classical.matches_flow(&unknown_v4, &geo, &asn));
+        assert!(!classical.matches_flow(&unknown_v6, &geo, &asn));
+        assert!(!ipcidr.matches_flow(&unknown_v4, &geo, &asn));
+        assert!(!ipcidr.matches_flow(&unknown_v6, &geo, &asn));
+        // 域名条目与真实局域网 IP 仍正常命中
+        assert!(classical.matches_flow(&flow("0.0.0.0:443", Some("a.lan.test"), Network::Tcp), &geo, &asn));
+        assert!(classical.matches_flow(&flow("192.168.1.1:443", None, Network::Tcp), &geo, &asn));
     }
 }
