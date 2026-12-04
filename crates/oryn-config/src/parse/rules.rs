@@ -9,14 +9,35 @@ use crate::yaml::{get, scalar};
 use crate::{ConfigError, IpCidr};
 
 /// 规则末尾可能出现的选项（均不影响 Oryn 的匹配）。
-const OPTIONS: [&str; 6] = [
+const OPTIONS: [&str; 8] = [
     "no-resolve",
     "src",
     "extended-matching",
     "dns-failed",
     "pre-matching",
     "no-track",
+    "force-remote-dns",
+    "no-alert",
 ];
+
+/// 判断规则末尾段是否为已知选项（含 Surge 的 `interface=`、`allow-other-interface=` 等键值选项）。
+fn is_rule_option(field: &str) -> bool {
+    let lower = field.trim().to_ascii_lowercase();
+    if OPTIONS.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.split_once('=').is_some_and(|(k, _)| {
+        matches!(
+            k.trim(),
+            "interface"
+                | "allow-other-interface"
+                | "notification-text"
+                | "notification-interval"
+                | "update-interval"
+                | "headers"
+        )
+    })
+}
 
 /// 拆分一行规则为（类型，值，策略）。`MATCH` / `FINAL` 的值为空。
 ///
@@ -56,8 +77,7 @@ pub(super) fn split_module_rule_line(
         return Some((ty, String::new(), policy.to_string()));
     }
     let min_fields = if default_policy.is_some() { 2 } else { 3 };
-    while fields.len() > min_fields && OPTIONS.contains(&fields.last()?.to_ascii_lowercase().as_str())
-    {
+    while fields.len() > min_fields && is_rule_option(fields.last()?) {
         fields.pop();
     }
     if fields.len() == 2 {
@@ -72,6 +92,13 @@ pub(super) fn split_module_rule_line(
         return None;
     }
     let policy = fields.pop()?.to_string();
+    // 兼容把 `no-resolve` 写在策略前的写法：`IP-CIDR,1.2.3.4/32,no-resolve,REJECT`
+    if fields.len() >= 3
+        && matches!(ty.as_str(), "IP-CIDR" | "IP-CIDR6" | "IP-ASN" | "GEOIP")
+        && is_rule_option(fields.last()?)
+    {
+        fields.pop();
+    }
     let value = fields[1..].join(",");
     if value.is_empty() || policy.is_empty() {
         return None;
@@ -84,20 +111,34 @@ pub(super) fn rule_options(line: &str) -> Vec<String> {
     rule_options_min(line, 3)
 }
 
-/// 模块规则末尾的选项（支持两字段 Loon 规则）。
+/// 模块规则末尾的选项（支持两字段 Loon 规则与前置 `no-resolve`）。
 pub(super) fn module_rule_options(line: &str, allow_two_fields: bool) -> Vec<String> {
-    rule_options_min(line, if allow_two_fields { 2 } else { 3 })
+    let mut out = rule_options_min(line, if allow_two_fields { 2 } else { 3 });
+    let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+    if fields.len() >= 4 {
+        let ty = fields[0].to_ascii_uppercase();
+        if matches!(ty.as_str(), "IP-CIDR" | "IP-CIDR6" | "IP-ASN" | "GEOIP") {
+            let candidate = fields[2].to_ascii_lowercase();
+            if OPTIONS.contains(&candidate.as_str()) && !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
 }
 
 fn rule_options_min(line: &str, min_fields: usize) -> Vec<String> {
     let mut fields: Vec<&str> = line.split(',').map(str::trim).collect();
     let mut out = Vec::new();
     while fields.len() > min_fields {
-        let last = fields[fields.len() - 1].to_ascii_lowercase();
-        if !OPTIONS.contains(&last.as_str()) {
+        let raw = fields[fields.len() - 1];
+        if !is_rule_option(raw) {
             break;
         }
-        out.push(last);
+        let last = raw.to_ascii_lowercase();
+        if OPTIONS.contains(&last.as_str()) {
+            out.push(last);
+        }
         fields.pop();
     }
     out
@@ -134,6 +175,42 @@ fn parse_item(line: &str, sets: &mut SetLookup, depth: usize) -> Result<Option<S
     let ty = ty.trim().to_ascii_uppercase();
     let split = if matches!(ty.as_str(), "AND" | "OR" | "NOT") {
         rest.rfind(')').map_or(rest.len(), |i| i + 1)
+    } else if matches!(ty.as_str(), "URL-REGEX" | "DOMAIN-REGEX" | "USER-AGENT") {
+        // 正则中允许出现量词逗号（如 `{1,4}`）与引号包裹，不能在第一个逗号处截断。
+        let mut depth = 0usize;
+        let mut quote = None;
+        let mut escape = false;
+        let mut cut = rest.len();
+        for (i, c) in rest.char_indices() {
+            if let Some(q) = quote {
+                if escape {
+                    escape = false;
+                } else if c == '\\' {
+                    escape = true;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if matches!(c, '"' | '\'') && rest[..i].trim().is_empty() {
+                quote = Some(c);
+                continue;
+            }
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    // 仅当逗号后是已知规则选项时切分，否则仍属于正则正文。
+                    let after = rest[i + 1..].trim();
+                    if after.split(',').all(is_rule_option) {
+                        cut = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cut
     } else {
         rest.find(',').unwrap_or(rest.len())
     };
@@ -262,8 +339,12 @@ fn parse_body(
         "DOMAIN-KEYWORD" => RuleKind::DomainKeyword(value.to_ascii_lowercase()),
         "DOMAIN-WILDCARD" => RuleKind::DomainWildcard(value.to_ascii_lowercase()),
         "DOMAIN-REGEX" => {
-            regex::Regex::new(value).map_err(|_| format!("invalid regex `{value}`"))?;
-            RuleKind::DomainRegex(value.to_string())
+            let raw = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(value);
+            regex::Regex::new(raw).map_err(|_| format!("invalid regex `{value}`"))?;
+            RuleKind::DomainRegex(raw.to_string())
         }
         "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr(
             IpCidr::parse(value).ok_or_else(|| format!("`{value}` is not a valid CIDR"))?,
@@ -280,7 +361,7 @@ fn parse_body(
                     .map_err(|_| format!("`{value}` is not a valid ASN"))?,
             )
         }
-        "DST-PORT" => RuleKind::DstPort(parse_ports(&[value.to_string()])?),
+        "DST-PORT" | "DEST-PORT" => RuleKind::DstPort(parse_ports(&[value.to_string()])?),
         "NETWORK" => match value.to_ascii_lowercase().as_str() {
             "tcp" => RuleKind::Network(NetworkKind::Tcp),
             "udp" => RuleKind::Network(NetworkKind::Udp),
@@ -296,8 +377,12 @@ fn parse_body(
         }),
         "USER-AGENT" => RuleKind::UserAgent(value.to_string()),
         "URL-REGEX" => {
-            regex::Regex::new(value).map_err(|_| format!("invalid regex `{value}`"))?;
-            RuleKind::UrlRegex(value.to_string())
+            let raw = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(value);
+            regex::Regex::new(raw).map_err(|_| format!("invalid regex `{value}`"))?;
+            RuleKind::UrlRegex(raw.to_string())
         }
         // 只在 Android 上编译进规则表。其它平台在 `parse` 里记一条说明后跳过。
         "PROCESS-NAME" if cfg!(target_os = "android") => {

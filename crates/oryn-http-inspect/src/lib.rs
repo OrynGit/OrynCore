@@ -1231,7 +1231,7 @@ impl Plan {
                     if action.needs_body() {
                         return true;
                     }
-                    if rule.dialect == ModuleFormat::Surge
+                    if rule.dialect != ModuleFormat::Loon
                         && url_rewritten
                         && matches!(action, Action::Url(..))
                     {
@@ -1465,7 +1465,7 @@ impl Plan {
                 if !body_available && action.needs_body() {
                     continue;
                 }
-                if rule.dialect == ModuleFormat::Surge
+                if rule.dialect != ModuleFormat::Loon
                     && url_rewritten
                     && matches!(action, Action::Url(..))
                 {
@@ -1534,7 +1534,14 @@ impl Plan {
                     _ => {
                         flush_json(m, &mut pending_json, self.max_body, pending_source);
                         match perform(action, m, request, &captures, self.max_body) {
-                            Ok(Some(response)) => return Ok(Some(response)),
+                            Ok(Some(response)) => {
+                                if is_response {
+                                    // 响应阶段触发 reject* 等终结动作时，用合成响应替换上游响应并中止后续规则。
+                                    *m = response;
+                                    return Ok(None);
+                                }
+                                return Ok(Some(response));
+                            }
                             Ok(None) => {
                                 if matches!(action, Action::Url(..)) {
                                     url_rewritten = true;

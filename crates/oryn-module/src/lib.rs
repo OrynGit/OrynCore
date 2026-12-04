@@ -9,6 +9,7 @@ pub const MAX_LINES: usize = 32768;
 pub enum ModuleFormat {
     Surge,
     Loon,
+    Egern,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleSource {
@@ -79,33 +80,52 @@ impl std::fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 pub fn detect_format(text: &str) -> ModuleFormat {
     if egern::is_egern_yaml(text) {
-        return ModuleFormat::Surge;
+        return ModuleFormat::Egern;
     }
-    // 转换仓库会保留 Loon 元数据，实际 section 与脚本语法比注释元数据更可靠。
-    if text.lines().any(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "[body rewrite]" | "[header rewrite]" | "[map local]"
-        )
-    }) {
-        return ModuleFormat::Surge;
-    }
+    // 转换仓库（Script-Hub / LoonKissSurge 等）经常把 `#!loon_version`、`#!openurl` 等 Loon
+    // 注释元数据原样保留在转换后的 Surge 模块中；同时 Surge 3 的位置式 `[Script]`（`http-request ^...`）
+    // 与 Loon 旧版语法相似。因此需要通读全文件，按强弱语法特征分层判定，不因单行元数据提前返回。
     let mut section = String::new();
-    let mut has_loon_meta = false;
-    let mut has_surge_script = false;
+    let mut surge_definitive = false;
+    let mut loon_definitive = false;
+    let mut surge_strong = false;
+    let mut loon_strong = false;
+    let mut loon_positional_script = false;
+    let mut loon_meta = false;
+    let mut surge_meta = false;
+    let mut in_block_comment = false;
     for raw in text.lines() {
         let s = raw.trim();
         if s.is_empty() {
             continue;
         }
+        if in_block_comment {
+            if s.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if s.starts_with("/*") {
+            if !s.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
         if let Some(rest) = s.strip_prefix("#!") {
             let key = rest.split('=').next().unwrap_or("").trim();
-            if key.eq_ignore_ascii_case("loon_version")
-                || key.eq_ignore_ascii_case("openurl")
+            if key.eq_ignore_ascii_case("arguments")
+                || key.eq_ignore_ascii_case("arguments-desc")
+                || key.eq_ignore_ascii_case("requirement")
+            {
+                surge_definitive = true;
+            } else if key.eq_ignore_ascii_case("category") {
+                surge_meta = true;
+            } else if key.eq_ignore_ascii_case("loon_version")
                 || key.eq_ignore_ascii_case("select")
+                || key.eq_ignore_ascii_case("openurl")
                 || key.eq_ignore_ascii_case("date")
             {
-                has_loon_meta = true;
+                loon_meta = true;
             }
             continue;
         }
@@ -115,46 +135,72 @@ pub fn detect_format(text: &str) -> ModuleFormat {
         if s.starts_with('[') && s.ends_with(']') {
             section = s[1..s.len() - 1].trim().to_ascii_lowercase();
             if matches!(section.as_str(), "rewrite" | "argument") {
-                return ModuleFormat::Loon;
+                loon_definitive = true;
+            } else if matches!(
+                section.as_str(),
+                "body rewrite" | "header rewrite" | "map local" | "panel" | "ssid setting" | "replica"
+            ) {
+                surge_definitive = true;
+            } else if section == "url rewrite" {
+                surge_strong = true;
             }
             continue;
         }
         if section == "script" {
-            if s.starts_with("http-request ")
+            if s.starts_with("request if ")
+                || s.starts_with("response if ")
+                || s.contains(" then script(")
+            {
+                loon_definitive = true;
+            } else if s.starts_with("http-request ")
                 || s.starts_with("http-response ")
                 || s.starts_with("cron ")
                 || s.starts_with("generic ")
                 || s.starts_with("network-changed ")
                 || s.starts_with("engine-started ")
                 || s.starts_with("profile-reloaded ")
-                || s.starts_with("request if ")
-                || s.starts_with("response if ")
-                || s.contains(" then script(")
             {
-                return ModuleFormat::Loon;
-            }
-            if let Ok(parts) = split_top(s, ',') {
-                if parts.iter().any(|part| {
-                    part.split_once('=').is_some_and(|(k, _)| {
-                        let k = k.trim();
-                        k.eq_ignore_ascii_case("enabled") || k.eq_ignore_ascii_case("img-url")
-                    })
-                }) {
-                    return ModuleFormat::Loon;
+                loon_positional_script = true;
+                if let Ok(parts) = split_top(s, ',') {
+                    if parts.iter().any(|part| {
+                        part.split_once('=').is_some_and(|(k, _)| {
+                            let k = k.trim();
+                            k.eq_ignore_ascii_case("enabled")
+                                || k.eq_ignore_ascii_case("img-url")
+                                || k.eq_ignore_ascii_case("tag")
+                        })
+                    }) {
+                        loon_strong = true;
+                    }
                 }
-            }
-            if let Some((_, rhs)) = s.split_once('=') {
+            } else if let Some((_, rhs)) = s.split_once('=') {
                 if rhs.trim_start().starts_with("type=") {
-                    has_surge_script = true;
+                    surge_definitive = true;
                 }
             }
-        } else if matches!(section.as_str(), "url rewrite" | "rewrite")
+        } else if section == "url rewrite"
             && (s.starts_with("request if ") || s.starts_with("response if "))
         {
-            return ModuleFormat::Loon;
+            loon_definitive = true;
+        } else if section == "general" {
+            if let Some((k, v)) = s.split_once('=') {
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("real-ip") || k.eq_ignore_ascii_case("bypass-tun") {
+                    loon_strong = true;
+                }
+                if v.contains("%APPEND%") || v.contains("%INSERT%") {
+                    surge_strong = true;
+                }
+            }
+        } else if section == "mitm" && (s.contains("%APPEND%") || s.contains("%INSERT%")) {
+            surge_strong = true;
         }
     }
-    if has_loon_meta && !has_surge_script {
+    if loon_definitive && !surge_definitive {
+        ModuleFormat::Loon
+    } else if surge_definitive || surge_strong {
+        ModuleFormat::Surge
+    } else if loon_strong || loon_positional_script || (loon_meta && !surge_meta) {
         ModuleFormat::Loon
     } else {
         ModuleFormat::Surge
@@ -171,7 +217,7 @@ pub fn parse_named(
     if text.len() > MAX_MODULE_BYTES || text.lines().count() > MAX_LINES {
         return Err(ParseError("module exceeds size or line limit".into()));
     }
-    if egern::is_egern_yaml(text) {
+    if format == Some(ModuleFormat::Egern) || egern::is_egern_yaml(text) {
         return egern::parse_yaml(text, name);
     }
     let mut out = ModuleIR {
@@ -188,12 +234,25 @@ pub fn parse_named(
         warnings: vec![],
     };
     let mut section = String::new();
+    let mut in_block_comment = false;
     for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
         let source = ModuleSource {
             name: name.into(),
             line: i + 1,
         };
+        if in_block_comment {
+            if line.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if line.starts_with("/*") {
+            if !line.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
         if let Some(meta) = line.strip_prefix("#!") {
             parse_meta(meta, &mut out.meta);
             continue;
@@ -249,7 +308,19 @@ pub fn parse_named(
             })
             .map_or(1, |i| i + 1);
         if let Some(args) = out.meta.raw.get("arguments") {
-            for item in split_top(args, ',')? {
+            // 部分模块把整段 `#!arguments="K1:V1,K2:V2"` 用外层引号包裹，拆分前先剥离。
+            let args_unwrapped;
+            let args_src = if args.len() >= 2
+                && ((args.starts_with('"') && args.ends_with('"'))
+                    || (args.starts_with('\'') && args.ends_with('\'')))
+                && split_top(args, ',').is_ok_and(|items| items.len() == 1)
+            {
+                args_unwrapped = unquote(args)?;
+                args_unwrapped.as_str()
+            } else {
+                args.as_str()
+            };
+            for item in split_top(args_src, ',')? {
                 let (key, value) = item
                     .split_once(':')
                     .map_or((item, None), |(k, v)| (k, Some(v)));
@@ -310,35 +381,89 @@ fn argument(line: &str, source: ModuleSource) -> Result<ArgumentDef, ParseError>
     }
     let mut options = vec![];
     let mut typed = None;
-    let mut tag = None;
-    let mut desc = None;
+    let mut tag: Option<String> = None;
+    let mut desc: Option<String> = None;
+    // Loon `[Argument]` 规范中位置参数均写在 `tag=` / `desc=` 之前；未加引号的 `tag=` / `desc=`
+    // 文案内部若含逗号，后续非 `key=value` 词段应续接到当前文本属性，而非误作枚举值。
+    let mut active_text_attr: Option<&str> = None;
     for p in &parts[1..] {
-        if let Some(v) = p.strip_prefix("type=") {
-            typed = Some(v.trim().to_ascii_lowercase())
-        } else if let Some(v) = p.strip_prefix("tag=") {
-            tag = Some(unquote(v)?)
-        } else if let Some(v) = p.strip_prefix("desc=") {
-            desc = Some(unquote(v)?)
-        } else if p.starts_with(['"', '\'']) || !is_attribute(p) {
-            // 引号里的值（如带查询串的 URL）可以含 `=`；只有 `标识符=` 形式才是属性。
-            options.push(unquote(p)?);
+        let trimmed = p.trim();
+        let attr = (!trimmed.starts_with(['"', '\'', '`']))
+            .then(|| trimmed.split_once('='))
+            .flatten()
+            .filter(|(k, _)| {
+                let k = k.trim();
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            });
+        if let Some((k, v)) = attr {
+            let k_low = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            match k_low.as_str() {
+                "type" => {
+                    active_text_attr = None;
+                    typed = Some(unquote(v)?.trim().to_ascii_lowercase());
+                }
+                "tag" => {
+                    active_text_attr = Some("tag");
+                    tag = Some(unquote(v)?);
+                }
+                "desc" => {
+                    active_text_attr = Some("desc");
+                    desc = Some(unquote(v)?);
+                }
+                _ => {
+                    active_text_attr = None;
+                }
+            }
+        } else if active_text_attr == Some("desc") {
+            if let Some(d) = desc.as_mut() {
+                d.push_str(", ");
+                d.push_str(trimmed);
+            }
+        } else if active_text_attr == Some("tag") {
+            if let Some(t) = tag.as_mut() {
+                t.push_str(", ");
+                t.push_str(trimmed);
+            }
+        } else {
+            options.push(unquote(trimmed)?);
         }
     }
-    let value_type = typed.as_deref().unwrap_or(if kind == "switch" { "boolean" } else { "string" });
+    let value_type = typed
+        .as_deref()
+        .unwrap_or(if kind == "switch" { "boolean" } else { "string" });
     if !matches!(value_type, "string" | "number" | "boolean") {
-        return Err(ParseError(format!("unknown argument value type {value_type}")));
+        return Err(ParseError(format!(
+            "unknown argument value type {value_type}"
+        )));
     }
     if (kind == "switch") != (value_type == "boolean") {
-        return Err(ParseError(format!("argument control {kind} cannot use type {value_type}")));
+        return Err(ParseError(format!(
+            "argument control {kind} cannot use type {value_type}"
+        )));
     }
-    for value in &options {
+    for value in &mut options {
         let valid = match value_type {
             "number" => value.parse::<f64>().is_ok_and(|n| n.is_finite()),
-            "boolean" => matches!(value.as_str(), "true" | "false"),
+            "boolean" => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => {
+                    *value = "true".into();
+                    true
+                }
+                "false" | "0" => {
+                    *value = "false".into();
+                    true
+                }
+                _ => false,
+            },
             _ => true,
         };
         if !valid {
-            return Err(ParseError(format!("argument value does not match type {value_type}")));
+            return Err(ParseError(format!(
+                "argument value does not match type {value_type}"
+            )));
         }
     }
     let default = options
@@ -357,15 +482,9 @@ fn argument(line: &str, source: ModuleSource) -> Result<ArgumentDef, ParseError>
         source,
     })
 }
-/// `key=value` 形式的参数属性（`type=` / `tag=` / `desc=` 以及以后可能出现的同类键）。
-fn is_attribute(p: &str) -> bool {
-    p.split_once('=').is_some_and(|(k, _)| {
-        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    })
-}
 /// 按最外层分隔符切分，字符串、数组和括号内的分隔符保持原样。
 /// 拆开 Script-Hub 转换地址 `http://script.hub/file/_start_/<原地址>/_end_/<文件名>?type=…`，
-/// 返回原地址和由 `type` 推出的格式。Oryn 自己解析 Surge / Loon，不需要转换服务。
+/// 返回原地址和由 `type` 推出的格式。Oryn 自己解析 Surge / Loon / Egern，不需要转换服务。
 pub fn script_hub_source(url: &str) -> Option<(String, Option<ModuleFormat>)> {
     let lower = url.get(..19)?.to_ascii_lowercase();
     let rest = if lower.starts_with("http://script.hub/") {
@@ -384,9 +503,10 @@ pub fn script_hub_source(url: &str) -> Option<(String, Option<ModuleFormat>)> {
         .map_or("", |(_, q)| q)
         .split('&')
         .find_map(|kv| kv.strip_prefix("type="))
-        .and_then(|t| match t {
+        .and_then(|t| match t.to_ascii_lowercase().as_str() {
             "loon-plugin" => Some(ModuleFormat::Loon),
             "surge-module" => Some(ModuleFormat::Surge),
+            "egern-module" | "egern" => Some(ModuleFormat::Egern),
             _ => None,
         });
     Some((inner.to_owned(), format))
@@ -485,6 +605,7 @@ pub fn reject_status(policy: &str) -> Option<(u16, &'static str)> {
         "REJECT-TINYGIF" | "REJECT-IMG" => Some((200, "img")),
         "REJECT-DICT" => Some((200, "dict")),
         "REJECT-ARRAY" => Some((200, "array")),
+        "REJECT-VIDEO" => Some((200, "video")),
         _ => None,
     }
 }
@@ -515,9 +636,20 @@ pub fn split_top(text: &str, separator: char) -> Result<Vec<&str>, ParseError> {
             }
             continue;
         }
-        if matches!(c, '\'' | '"' | '`') {
-            quote = Some(c);
+        if c == '\\' {
+            // 引号外的反斜杠转义（如正则里的 `\(`、`\[`、`\{`、`\"`）不改变括号深度、引号状态或触发切分。
+            chars.next();
             continue;
+        }
+        if matches!(c, '\'' | '"' | '`') {
+            // 引号仅在词段开头或 `=` / `:` / 括号之后开启引号模式，避免未加引号的 JSON 正则（如 `offset_ms":\d+`）
+            // 中的字面引号吞掉后方的空格分隔符。
+            let before = text[start..i].trim_end();
+            let at_boundary = before.is_empty() || before.ends_with(['=', '(', '[', '{', ':']);
+            if at_boundary {
+                quote = Some(c);
+                continue;
+            }
         }
         if matches!(c, '(' | '[' | '{') {
             depth += 1;
@@ -595,7 +727,7 @@ pub fn bind(
     format: ModuleFormat,
     args: &[(String, String)],
 ) -> Result<Bound, ParseError> {
-    if egern::is_egern_yaml(text) {
+    if format == ModuleFormat::Egern || egern::is_egern_yaml(text) {
         return egern::bind_yaml(text, args);
     }
     let ir = parse(text, Some(format))?;
@@ -680,25 +812,40 @@ fn without_comment(line: &str) -> &str {
     let mut quote = None;
     let mut escape = false;
     let mut prev_space = false;
-    for (i, c) in line.char_indices() {
+    let mut prev_ch: Option<char> = None;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if let Some(q) = quote {
             if escape {
-                escape = false
+                escape = false;
             } else if c == '\\' && q != '`' {
-                escape = true
+                escape = true;
             } else if c == q {
-                quote = None
+                quote = None;
             }
+            prev_ch = Some(c);
             continue;
         }
-        if matches!(c, '"' | '\'' | '`') {
+        if c == '\\' {
+            // 引号外的转义（如未转义 JSON 内部的 `\"`）不改变引号奇偶性。
+            chars.next();
+            prev_space = false;
+            prev_ch = None;
+            continue;
+        }
+        if matches!(c, '"' | '\'' | '`')
+            && (prev_space || matches!(prev_ch, None | Some('=' | '(' | '[' | '{' | ':' | ',')))
+        {
             quote = Some(c);
+            prev_space = false;
+            prev_ch = Some(c);
             continue;
         }
         if prev_space && (c == '#' || c == ';' || line[i..].starts_with("//")) {
             return line[..i].trim_end();
         }
         prev_space = c.is_whitespace();
+        prev_ch = Some(c);
     }
     line
 }
@@ -841,5 +988,67 @@ s = type=http-response, pattern=^https://a\\.test/, script-path=a.js, enable=tru
 hostname = %APPEND% a.test
 ";
         assert_eq!(detect_format(converted_surge), ModuleFormat::Surge);
+        // 转换器把 Loon `#!loon_version` 保留进 Surge 模块，但正文含 `[Map Local]` / `%APPEND%` / `name = type=`
+        let surge_with_loon_header = "\
+#!name = Converted Surge
+#!loon_version = 3.2.4
+[Map Local]
+^https://ad\\.test/ data-type=text data=\"{}\"
+[MITM]
+hostname = %APPEND% ad.test
+";
+        assert_eq!(detect_format(surge_with_loon_header), ModuleFormat::Surge);
+        // Surge 3 位置式 `[Script]` 搭配 `[URL Rewrite]` 仍判为 Surge
+        let surge3 = "\
+#!name = Surge 3 Legacy
+#!system = ios
+[URL Rewrite]
+^https://ad\\.test/ - reject
+[Script]
+http-request ^https://api\\.test/ max-size=0,script-path=a.js
+";
+        assert_eq!(detect_format(surge3), ModuleFormat::Surge);
+    }
+
+    #[test]
+    fn split_top_escapes_without_comment_and_loon_argument_tag_commas() {
+        // 引号外的 `\(` 不增加括号深度，避免把后续 `, script-path=...` 吞进 pattern
+        let parts = split_top(
+            r"type=http-response, pattern=^https://a\.test/\?x=\(next, script-path=a.js",
+            ',',
+        )
+        .unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[2], "script-path=a.js");
+
+        // 词段中间的引号（如未加引号 JSON 正则）不开启引号模式
+        let body_parts = split_top(r#"offset_ms":\d+ offset_ms":0"#, ' ').unwrap();
+        assert_eq!(body_parts, [r#"offset_ms":\d+"#, r#"offset_ms":0"#]);
+
+        // 未转义 JSON 内含 `\"` 时，行尾 `//!REQUIREMENT` 仍正确剥离
+        let stripped = without_comment(
+            r#"^https://a\.test/ data="{"ext":"{\"k\":\"v\"}"}" status-code=200 //!REQUIREMENT "'YES' != 'NO'""#,
+        );
+        assert!(stripped.ends_with("status-code=200"), "{stripped}");
+
+        // Loon `[Argument]` 中未加引号的 `tag=` 与 `desc=` 含逗号时续接到对应文本属性
+        let ir = parse(
+            "/* block\ncomment */\n[Argument]\nflag = switch, true, false, tag = A, B, C-开关, desc = 说明1, 说明2\n",
+            Some(ModuleFormat::Loon),
+        )
+        .unwrap();
+        assert!(ir.warnings.is_empty(), "{:?}", ir.warnings);
+        assert_eq!(ir.arguments.len(), 1);
+        assert_eq!(ir.arguments[0].default.as_deref(), Some("true"));
+        assert_eq!(ir.arguments[0].tag.as_deref(), Some("A, B, C-开关"));
+        assert_eq!(ir.arguments[0].desc.as_deref(), Some("说明1, 说明2"));
+
+        // Surge 外层引号包裹的 `#!arguments="K1:V1,K2:V2"`
+        let ir = parse("#!arguments=\"K1:V1,K2:V2\"\n[Rule]\nDOMAIN,a.test,{{{K1}}}\n", None).unwrap();
+        assert_eq!(ir.arguments.len(), 2);
+        assert_eq!(ir.arguments[0].name, "K1");
+        assert_eq!(ir.arguments[0].default.as_deref(), Some("V1"));
+        assert_eq!(ir.arguments[1].name, "K2");
+        assert_eq!(ir.arguments[1].default.as_deref(), Some("V2"));
     }
 }

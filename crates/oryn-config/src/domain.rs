@@ -21,7 +21,7 @@ pub fn suffix_match(domain: &str, suffix: &str) -> bool {
 /// - `.a.com`：`a.com` 的所有子域名（不含 `a.com`）
 /// - `*.a.com`：`a.com` 的一级子域名；`*` 可出现在任意标签位置，每个 `*` 匹配一级
 /// - 其它：完整匹配
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DomainPattern {
     Exact(String),
     Suffix(String),

@@ -30,7 +30,8 @@ pub fn parse(root: &Yaml, b: &mut Builder) -> Vec<ModuleSpec> {
         let format = str_of(item, "format").and_then(|v| match v.to_ascii_lowercase().as_str() {
             "surge" => Some(ModuleFormat::Surge),
             "loon" => Some(ModuleFormat::Loon),
-            "auto" | "egern" => None,
+            "egern" => Some(ModuleFormat::Egern),
+            "auto" => None,
             other => {
                 b.warn(format!("modules[{index}] unknown format {other}"));
                 None
@@ -150,11 +151,12 @@ fn prefixed_hosts(value: &str) -> (bool, Vec<(bool, String)>) {
     (line.is_some(), hosts)
 }
 
-/// 按 `prefixed_hosts` 的结果插到列表前面或追加到后面，保持各自的相对顺序，跳过已有项。
+/// 按 `prefixed_hosts` 的结果插到列表前面或追加到后面，保持各自的相对顺序，跳过已有项（O(N) 去重）。
 fn merge_hosts(target: &mut Vec<String>, hosts: Vec<(bool, String)>) {
+    let mut seen: std::collections::HashSet<String> = target.iter().cloned().collect();
     let mut front = vec![];
     for (insert, host) in hosts {
-        if target.contains(&host) || front.contains(&host) {
+        if !seen.insert(host.clone()) {
             continue;
         }
         if insert {
@@ -261,14 +263,20 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                 dropped_final = true;
                 continue;
             }
+            // 剥离策略名外层引号（如 Surge/转换器生成的 `"PROXY"` / `"AI - Suit"`）。
+            let policy = policy
+                .strip_prefix('"')
+                .and_then(|p| p.strip_suffix('"'))
+                .or_else(|| policy.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')))
+                .unwrap_or(&policy);
             // URL-REGEX 的拒绝规则由 HTTP 检查编译为 reject 重写：它能看到每个请求（含 MITM），
             // Router 只看到明文连接的第一个请求。`policy-map` 把策略映射成拒绝时同样如此。
             if ty == "URL-REGEX"
-                && oryn_module::reject_status(&effective_policy(spec, &policy)).is_some()
+                && oryn_module::reject_status(&effective_policy(spec, policy)).is_some()
             {
                 continue;
             }
-            let Some((policy, fallback)) = module_policy(&b, spec, &policy) else {
+            let Some((policy, fallback)) = module_policy(&b, spec, policy) else {
                 b.warn(format!(
                     "module rule `{line}` refers to unknown policy `{policy}`; skipped"
                 ));
@@ -297,7 +305,7 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
         let mut root = yaml_rust2::yaml::Hash::new();
         root.insert(Yaml::String("rules".into()), Yaml::Array(lines));
         let added = rules::parse(&Yaml::Hash(root), &mut b)?;
-        let dest = if m.format == ModuleFormat::Surge {
+        let dest = if m.format != ModuleFormat::Loon {
             &mut surge
         } else {
             &mut loon
@@ -352,13 +360,15 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                 continue;
             };
             let key = key.trim();
-            if key.eq_ignore_ascii_case("always-real-ip") {
+            if key.eq_ignore_ascii_case("always-real-ip") || key.eq_ignore_ascii_case("real-ip") {
                 let (prefixed, hosts) = prefixed_hosts(value);
-                if !prefixed {
+                if !prefixed && m.format != ModuleFormat::Loon {
                     b.warn(format!(
                         "module General {key} without %APPEND%/%INSERT% is appended instead of replacing the list"
                     ));
                 }
+                let mut seen: std::collections::HashSet<crate::FakeIpFilter> =
+                    config.dns.fake_ip_filter.iter().cloned().collect();
                 let mut front = Vec::new();
                 for (insert, raw) in hosts {
                     let host = raw.trim();
@@ -375,11 +385,11 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                     };
                     let Some(entry) = entry else {
                         b.warn(format!(
-                            "module {label}: invalid always-real-ip pattern `{host}` ignored"
+                            "module {label}: invalid {key} pattern `{host}` ignored"
                         ));
                         continue;
                     };
-                    if config.dns.fake_ip_filter.contains(&entry) || front.contains(&entry) {
+                    if !seen.insert(entry.clone()) {
                         continue;
                     }
                     if insert {
@@ -401,8 +411,8 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
             };
             let (prefixed, hosts) = prefixed_hosts(value);
             // 不带前缀时也按追加处理：整体覆盖会让后加载的模块静默清掉主配置与其他模块的
-            // 列表，结果依赖模块顺序。重复项去掉。
-            if !prefixed {
+            // 列表，结果依赖模块顺序。Loon 插件不使用 `%APPEND%` 前缀，不额外告警。重复项去掉。
+            if !prefixed && m.format != ModuleFormat::Loon {
                 b.warn(format!(
                     "module General {key} without %APPEND%/%INSERT% is appended instead of replacing the list"
                 ));
@@ -430,7 +440,7 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                     })
                 {
                     let rest = rest.trim();
-                    if rest.eq_ignore_ascii_case("system") {
+                    if rest.eq_ignore_ascii_case("system") || rest.eq_ignore_ascii_case("syslib") {
                         config.dns.forward.insert(
                             0,
                             crate::ForwardRule {
@@ -465,14 +475,24 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                 {
                     let ips = v
                         .split(',')
-                        .filter_map(|x| match x.trim().parse() {
-                            Ok(ip) => Some(ip),
-                            Err(_) => {
-                                b.warn(format!(
-                                    "module {label}: invalid Host IP `{}` ignored",
-                                    x.trim()
-                                ));
-                                None
+                        .filter_map(|x| {
+                            let item = x.trim();
+                            // 跳过 Loon/Surge Host 附加选项（如 `use-in-proxy=true`）。
+                            if item.is_empty()
+                                || item.split_once('=').is_some_and(|(ok, _)| {
+                                    ok.trim().eq_ignore_ascii_case("use-in-proxy")
+                                })
+                            {
+                                return None;
+                            }
+                            match item.parse() {
+                                Ok(ip) => Some(ip),
+                                Err(_) => {
+                                    b.warn(format!(
+                                        "module {label}: invalid Host IP `{item}` ignored"
+                                    ));
+                                    None
+                                }
                             }
                         })
                         .collect::<Vec<_>>();
@@ -529,5 +549,52 @@ modules:
         assert!(cfg.dns.fake_ip_filter.iter().any(|f| matches!(f, crate::FakeIpFilter::Domain(p) if p.matches("exact.test"))));
         assert!(cfg.dns.forward.iter().any(|r| matches!(&r.target, crate::ForwardTarget::Servers(s) if s[0].host == "1.1.1.1")));
         assert!(cfg.dns.forward.iter().any(|r| matches!(&r.target, crate::ForwardTarget::Bootstrap)));
+    }
+
+    #[test]
+    fn egern_format_loon_general_and_extended_rules_merge_cleanly() {
+        let yaml = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+modules:
+  - format: egern
+    inline: |
+      name: Egern Merge Test
+      http_engine_hosts:
+        - api.egern.test:80
+      real_ip_domains:
+        - '*.real.egern.test'
+      rules:
+        - dest_port:
+            match: '443'
+            policy: DIRECT
+  - format: loon
+    inline: |
+      [General]
+      real-ip = *.loon-real.test
+      force-http-engine-hosts = api.loon.test:80
+      [Host]
+      sys.test = server:syslib
+      pinned.test = 1.2.3.4, use-in-proxy=true
+      [Rule]
+      IP-CIDR, 192.0.2.0/24, no-resolve, "DIRECT"
+      AND,((PROTOCOL,UDP),(DEST-PORT,443),(DOMAIN,a.test)),DIRECT,interface=en0,allow-other-interface=true
+      URL-REGEX, "^https://a\.test/\d{1,4}$", DIRECT
+"#;
+        let mut cfg = crate::parse_config(yaml).unwrap();
+        super::merge(&mut cfg).unwrap();
+        assert!(
+            cfg.warnings.is_empty(),
+            "unexpected merge warnings: {:?}",
+            cfg.warnings
+        );
+        assert!(cfg.force_http_hosts.iter().any(|h| h == "api.egern.test:80"));
+        assert!(cfg.force_http_hosts.iter().any(|h| h == "api.loon.test:80"));
+        assert!(cfg.dns.fake_ip_filter.iter().any(|f| matches!(f, crate::FakeIpFilter::Domain(p) if p.matches("a.real.egern.test"))));
+        assert!(cfg.dns.fake_ip_filter.iter().any(|f| matches!(f, crate::FakeIpFilter::Domain(p) if p.matches("a.loon-real.test"))));
+        assert!(cfg.dns.forward.iter().any(|r| matches!(&r.target, crate::ForwardTarget::Bootstrap)));
+        assert!(cfg.hosts.iter().any(|h| h.pattern.matches("pinned.test")));
+        assert!(cfg.rules.len() >= 4, "rules={:?}", cfg.rules);
     }
 }

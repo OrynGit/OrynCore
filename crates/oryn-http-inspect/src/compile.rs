@@ -57,12 +57,18 @@ impl Parser {
             }
             Token::Raw(s) => Ok(Expr::Literal(s.into())),
             Token::Regex(p, f) => Ok(Expr::Regex(Pattern::new(&p, &f)?)),
-            Token::Var(v) => Ok(self
-                .args
-                .get(&v)
-                .cloned()
-                .map(Expr::Literal)
-                .unwrap_or(Expr::Variable(v))),
+            Token::Var(v) => {
+                if let Some(val) = self.args.get(&v) {
+                    if val.is_null() {
+                        return Err(invalid(
+                            "missing plugin value is only permitted in an argument Object",
+                        ));
+                    }
+                    Ok(Expr::Literal(val.clone()))
+                } else {
+                    Ok(Expr::Variable(v))
+                }
+            }
             Token::Word(s) => serde_json::from_str(&s).map(Expr::Literal).map_err(invalid),
             Token::Sym(s) if s == "{" => {
                 let mut o = serde_json::Map::new();
@@ -262,11 +268,6 @@ fn validate_expr(
                 validate_expr(x, response, captures)?;
             }
         }
-        Expr::Literal(Value::Null) => {
-            return Err(invalid(
-                "missing plugin value is only permitted in an argument Object",
-            ))
-        }
         _ => {}
     }
     Ok(())
@@ -339,6 +340,26 @@ fn jq(filter: &str) -> io::Result<Action> {
         oryn_jq::Program::compile(filter).map_err(invalid)?,
     )))
 }
+fn jq_or_path(raw: &str, res: &Resources) -> io::Result<Action> {
+    if let Some((_, rhs)) = raw
+        .trim()
+        .split_once('=')
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("jq-path"))
+    {
+        let path = unquote(rhs.trim()).map_err(invalid)?;
+        let bytes = load(res, &path)?;
+        let bad_resource = |e: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid jq resource: {e}"),
+            )
+        };
+        let source = std::str::from_utf8(&bytes).map_err(|e| bad_resource(e.to_string()))?;
+        jq(source).map_err(|e| bad_resource(e.to_string()))
+    } else {
+        jq(raw)
+    }
+}
 fn action(name: &str, args: &[Expr], cond: &Condition, res: &Resources) -> io::Result<Vec<Action>> {
     let short = name
         .strip_prefix("request.")
@@ -350,13 +371,14 @@ fn action(name: &str, args: &[Expr], cond: &Condition, res: &Resources) -> io::R
         if !regex_position && contains_regex(arg) { return Err(invalid("Regex is only valid in a regex argument")); }
     }
     let counts = match short {
-        "url.replace" | "header.del" | "json.delete" | "json.jq" | "json.jq_file"
-        | "reject_dict" | "reject_array" | "reject_img" => 1..=1,
+        "url.replace" | "header.del" | "json.delete" | "json.jq" | "json.jq_file" => 1..=1,
+        "reject_dict" | "reject_array" | "reject_img" | "reject_tinygif" | "reject_video"
+        | "reject_drop" => 0..=1,
         "redirect" | "header.add" | "header.set" | "body.replace" | "json.add" | "json.replace" => {
             2..=2
         }
         "header.replace" => 3..=3,
-        "reject" => 1..=2,
+        "reject" => 0..=2,
         "body.mock" | "body.mock_file" => {
             if name.starts_with("response.") {
                 2..=4
@@ -435,14 +457,24 @@ fn action(name: &str, args: &[Expr], cond: &Condition, res: &Resources) -> io::R
             get(1)?.clone(),
         ),
         "reject" if args.len() == 2 => Action::RejectText(number(get(0)?)?, s(1)?),
-        "reject" | "reject_dict" | "reject_array" | "reject_img" => Action::Reject(
-            if args.is_empty() {
-                404
+        "reject" | "reject_dict" | "reject_array" | "reject_img" | "reject_tinygif"
+        | "reject_video" | "reject_drop" => {
+            let default_status = match name {
+                "reject" => 404,
+                "reject_drop" => 0,
+                _ => 200,
+            };
+            let status = if args.is_empty() {
+                default_status
             } else {
                 number(get(0)?)?
-            },
-            name.strip_prefix("reject_").unwrap_or("").into(),
-        ),
+            };
+            let kind = match name {
+                "reject_tinygif" => "img",
+                other => other.strip_prefix("reject_").unwrap_or(""),
+            };
+            Action::Reject(status, kind.into())
+        }
         n if n.ends_with(".header.add") => Action::HeaderAdd(s(0)?, get(1)?.clone()),
         n if n.ends_with(".header.set") => Action::HeaderSet(s(0)?, get(1)?.clone()),
         n if n.ends_with(".header.del") => Action::HeaderDelete(s(0)?),
@@ -453,7 +485,7 @@ fn action(name: &str, args: &[Expr], cond: &Condition, res: &Resources) -> io::R
         n if n.ends_with(".json.add") => Action::JsonAdd(s(0)?, loon_json_value(get(1)?)),
         n if n.ends_with(".json.replace") => Action::JsonReplace(s(0)?, loon_json_value(get(1)?)),
         n if n.ends_with(".json.delete") => Action::JsonDelete(s(0)?),
-        n if n.ends_with(".json.jq") => jq(&s(0)?)?,
+        n if n.ends_with(".json.jq") => jq_or_path(&s(0)?, res)?,
         n if n.ends_with(".json.jq_file") => {
             let bytes = load(res, &s(0)?)?;
             let bad_resource = |e: String| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid jq resource: {e}"));
@@ -550,8 +582,7 @@ fn loon(
         }
         if (response
             && (n.starts_with("request.")
-                || matches!(n.as_str(), "url.replace" | "redirect")
-                || n.starts_with("reject")))
+                || matches!(n.as_str(), "url.replace" | "redirect")))
             || (!response && n.starts_with("response."))
         {
             return Err(invalid("action is not available in this stage"));
@@ -597,6 +628,239 @@ fn loon(
     });
     Ok((response && !mock, c, actions))
 }
+fn parse_map_local_fields(rest: &str) -> io::Result<BTreeMap<&str, String>> {
+    let mut fields = BTreeMap::new();
+    let mut s = rest.trim();
+    if s.is_empty() {
+        return Err(invalid("incomplete rewrite"));
+    }
+    while !s.is_empty() {
+        let key_end = s
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(s.len());
+        let k = &s[..key_end];
+        let after_key = s[key_end..].trim_start();
+        let Some(after_eq) = after_key.strip_prefix('=') else {
+            return Err(invalid("Map Local field requires key=value"));
+        };
+        let val_start = after_eq.trim_start();
+        if val_start.is_empty() {
+            return Err(invalid("Map Local field requires key=value"));
+        }
+        let val_end = scan_map_local_value_end(val_start)?;
+        let raw_val = &val_start[..val_end];
+        if !matches!(k, "data" | "data-type" | "header" | "status-code")
+            || fields
+                .insert(k, unquote(raw_val).map_err(invalid)?)
+                .is_some()
+        {
+            return Err(invalid("unknown or duplicate Map Local field"));
+        }
+        s = val_start[val_end..].trim_start();
+    }
+    Ok(fields)
+}
+
+fn scan_map_local_value_end(s: &str) -> io::Result<usize> {
+    let Some(first) = s.chars().next() else {
+        return Ok(0);
+    };
+    if matches!(first, '"' | '\'' | '`') {
+        // 先按标准引号扫描；若闭合引号后紧跟非空白字符（常见于 `data="{"code": 0}"` 未转义内层 JSON 引号），
+        // 再回退到 JSON 括号深度扫描。
+        let mut std_end = None;
+        let mut escape = false;
+        let mut chars = s[first.len_utf8()..].char_indices().peekable();
+        while let Some((off, c)) = chars.next() {
+            let idx = first.len_utf8() + off;
+            if first == '`' {
+                if c == '`' {
+                    if chars.peek().is_some_and(|(_, nc)| *nc == '`') {
+                        chars.next();
+                    } else {
+                        std_end = Some(idx + 1);
+                        break;
+                    }
+                }
+            } else if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == first {
+                std_end = Some(idx + first.len_utf8());
+                break;
+            }
+        }
+        if let Some(end) = std_end {
+            let tail = &s[end..];
+            if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                return Ok(end);
+            }
+            if first == '"' && matches!(s.as_bytes().get(1), Some(b'{' | b'[')) {
+                if let Some(json_end) = scan_quoted_json_end(s) {
+                    return Ok(json_end);
+                }
+            }
+            return Ok(end);
+        }
+        return Err(invalid("unterminated quoted value"));
+    }
+    if matches!(first, '{' | '[') {
+        if let Some(end) = scan_json_container_end(s) {
+            return Ok(end);
+        }
+    }
+    Ok(s.find(char::is_whitespace).unwrap_or(s.len()))
+}
+
+fn scan_quoted_json_end(s: &str) -> Option<usize> {
+    // s 以 `"{` 或 `"[` 开头，内部可能含未转义的 `"`；按 `{}`/`[]` 深度找到配对闭合及紧跟的 `"`。
+    let inner = &s[1..];
+    let mut depth = 0usize;
+    let mut escape = false;
+    for (off, c) in inner.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if c == '\\' {
+            escape = true;
+            continue;
+        }
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let after = 1 + off + 1;
+                    if s.as_bytes().get(after) == Some(&b'"') {
+                        let end = after + 1;
+                        let tail = &s[end..];
+                        if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                            return Some(end);
+                        }
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn scan_json_container_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for (off, c) in s.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(off + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_known_script_option_key(raw: &str) -> bool {
+    let norm = raw.trim().replace('_', "-");
+    matches!(
+        norm.as_str(),
+        "type"
+            | "pattern"
+            | "script-path"
+            | "requires-body"
+            | "binary-body-mode"
+            | "binary-body"
+            | "full-header-mode"
+            | "timeout"
+            | "max-size"
+            | "tag"
+            | "argument"
+            | "enable"
+            | "enabled"
+            | "debug"
+            | "control-api"
+            | "wake-system"
+            | "img-url"
+            | "engine"
+            | "ability"
+            | "cronexp"
+            | "event-name"
+            | "script-update-interval"
+    )
+}
+
+fn split_space_separated_script_options(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut cur = raw.trim();
+    loop {
+        let Some((k, v)) = cur.split_once('=') else {
+            if !cur.is_empty() {
+                out.push(cur);
+            }
+            break;
+        };
+        let norm = k.trim().replace('_', "-");
+        let is_scalar = matches!(
+            norm.as_str(),
+            "type"
+                | "requires-body"
+                | "binary-body-mode"
+                | "binary-body"
+                | "full-header-mode"
+                | "timeout"
+                | "max-size"
+                | "enable"
+                | "enabled"
+                | "debug"
+                | "control-api"
+                | "wake-system"
+                | "script-update-interval"
+        );
+        let v_trimmed = v.trim_start();
+        if !is_scalar || v_trimmed.starts_with(['"', '\'', '`']) {
+            out.push(cur);
+            break;
+        }
+        let eq_offset = k.len() + 1 + (v.len() - v_trimmed.len());
+        let Some(ws_rel) = v_trimmed.find(char::is_whitespace) else {
+            out.push(cur);
+            break;
+        };
+        let split_at = eq_offset + ws_rel;
+        let rest = cur[split_at..].trim_start();
+        let next_is_known_opt = rest
+            .split_once('=')
+            .is_some_and(|(nk, _)| !nk.contains(char::is_whitespace) && is_known_script_option_key(nk));
+        if next_is_known_opt {
+            out.push(cur[..split_at].trim());
+            cur = rest;
+        } else {
+            out.push(cur);
+            break;
+        }
+    }
+    out
+}
+
 fn legacy(
     section: &str,
     line: &str,
@@ -608,12 +872,36 @@ fn legacy(
     let mut rest = line.trim();
     let head_count = if rest.starts_with("http-") { 2 } else { 1 };
     for _ in 0..head_count {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        // `[Map Local]` 的 URL 正则常用双引号包裹（且内部可能含空格），按引号边界取首个词段。
+        let end = if let Some(q @ ('"' | '\'')) = rest.chars().next() {
+            let mut escape = false;
+            let mut found = rest.len();
+            for (idx, c) in rest[1..].char_indices() {
+                if escape {
+                    escape = false;
+                } else if c == '\\' && q == '"' {
+                    escape = true;
+                } else if c == q {
+                    found = idx + 2;
+                    break;
+                }
+            }
+            found
+        } else {
+            rest.find(char::is_whitespace).unwrap_or(rest.len())
+        };
         v.push(&rest[..end]);
         rest = rest[end..].trim_start();
     }
-    v.extend(split_top(rest, ' ').map_err(invalid)?);
-    if v.len() < 2 {
+    let rest_after_head = rest;
+    let is_http_jq = v.first().is_some_and(|w| w.starts_with("http-") && w.ends_with("-jq"));
+    if !is_http_jq && section != "map local" {
+        v.extend(split_top(rest, ' ').map_err(invalid)?);
+    }
+    if v.len() < 2 && !is_http_jq && section != "map local" {
+        return Err(invalid("incomplete rewrite"));
+    }
+    if is_http_jq && v.len() < 2 {
         return Err(invalid("incomplete rewrite"));
     }
     let mut response = false;
@@ -622,8 +910,13 @@ fn legacy(
         response = v[0].starts_with("http-response");
         i = 1;
     }
+    let raw_pat = v[i]
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| v[i].strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(v[i]);
     let pat = Pattern::new(
-        v[i],
+        raw_pat,
         if dialect == ModuleFormat::Loon {
             "i"
         } else {
@@ -638,11 +931,15 @@ fn legacy(
             .map_err(invalid)
     };
     let mut actions = vec![];
-    if v[0].ends_with("-jq") {
-        actions.push(jq(&unquote(
-            v.get(i).ok_or_else(|| invalid("missing jq filter"))?,
-        )
-        .map_err(invalid)?)?);
+    if is_http_jq {
+        // `[Body Rewrite]` 的 `http-response-jq` / `http-request-jq` 在 URL 正则之后的整段都是 jq 表达式，
+        // 不能按空格再切分，避免双引号包裹的 JSON 路径（内部含未转义双引号与空格）被截断。
+        let raw_jq = rest_after_head.trim();
+        if raw_jq.is_empty() {
+            return Err(invalid("missing jq filter"));
+        }
+        let filter = unquote(raw_jq).map_err(invalid)?;
+        actions.push(jq_or_path(&filter, res)?);
         return Ok((response, c, actions));
     }
     if section == "body rewrite" {
@@ -656,18 +953,7 @@ fn legacy(
         return Ok((response, c, actions));
     }
     if section == "map local" {
-        let mut fields = BTreeMap::new();
-        for part in &v[i..] {
-            if let Some((k, x)) = part.split_once('=') {
-                if !matches!(k, "data" | "data-type" | "header" | "status-code")
-                    || fields.insert(k, unquote(x).map_err(invalid)?).is_some()
-                {
-                    return Err(invalid("unknown or duplicate Map Local field"));
-                }
-            } else {
-                return Err(invalid("Map Local field requires key=value"));
-            }
-        }
+        let fields = parse_map_local_fields(rest_after_head)?;
         let status = fields
             .get("status-code")
             .map(|s| s.parse::<u16>().map_err(invalid))
@@ -782,29 +1068,46 @@ fn legacy(
     if i >= v.len() {
         return Err(invalid("rewrite has no action"));
     }
-    let (op, params) = if section == "url rewrite"
-        && (dialect == ModuleFormat::Surge
-            || v.get(i + 1).is_some_and(|op| {
-                matches!(
-                    op.to_ascii_lowercase().replace('_', "-").as_str(),
-                    "header"
-                        | "302"
-                        | "307"
-                        | "301"
-                        | "308"
-                        | "reject"
-                        | "reject-200"
-                        | "reject-dict"
-                        | "reject-array"
-                        | "reject-img"
-                        | "reject-video"
-                )
-            }))
+    let is_url_rewrite_op = |s: &str| {
+        matches!(
+            s.to_ascii_lowercase().replace('_', "-").as_str(),
+            "header"
+                | "301"
+                | "302"
+                | "307"
+                | "308"
+                | "reject"
+                | "reject-drop"
+                | "reject-no-drop"
+                | "reject-200"
+                | "reject-dict"
+                | "reject-array"
+                | "reject-img"
+                | "reject-tinygif"
+                | "reject-video"
+        )
+    };
+    let (op, params) = if matches!(section, "url rewrite" | "rewrite")
+        && v.get(i).is_some_and(|w| w.eq_ignore_ascii_case("url"))
+        && v.get(i + 1).is_some_and(|w| is_url_rewrite_op(w))
     {
+        // Quantumult X / 社区转换写法：`^regex url reject-200` 或 `^regex url 302 https://target`
+        (v[i + 1], v[i + 2..].to_vec())
+    } else if matches!(section, "url rewrite" | "rewrite")
+        && v.len() == i + 2
+        && is_url_rewrite_op(v[i + 1])
+    {
+        // 三段式 URL Rewrite（Surge `[URL Rewrite]` 与 Loon `[Rewrite]` 通用）：`^regex <target-or-dash> <op>`
+        (v[i + 1], vec![v[i]])
+    } else if section == "url rewrite" && dialect != ModuleFormat::Loon {
         if v.len() > i + 2 {
             return Err(invalid("unexpected URL rewrite trailing fields"));
         }
-        (v.get(i + 1).copied().unwrap_or("header"), vec![v[i]])
+        if v.len() == i + 1 && is_url_rewrite_op(v[i]) {
+            (v[i], vec![])
+        } else {
+            (v.get(i + 1).copied().unwrap_or("header"), vec![v[i]])
+        }
     } else {
         (v[i], v[i + 1..].to_vec())
     };
@@ -838,15 +1141,22 @@ fn legacy(
             }
             actions.push(Action::Redirect(op.parse().unwrap(), pat, target));
         }
-        "reject" | "reject-drop" | "reject-200" | "reject-dict" | "reject-array" | "reject-img"
-        | "reject-video" => actions.push(Action::Reject(
-            match op {
-                "reject" => 404,
-                "reject-drop" => 0,
-                _ => 200,
-            },
-            op.strip_prefix("reject-").unwrap_or("").into(),
-        )),
+        "reject" | "reject-no-drop" | "reject-drop" | "reject-200" | "reject-dict"
+        | "reject-array" | "reject-img" | "reject-tinygif" | "reject-video" => {
+            let kind = match op {
+                "reject" | "reject-no-drop" => "",
+                "reject-tinygif" => "img",
+                other => other.strip_prefix("reject-").unwrap_or(""),
+            };
+            actions.push(Action::Reject(
+                match op {
+                    "reject" | "reject-no-drop" => 404,
+                    "reject-drop" => 0,
+                    _ => 200,
+                },
+                kind.into(),
+            ));
+        }
         "mock-response-body" | "mock-request-body" => {
             let mut fields = BTreeMap::new();
             for p in params {
@@ -891,10 +1201,16 @@ fn legacy(
             });
             response = false;
         }
-        "body-json-jq" => actions.push(jq(&unquote(
-            params.first().ok_or_else(|| invalid("missing jq"))?,
-        )
-        .map_err(invalid)?)?),
+        "body-json-jq" => {
+            let first = *params.first().ok_or_else(|| invalid("missing jq"))?;
+            let raw = if first.eq_ignore_ascii_case("jq-path") && params.get(1) == Some(&"=") {
+                let p = *params.get(2).ok_or_else(|| invalid("missing jq"))?;
+                format!("jq-path={p}")
+            } else {
+                unquote(first).map_err(invalid)?
+            };
+            actions.push(jq_or_path(&raw, res)?);
+        }
         "header-del" | "body-json-del" => {
             for x in params {
                 actions.push(if op == "header-del" {
@@ -906,34 +1222,51 @@ fn legacy(
         }
         "header-add" | "header-replace" | "body-json-add" | "body-json-replace"
         | "body-replace-regex" => {
-            if params.len() % 2 != 0 {
-                return Err(invalid("rewrite requires pairs"));
-            }
-            for p in params.chunks(2) {
-                let val = e(p[1])?;
-                actions.push(match op {
-                    "header-add" => Action::HeaderAdd(p[0].into(), val),
-                    "header-replace" => {
-                        if dialect == ModuleFormat::Surge {
-                            Action::HeaderReplace(p[0].into(), val)
-                        } else {
-                            Action::HeaderSet(p[0].into(), val)
-                        }
-                    }
-                    "body-replace-regex" => Action::BodyRegex(Pattern::new(p[0], "")?, val),
-                    "body-json-add" => Action::JsonAdd(
-                        p[0].into(),
-                        Expr::Literal(
-                            serde_json::from_str(p[1]).unwrap_or(Value::String(p[1].into())),
-                        ),
-                    ),
-                    _ => Action::JsonReplace(
-                        p[0].into(),
-                        Expr::Literal(
-                            serde_json::from_str(p[1]).unwrap_or(Value::String(p[1].into())),
-                        ),
-                    ),
+            // Surge `[Header Rewrite]` 的 `header-add` / `header-replace` 每行只改写单个请求/响应头，
+            // 未加引号的头值允许含空格（如 User-Agent）。
+            if section == "header rewrite"
+                && matches!(op, "header-add" | "header-replace")
+                && params.len() > 2
+            {
+                let joined = params[1..].join(" ");
+                let val = e(&joined)?;
+                actions.push(if op == "header-add" {
+                    Action::HeaderAdd(params[0].into(), val)
+                } else if dialect != ModuleFormat::Loon {
+                    Action::HeaderReplace(params[0].into(), val)
+                } else {
+                    Action::HeaderSet(params[0].into(), val)
                 });
+            } else {
+                if params.len() % 2 != 0 {
+                    return Err(invalid("rewrite requires pairs"));
+                }
+                for p in params.chunks(2) {
+                    let val = e(p[1])?;
+                    actions.push(match op {
+                        "header-add" => Action::HeaderAdd(p[0].into(), val),
+                        "header-replace" => {
+                            if dialect != ModuleFormat::Loon {
+                                Action::HeaderReplace(p[0].into(), val)
+                            } else {
+                                Action::HeaderSet(p[0].into(), val)
+                            }
+                        }
+                        "body-replace-regex" => Action::BodyRegex(Pattern::new(p[0], "")?, val),
+                        "body-json-add" => Action::JsonAdd(
+                            p[0].into(),
+                            Expr::Literal(
+                                serde_json::from_str(p[1]).unwrap_or(Value::String(p[1].into())),
+                            ),
+                        ),
+                        _ => Action::JsonReplace(
+                            p[0].into(),
+                            Expr::Literal(
+                                serde_json::from_str(p[1]).unwrap_or(Value::String(p[1].into())),
+                            ),
+                        ),
+                    });
+                }
             }
         }
         "header-replace-regex" => {
@@ -1234,29 +1567,38 @@ fn script_rule(
                         || matches!(&token, Some(Token::Text(parts)) if parts.iter().any(|part| !matches!(part, TemplatePart::Literal(_))))) {
                     return Err(invalid(format!("script option {k} must be static (no variables or templates)")));
                 }
-                let mut v = p.expr()?;
-                if dialect == ModuleFormat::Loon && matches!(key.as_str(), "enable" | "timeout" | "debug") {
+                let v = if dialect == ModuleFormat::Loon
+                    && matches!(key.as_str(), "enable" | "timeout" | "debug")
+                {
                     if let Some(Token::Var(name)) = token {
                         let expected = if key == "timeout" { "number|string" } else { "boolean" };
                         let ty = arg_types.get(&name).map(String::as_str);
                         if !(if key == "timeout" { matches!(ty, Some("number" | "string")) } else { ty == Some("boolean") }) {
                             return Err(invalid(format!("script option {k} requires a declared {expected} argument: {name}")));
                         }
-                        if matches!(&v, Expr::Literal(Value::Null)) {
+                        if matches!(args.get(&name), Some(Value::Null)) {
+                            p.pos += 1;
                             let default = match key.as_str() {
                                 "enable" => Value::Bool(true),
                                 "debug" => Value::Bool(false),
                                 _ => Value::from(limits.default_timeout),
                             };
                             warnings.push(format!("script option {k}: missing argument {name}; using Oryn default {default}"));
-                            v = Expr::Literal(default);
+                            Expr::Literal(default)
+                        } else {
+                            p.expr()?
                         }
+                    } else {
+                        p.expr()?
                     }
-                }
+                } else {
+                    p.expr()?
+                };
                 let known = matches!(
                     key.as_str(),
                     "enable"
                         | "debug"
+                        | "control-api"
                         | "requires-body"
                         | "binary-body-mode"
                         | "full-header-mode"
@@ -1277,8 +1619,8 @@ fn script_rule(
                     continue;
                 }
                 let valid = match key.as_str() {
-                    "enable" | "debug" | "requires-body" | "binary-body-mode" | "full-header-mode"
-                    | "wake-system" => matches!(&v, Expr::Literal(Value::Bool(_))),
+                    "enable" | "debug" | "control-api" | "requires-body" | "binary-body-mode"
+                    | "full-header-mode" | "wake-system" => matches!(&v, Expr::Literal(Value::Bool(_))),
                     "timeout" | "script-update-interval" => {
                         matches!(&v, Expr::Literal(Value::Number(_) | Value::String(_)))
                     }
@@ -1359,11 +1701,15 @@ fn script_rule(
         } else {
             body.to_owned()
         };
-        for item in split_top(&body, ',').map_err(invalid)? {
+        let mut last_key: Option<String> = None;
+        for raw_item in split_top(&body, ',').map_err(invalid)? {
+            for item in split_space_separated_script_options(raw_item) {
             if let Some((k, v)) = item.split_once('=') {
                 let mut key = k.trim().replace('_', "-");
                 if key == "enabled" {
                     key = "enable".into();
+                } else if key == "binary-body" {
+                    key = "binary-body-mode".into();
                 }
                 let mut value = unquote(v.trim()).map_err(invalid)?;
                 if dialect == ModuleFormat::Loon && matches!(key.as_str(), "enable" | "timeout" | "debug") {
@@ -1388,14 +1734,21 @@ fn script_rule(
                         };
                     }
                 }
-                if options
-                    .insert(key, value)
-                    .is_some()
-                {
-                    return Err(invalid("duplicate script option"));
+                last_key = Some(key.clone());
+                if options.insert(key.clone(), value).is_some() {
+                    warnings.push(format!("duplicate script option {key}; using last value"));
+                }
+            } else if let Some(prev) = last_key.as_deref().filter(|k| {
+                matches!(*k, "cronexp" | "argument" | "pattern" | "tag")
+            }) {
+                // 未加引号的 `cronexp=0 8,20 * * *` 或 `argument=a,b` 在逗号处被切开，重新拼回前一项。
+                if let Some(existing) = options.get_mut(prev) {
+                    existing.push(',');
+                    existing.push_str(item);
                 }
             } else {
                 return Err(invalid("script option requires key=value"));
+            }
             }
         }
         let kind = options
@@ -1449,8 +1802,8 @@ fn script_rule(
     }
     for (k, v) in &options {
         match k.as_str() {
-            "enable" | "debug" | "requires-body" | "binary-body-mode" | "full-header-mode"
-            | "wake-system" => {
+            "enable" | "debug" | "control-api" | "requires-body" | "binary-body-mode"
+            | "full-header-mode" | "wake-system" => {
                 if !matches!(v.as_str(), "true" | "false" | "1" | "0") {
                     return Err(invalid(format!("invalid script option {k}")));
                 }
@@ -1509,7 +1862,7 @@ fn script_rule(
             return Err(invalid(format!("script option {key} must be static (no variables or templates)")));
         }
     }
-    for key in ["debug", "img-url"] {
+    for key in ["debug", "img-url", "control-api"] {
         if options.contains_key(key) {
             warnings.push(format!("script option {key} is unsupported by Oryn runtime and has no effect"));
         }
@@ -1838,5 +2191,116 @@ response if ${url} ~= /^https:\\/\\/api\\.example\\/feed$/i then response.json.r
         let cow = crate::decode_body_cow(&msg, MAX_BODY).unwrap();
         assert!(matches!(cow, crate::Cow::Owned(_)));
         assert_eq!(cow.len(), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn loon_dsl_null_reject_variants_and_jq_path_work() {
+        let text = "\
+[Argument]
+opt = input, tag=Optional
+[Rewrite]
+request if ${url} ~= /^https:\\/\\/ad\\.test\\/bare$/ then reject
+request if ${url} ~= /^https:\\/\\/ad\\.test\\/video$/ then reject_video(200)
+response if ${url} ~= /^https:\\/\\/ad\\.test\\/resp-reject$/ then reject_dict(200)
+response if ${url} ~= /^https:\\/\\/api\\.test\\/null$/ && ${response.header['Content-Encoding']} == null then response.json.replace([\"a\", \"b\"], [false, null])
+response if ${url} ~= /^https:\\/\\/api\\.test\\/jqfile$/ then response.json.jq(\"jq-path=filter.jq\")
+";
+        let ir = oryn_module::parse(text, Some(ModuleFormat::Loon)).unwrap();
+        let mut resources = Resources::new();
+        resources.insert("filter.jq".into(), Arc::<[u8]>::from(&b"del(.ad)"[..]));
+        let plan = compile_module(&ir, &BTreeMap::new(), &resources).unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(plan.request.len(), 2);
+        assert_eq!(plan.response.len(), 3);
+
+        // 0 参 reject -> 404；reject_video(200) -> 200 video/mp4
+        let mut req1 = Message { url: "https://ad.test/bare".into(), method: "GET".into(), status: None, headers: vec![], body: vec![] };
+        let r1 = plan.apply_request(&mut req1).unwrap().unwrap();
+        assert_eq!(r1.status, Some(404));
+
+        let mut req2 = Message { url: "https://ad.test/video".into(), method: "GET".into(), status: None, headers: vec![], body: vec![] };
+        let r2 = plan.apply_request(&mut req2).unwrap().unwrap();
+        assert_eq!(r2.status, Some(200));
+        assert_eq!(r2.header("Content-Type"), Some("video/mp4"));
+
+        // response 阶段 reject_dict(200) 直接替换响应为 {}
+        let req3 = Message { url: "https://ad.test/resp-reject".into(), method: "GET".into(), status: None, headers: vec![], body: vec![] };
+        let mut resp3 = Message { url: req3.url.clone(), method: "GET".into(), status: Some(200), headers: vec![], body: b"{\"ad\":1}".to_vec() };
+        plan.apply_response(&mut resp3, &req3).unwrap();
+        assert_eq!(resp3.body, b"{}");
+        assert_eq!(resp3.header("Content-Type"), Some("application/json"));
+
+        // 显式 null 字面量在 header 判空和 json.replace 中均可用
+        let req4 = Message { url: "https://api.test/null".into(), method: "GET".into(), status: None, headers: vec![], body: vec![] };
+        let mut resp4 = Message { url: req4.url.clone(), method: "GET".into(), status: Some(200), headers: vec![], body: br#"{"a":true,"b":1}"#.to_vec() };
+        plan.apply_response(&mut resp4, &req4).unwrap();
+        let v4: Value = serde_json::from_slice(&resp4.body).unwrap();
+        assert_eq!(v4, serde_json::json!({"a": false, "b": null}));
+
+        // response.json.jq("jq-path=...")
+        let req5 = Message { url: "https://api.test/jqfile".into(), method: "GET".into(), status: None, headers: vec![], body: vec![] };
+        let mut resp5 = Message { url: req5.url.clone(), method: "GET".into(), status: Some(200), headers: vec![], body: br#"{"ad":1,"ok":2}"#.to_vec() };
+        plan.apply_response(&mut resp5, &req5).unwrap();
+        let v5: Value = serde_json::from_slice(&resp5.body).unwrap();
+        assert_eq!(v5, serde_json::json!({"ok": 2}));
+
+        // 缺失插件参数在非参数对象中仍然报错，不因显式 null 放行而失效
+        let bad = "[Argument]\nopt = input, tag=Optional\n[Rewrite]\nrequest if ${url} == ${opt} then reject\n";
+        let bad_ir = oryn_module::parse(bad, Some(ModuleFormat::Loon)).unwrap();
+        let bad_plan = compile_module(&bad_ir, &BTreeMap::new(), &Resources::new()).unwrap();
+        assert!(bad_plan.request.is_empty());
+        assert!(bad_plan.warnings.iter().any(|w| w.contains("missing plugin value")), "{:?}", bad_plan.warnings);
+    }
+
+    #[test]
+    fn surge_map_local_json_quotes_body_jq_header_spaces_and_script_options() {
+        let text = "\
+[URL Rewrite]
+^https://qx\\.test/ad url reject-tinygif
+^https://s3\\.test/ad - reject-no-drop
+[Header Rewrite]
+^https://ua\\.test/ header-replace User-Agent Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/537.36
+[Body Rewrite]
+http-response-jq ^https://jq\\.test/api \"delpaths([[\"a\"], [\"b\", \"c\"]])\"
+[Map Local]
+^https://ml\\.test/api data-type=text data=\"{\"code\": 0, \"msg\": \"ok\"}\" header=\"Content-Type:application/json\" status-code=200
+[Script]
+http-response ^https://sp\\.test/ requires-body=1 script-path=a.js, binary-body=true, control-api=true, tag=S1, extra
+";
+        let ir = oryn_module::parse(text, Some(ModuleFormat::Surge)).unwrap();
+        let mut resources = Resources::new();
+        resources.insert("a.js".into(), Arc::<[u8]>::from(&b"$done({});"[..]));
+        let plan = compile_module(&ir, &BTreeMap::new(), &resources).unwrap();
+        assert!(plan.warnings.iter().all(|w| !w.contains("skipped")), "{:?}", plan.warnings);
+        assert_eq!(plan.request.len(), 4);
+        assert_eq!(plan.response.len(), 1);
+        assert_eq!(plan.scripts.len(), 1);
+        assert!(plan.scripts[0].requires_body);
+        assert!(plan.scripts[0].binary);
+        assert_eq!(plan.scripts[0].name, "S1,extra");
+
+        // Header Rewrite 带空格 User-Agent
+        let mut hreq = Message {
+            url: "https://ua.test/".into(),
+            method: "GET".into(),
+            status: None,
+            headers: vec![("User-Agent".into(), "Old".into())],
+            body: vec![],
+        };
+        plan.apply_request(&mut hreq).unwrap();
+        assert_eq!(hreq.header("User-Agent"), Some("Mozilla/5.0 (Macintosh; Intel Mac OS X) Safari/537.36"));
+
+        // Map Local 未转义内层 JSON 引号
+        let mut mreq = Message { url: "https://ml.test/api".into(), method: "GET".into(), status: None, headers: vec![], body: vec![] };
+        let mresp = plan.apply_request(&mut mreq).unwrap().unwrap();
+        assert_eq!(mresp.status, Some(200));
+        assert_eq!(std::str::from_utf8(&mresp.body).unwrap(), r#"{"code": 0, "msg": "ok"}"#);
+
+        // Body Rewrite 双引号 jq 含空格与 JSON 路径
+        let jreq = Message { url: "https://jq.test/api".into(), method: "GET".into(), status: None, headers: vec![], body: vec![] };
+        let mut jresp = Message { url: jreq.url.clone(), method: "GET".into(), status: Some(200), headers: vec![], body: br#"{"a":1,"b":{"c":2,"d":3}}"#.to_vec() };
+        plan.apply_response(&mut jresp, &jreq).unwrap();
+        let jv: Value = serde_json::from_slice(&jresp.body).unwrap();
+        assert_eq!(jv, serde_json::json!({"b": {"d": 3}}));
     }
 }

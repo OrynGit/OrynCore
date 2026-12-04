@@ -88,31 +88,20 @@ fn audit(
         e.path.as_deref().ok_or("missing module path")?,
     )?)
     .map_err(|e| e.to_string())?;
-    // 无扩展名的 Egern/YAML 也不能被 INI parser 当成空成功；这里只做保守结构识别，非 YAML 验证器。
-    let yaml_body = text
-        .lines()
-        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-        .is_some_and(|line| {
-            let line = line.trim_start_matches('\u{feff}').trim();
-            line == "---"
-                || line.split_once(':').is_some_and(|(key, value)| {
-                    !key.is_empty()
-                        && key
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                        && (value.is_empty() || value.starts_with(char::is_whitespace))
-                })
-        });
-    if source_path.ends_with(".yaml") || source_path.ends_with(".yml") || yaml_body {
-        out["status"] = json!("unsupported_yaml");
-        return Ok(());
-    }
     let explicit = hub.as_ref().and_then(|(_, format)| *format);
     let format = explicit.unwrap_or_else(|| {
         if source_path.ends_with(".sgmodule") {
             ModuleFormat::Surge
-        } else if source_path.ends_with(".plugin") || source_path.ends_with(".lpx") {
+        } else if source_path.ends_with(".plugin")
+            || source_path.ends_with(".lpx")
+            || source_path.ends_with(".plx")
+        {
             ModuleFormat::Loon
+        } else if source_path.ends_with(".yaml")
+            || source_path.ends_with(".yml")
+            || oryn_module::is_egern_yaml(&text)
+        {
+            ModuleFormat::Egern
         } else {
             oryn_module::detect_format(&text)
         }

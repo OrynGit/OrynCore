@@ -465,8 +465,11 @@ async fn load_candidate(
             let path = source.split(['?', '#']).next().unwrap_or(source).to_ascii_lowercase();
             if path.ends_with(".sgmodule") {
                 ModuleFormat::Surge
-            } else if path.ends_with(".plugin") || path.ends_with(".lpx") {
+            } else if path.ends_with(".plugin") || path.ends_with(".lpx") || path.ends_with(".plx")
+            {
                 ModuleFormat::Loon
+            } else if path.ends_with(".yaml") || path.ends_with(".yml") {
+                ModuleFormat::Egern
             } else {
                 oryn_module::detect_format(text)
             }
@@ -526,18 +529,24 @@ async fn load_candidate(
 }
 /// `key=` 之后的值：以 `"` 或 `'` 开头时取到配对引号（可含逗号），否则取到逗号或空白。
 fn option_value<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    // 兼容 `script-path=url` 与 `script-path = url`（等号前后允许空白），同时避免 `xdata=` 误匹配 `data=`。
+    let name = key.trim_end_matches('=');
     let mut from = 0;
-    while let Some(i) = s[from..].find(key) {
+    while let Some(i) = s[from..].find(name) {
         let at = from + i;
-        from = at + key.len();
-        // 必须是独立的选项名（前面是行首、逗号或空白），避免 `xdata=` 误匹配 `data=`。
-        if at > 0 && !s[..at].ends_with([',', ' ', '\t']) {
+        let after_name = at + name.len();
+        from = after_name;
+        if at > 0 && !s[..at].ends_with([',', ' ', '\t', '"', '\'']) {
             continue;
         }
-        let rest = s[from..].trim_start();
+        let after_ws = s[after_name..].trim_start_matches([' ', '\t']);
+        let Some(rest) = after_ws.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
         let value = match rest.chars().next() {
             Some(q @ ('"' | '\'')) => rest[1..].split_once(q).map(|(v, _)| v),
-            _ => rest.split([',', ' ', '\t']).next(),
+            _ => rest.split([',', ' ', '\t', '"', '\'']).next(),
         };
         return value.map(str::trim).filter(|v| !v.is_empty());
     }
@@ -552,26 +561,40 @@ fn resource_references(m: &oryn_module::ModuleIR) -> Vec<String> {
         r#"mock_file\(\s*(?:"[^"]*"|'[^']*')\s*,\s*(?:"([^"]+)"|'([^']+)')"#,
     )
     .unwrap();
-    for s in m
-        .rewrites
-        .iter()
-        .map(|r| r.text.as_str())
-        .chain(m.scripts.iter().map(|s| s.text.as_str()))
-    {
+    for r in &m.rewrites {
+        let s = r.text.as_str();
         for c in calls.captures_iter(s).chain(mocks.captures_iter(s)) {
             if let Some(v) = c.get(1).or_else(|| c.get(2)) {
                 out.insert(v.as_str().to_owned());
             }
         }
-        for key in ["script-path=", "data-path="] {
+        for key in ["script-path=", "data-path=", "jq-path="] {
             if let Some(path) = option_value(s, key) {
                 out.insert(path.into());
             }
         }
-        let file_data = option_value(s, "data-type=").is_some_and(|t| t == "file")
-            || s.contains("data-type = file");
+        // `[Map Local]` 省略 `data-type` 时默认按 `file` 加载 `data=` 指向的资源。
+        let data_type = option_value(s, "data-type=");
+        let file_data = if r.section == "map local" {
+            data_type.is_none_or(|t| t.eq_ignore_ascii_case("file"))
+        } else {
+            data_type.is_some_and(|t| t.eq_ignore_ascii_case("file"))
+        };
         if file_data {
             if let Some(path) = option_value(s, "data=") {
+                out.insert(path.into());
+            }
+        }
+    }
+    for sc in &m.scripts {
+        let s = sc.text.as_str();
+        for c in calls.captures_iter(s).chain(mocks.captures_iter(s)) {
+            if let Some(v) = c.get(1).or_else(|| c.get(2)) {
+                out.insert(v.as_str().to_owned());
+            }
+        }
+        for key in ["script-path=", "data-path=", "jq-path="] {
+            if let Some(path) = option_value(s, key) {
                 out.insert(path.into());
             }
         }
@@ -817,10 +840,11 @@ pub fn allowed(
     system_version: &str,
 ) -> Result<Vec<String>, String> {
     if let Some(s) = ir.meta.system.as_deref().filter(|s| !s.is_empty()) {
-        if !s
-            .split(',')
-            .any(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "ios" | "ipados"))
-        {
+        if !s.split(',').any(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            matches!(v.as_str(), "ios" | "ipados")
+                || (cfg!(target_os = "macos") && matches!(v.as_str(), "mac" | "macos"))
+        }) {
             return Err(format!("requires system {s}"));
         }
     }
@@ -844,7 +868,8 @@ pub fn allowed(
     let env = std::collections::BTreeMap::from([
         ("SYSTEM".into(), "iOS".into()),
         ("SYSTEM_VERSION".into(), system_version.into()),
-        ("CORE_VERSION".into(), "20".into()),
+        // 兼容 Surge 5（`CORE_VERSION>=20/22`）与 Surge 6（`CORE_VERSION>=6008000/6012000`）模块语法。
+        ("CORE_VERSION".into(), "6020000".into()),
         ("DEVICE_MODEL".into(), "iPhone".into()),
         ("LANGUAGE".into(), runtime_language()),
     ]);
@@ -870,6 +895,23 @@ mod reference_tests {
         assert_eq!(option_value("script-path=\"https://a/b,c.js\", tag=x", "script-path="), Some("https://a/b,c.js"));
         assert_eq!(option_value("xdata=1,data=f.txt", "data="), Some("f.txt"));
         assert_eq!(option_value("script-path=a.js", "data-path="), None);
+        assert_eq!(option_value("script-path = https://a.test/x.js, tag=t", "script-path="), Some("https://a.test/x.js"));
+        assert_eq!(
+            option_value(r#"response.json.jq("jq-path=https://a.test/f.jq")"#, "jq-path="),
+            Some("https://a.test/f.jq")
+        );
+    }
+
+    #[test]
+    fn resource_references_extracts_jq_path_and_implicit_map_local_file() {
+        let ir = oryn_module::parse(
+            "[Rewrite]\nresponse if ${url} ~= /a/ then response.json.jq(\"jq-path=https://a.test/a.jq\")\n[Map Local]\n^https://b\\.test/ data=\"https://b.test/mock.json\"\n",
+            Some(oryn_module::ModuleFormat::Loon),
+        )
+        .unwrap();
+        let refs = super::resource_references(&ir);
+        assert!(refs.iter().any(|r| r == "https://a.test/a.jq"), "{refs:?}");
+        assert!(refs.iter().any(|r| r == "https://b.test/mock.json"), "{refs:?}");
     }
 }
 #[cfg(test)]
@@ -910,5 +952,9 @@ mod tests {
         let warnings = allowed(&unknown, "17.0").unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("FUTURE_CAP"));
+
+        // Surge 6 CORE_VERSION>=6008000 / 6012000 需求应放行
+        let surge6 = oryn_module::parse("#!requirement = CORE_VERSION>=6012000\n", Some(ModuleFormat::Surge)).unwrap();
+        assert_eq!(allowed(&surge6, "17.0").unwrap(), Vec::<String>::new());
     }
 }
