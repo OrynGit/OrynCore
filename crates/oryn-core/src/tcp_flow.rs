@@ -104,14 +104,19 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
     }
 
     // 仅在当前规则表确实会走到 IP 类规则时解析一次真实地址。
+    // Fake-IP 只是本机占位地址，路由阶段不能作为真实 IP 参与匹配；未解析或解析失败时置为未指定地址，
+    // 防止 198.18.0.0/15 误命中 GEOIP,LAN 或含私网段的规则集。
+    let mut resolved_ip = None;
     if fake_ip && state.router().needs_ip_resolution(&flow) {
         if let Some(domain) = flow.domain.clone() {
             if let Ok(ips) = ctx.dns.resolve_direct_target(&domain).await {
-                if let Some(ip) = ips.into_iter().next() {
-                    flow.destination = SocketAddr::new(ip, destination.port());
-                }
+                resolved_ip = ips.into_iter().next();
             }
         }
+    }
+    if fake_ip {
+        let route_ip = resolved_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        flow.destination = SocketAddr::new(route_ip, destination.port());
     }
     let mut override_destination = false;
     if let Some(s) = sniffed {
@@ -124,12 +129,15 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         sniff::read_payload(&mut stream, &mut first, &mut flow).await;
     }
 
-    // 一个 Flow 只匹配一次。只在规则确实需要 `PROCESS-NAME` 时才跨平台查包名。
+    // 一个 Flow 只匹配一次。只在规则确实需要 `PROCESS-NAME` 时才跨平台查包名（按原始 TUN 五元组反查）。
     if state.router().needs_package(&flow) {
-        flow.package = crate::android_package::lookup(&flow);
+        flow.package = crate::android_package::lookup(flow.network, flow.source, destination);
     }
     let decision = state.router().route(&flow);
     flow.route = Some(decision);
+    if fake_ip && resolved_ip.is_none() {
+        flow.destination = destination;
+    }
     let rule = state.router().rule_text(decision.rule);
     let target = match (&flow.domain, fake_ip || override_destination) {
         (Some(d), true) => TargetAddr::Domain(d.clone(), destination.port()),

@@ -337,15 +337,19 @@ async fn run_session_io(
         }
     }
 
-    // 仅在当前规则表会走到 IP 类规则时解析一次真实地址。
+    // 仅在当前规则表会走到 IP 类规则时解析一次真实地址；
+    // Fake-IP 占位地址不能参与 IP / GEOIP 匹配，未解析或解析失败时置为未指定地址防止误命中 GEOIP,LAN。
+    let mut resolved_ip = None;
     if fake_ip && state.router().needs_ip_resolution(&flow) {
         if let Some(domain) = flow.domain.clone() {
             if let Ok(ips) = ctx.dns.resolve_direct_target(&domain).await {
-                if let Some(ip) = ips.into_iter().next() {
-                    flow.destination = SocketAddr::new(ip, destination.port());
-                }
+                resolved_ip = ips.into_iter().next();
             }
         }
+    }
+    if fake_ip {
+        let route_ip = resolved_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        flow.destination = SocketAddr::new(route_ip, destination.port());
     }
 
     // QUIC 嗅探：路由前先收集首批数据报
@@ -390,6 +394,9 @@ async fn run_session_io(
         }
         flow.is_quic = pending.first().is_some_and(|d| is_quic_initial(d));
         if global_quic_block && flow.is_quic {
+            if fake_ip && resolved_ip.is_none() {
+                flow.destination = destination;
+            }
             ctx.conns.record_failed(
                 &flow,
                 vec!["REJECT".to_string()],
@@ -401,10 +408,13 @@ async fn run_session_io(
         }
     }
     if state.router().needs_package(&flow) {
-        flow.package = crate::android_package::lookup(&flow);
+        flow.package = crate::android_package::lookup(flow.network, flow.source, destination);
     }
     let decision = state.router().route(&flow);
     flow.route = Some(decision);
+    if fake_ip && resolved_ip.is_none() {
+        flow.destination = destination;
+    }
     let rule = state.router().rule_text(decision.rule);
     let target = match (&flow.domain, fake_ip || override_destination) {
         (Some(d), true) => TargetAddr::Domain(d.clone(), destination.port()),

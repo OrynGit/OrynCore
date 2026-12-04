@@ -612,6 +612,28 @@ rules:
         assert_eq!(tag(&r, &cfg, &fake("b.com")), "DIRECT");
         // 含需要解析的 IP 子规则
         assert!(r.needs_ip_resolution(&fake("c.com")));
+        // 解析失败时 Fake-IP 在路由阶段置为 0.0.0.0，不能误命中 GEOIP,LAN 或私网规则集
+        let yaml_lan = r#"
+proxies: [{name: P, type: socks5, server: 1.2.3.4, port: 1080}]
+rule-providers:
+  lan: {type: inline, behavior: classical, payload: ['GEOIP,LAN', 'IP-CIDR,198.18.0.0/15']}
+rules:
+  - GEOIP,LAN,DIRECT
+  - RULE-SET,lan,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,P
+"#;
+        let cfg_lan = parse_config(yaml_lan).unwrap();
+        let store_lan = Arc::new(RuleSetStore::new(&cfg_lan.providers));
+        let oryn_config::ProviderSource::Inline { payload } = &cfg_lan.providers[0].source else {
+            unreachable!()
+        };
+        let (set_lan, _) = build_inline(payload, cfg_lan.providers[0].behavior);
+        store_lan.slot(0).unwrap().set(set_lan, SystemTime::now());
+        let r_lan = Router::new(&cfg_lan, store_lan, Arc::new(GeoIp::default()));
+        let mut unresolved = ctx("0.0.0.0:443", Some("v2ex.com"), Network::Tcp);
+        unresolved.domain_source = DomainSource::FakeIp;
+        assert_eq!(tag(&r_lan, &cfg_lan, &unresolved), "P");
     }
 
     #[test]

@@ -1,21 +1,23 @@
 //! Android 上按连接五元组查出应用包名。其它平台没有这项信息，`PROCESS-NAME` 规则不会命中。
 
-use oryn_router::FlowContext;
+use std::net::SocketAddr;
 
-pub fn lookup(flow: &FlowContext) -> Option<String> {
+use oryn_router::Network;
+
+pub fn lookup(network: Network, source: SocketAddr, destination: SocketAddr) -> Option<String> {
     #[cfg(target_os = "android")]
     {
-        native(flow)
+        native(network, source, destination)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = flow;
+        let _ = (network, source, destination);
         None
     }
 }
 
 #[cfg(target_os = "android")]
-fn native(flow: &FlowContext) -> Option<String> {
+fn native(network: Network, source: SocketAddr, destination: SocketAddr) -> Option<String> {
     use std::ffi::{CStr, CString};
     use std::sync::OnceLock;
 
@@ -30,20 +32,20 @@ fn native(flow: &FlowContext) -> Option<String> {
             Some(unsafe { std::mem::transmute::<_, Lookup>(symbol) })
         }
     }))?;
-    let protocol = match flow.network {
-        oryn_router::Network::Tcp => 6,
-        oryn_router::Network::Udp => 17,
+    let protocol = match network {
+        Network::Tcp => 6,
+        Network::Udp => 17,
     };
-    let source = CString::new(flow.source.ip().to_string()).ok()?;
-    let destination = CString::new(flow.destination.ip().to_string()).ok()?;
+    let source_ip = CString::new(source.ip().to_string()).ok()?;
+    let destination_ip = CString::new(destination.ip().to_string()).ok()?;
     let mut buffer = [0u8; 256];
     let found = unsafe {
         function(
             protocol,
-            source.as_ptr() as *const i8,
-            flow.source.port() as i32,
-            destination.as_ptr() as *const i8,
-            flow.destination.port() as i32,
+            source_ip.as_ptr() as *const i8,
+            source.port() as i32,
+            destination_ip.as_ptr() as *const i8,
+            destination.port() as i32,
             buffer.as_mut_ptr(),
             buffer.len(),
         )

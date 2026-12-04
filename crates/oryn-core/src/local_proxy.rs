@@ -276,6 +276,13 @@ async fn open_flow(
     let mut flow = FlowContext::new(ctx.next_id(), Network::Tcp, source, destination);
     if let TargetAddr::Domain(domain, _) = target {
         flow.set_domain(domain.clone(), DomainSource::Explicit);
+        if state.router().needs_ip_resolution(&flow) {
+            if let Ok(ips) = ctx.dns.resolve_direct_target(domain).await {
+                if let Some(ip) = ips.into_iter().next() {
+                    flow.destination.set_ip(ip);
+                }
+            }
+        }
     }
     let decision = state.router().route(&flow);
     flow.route = Some(decision);
