@@ -1,17 +1,24 @@
 //! TCP 双向转发：带计数、半关闭与空闲超时。
 
 use std::cell::Cell;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use oryn_netstack::LwipTcpStream;
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::offload::Offload;
 use crate::stats::{ConnGuard, Stats};
 
-/// 每个方向的初始缓冲区大小。连接数多时这是主要内存开销之一，保持较小。
-const BUF_SIZE: usize = 8 * 1024;
+/// 通用转发路径每个方向的初始缓冲区大小。连接数多时这是主要内存开销之一，保持较小。
+const BUF_SIZE: usize = 4 * 1024;
 /// 批量传输时缓冲按需翻倍直到这个上限（一次读就把缓冲填满才算批量）；普通连接不会增长。
 const BUF_MAX: usize = 64 * 1024;
+/// 单次 `Future::poll` 最多搬运的字节数，防止两条内存端流长时间独占单线程事件循环。
+const MAX_BYTES_PER_POLL: usize = 512 * 1024;
 /// 双向都在活动时的空闲超时。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// 一个方向已结束（半关闭）后，另一方向的空闲超时。
@@ -52,7 +59,77 @@ fn tag(what: &'static str) -> impl FnOnce(io::Error) -> io::Error {
     move |e| io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
-/// `local` 是隧道侧（应用），`remote` 是出站侧。
+/// 把任意 `AsyncRead` 包装为 4→64 KiB 自适应 `AsyncBufRead`，供不支持零拷贝缓冲读的流复用同一套 `CopyBuf`。
+struct DynamicBufReader<R> {
+    inner: R,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    grow: bool,
+}
+
+impl<R> DynamicBufReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+            pos: 0,
+            len: 0,
+            grow: false,
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for DynamicBufReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let slice = ready!(self.as_mut().poll_fill_buf(cx))?;
+        let n = slice.len().min(buf.remaining());
+        buf.put_slice(&slice[..n]);
+        self.consume(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncBufRead for DynamicBufReader<R> {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let this = self.get_mut();
+        if this.pos < this.len {
+            return Poll::Ready(Ok(&this.buf[this.pos..this.len]));
+        }
+        this.pos = 0;
+        this.len = 0;
+        if this.buf.is_empty() {
+            this.buf = vec![0u8; BUF_SIZE];
+        } else if this.grow {
+            this.grow = false;
+            let next = (this.buf.len() * 2).min(BUF_MAX);
+            this.buf.resize(next, 0);
+        }
+        let mut rb = ReadBuf::new(&mut this.buf);
+        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+        let n = rb.filled().len();
+        this.len = n;
+        if n == this.buf.len() && this.buf.len() < BUF_MAX {
+            this.grow = true;
+        }
+        Poll::Ready(Ok(&this.buf[..n]))
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        this.pos = (this.pos + amt).min(this.len);
+        if this.pos >= this.len {
+            this.pos = 0;
+            this.len = 0;
+        }
+    }
+}
+
+/// 通用双向转发（用于本地 HTTP / SOCKS 入站代理等普通 `AsyncRead + AsyncWrite` 流）。
 pub async fn relay<L, R>(local: L, remote: R, conn: &ConnGuard, stats: &Stats) -> RelayEnd
 where
     L: AsyncRead + AsyncWrite + Unpin,
@@ -60,12 +137,62 @@ where
 {
     let (lr, lw) = tokio::io::split(local);
     let (rr, rw) = tokio::io::split(remote);
+    relay_buf_halves(DynamicBufReader::new(lr), lw, DynamicBufReader::new(rr), rw, conn, stats).await
+}
+
+/// 隧道生产路径专用转发（`LwipTcpStream` ↔ `Offload`）：
+/// - 无 `tokio::io::split` 的 `Arc<BiLock>` 分配与原子操作；
+/// - 上行直接从 `LwipReadHalf` 零拷贝写往出站，省去上行缓冲与整块拷贝；
+/// - 下行卸载后直接从 `OffloadReadHalf` 零拷贝写往 `LwipWriteHalf`，并合并相邻块的 `tcp_output`。
+pub async fn relay_tunnel(
+    local: LwipTcpStream,
+    remote: Offload,
+    conn: &ConnGuard,
+    stats: &Stats,
+) -> RelayEnd {
+    let (lr, mut lw) = local.split();
+    lw.set_deferred_flush(true);
+    let (rr, rw) = remote.split();
+    relay_buf_halves(lr, lw, rr, rw, conn, stats).await
+}
+
+/// 隧道端为 `LwipTcpStream`、对端为任意 `AsyncRead + AsyncWrite`（如合成测速端点）的转发。
+pub async fn relay_lwip<R>(
+    local: LwipTcpStream,
+    remote: R,
+    conn: &ConnGuard,
+    stats: &Stats,
+) -> RelayEnd
+where
+    R: AsyncRead + AsyncWrite + Unpin,
+{
+    let (lr, mut lw) = local.split();
+    lw.set_deferred_flush(true);
+    let (rr, rw) = tokio::io::split(remote);
+    relay_buf_halves(lr, lw, DynamicBufReader::new(rr), rw, conn, stats).await
+}
+
+async fn relay_buf_halves<LR, LW, RR, RW>(
+    lr: LR,
+    lw: LW,
+    rr: RR,
+    rw: RW,
+    conn: &ConnGuard,
+    stats: &Stats,
+) -> RelayEnd
+where
+    LR: AsyncBufRead + Unpin,
+    LW: AsyncWrite + Unpin,
+    RR: AsyncBufRead + Unpin,
+    RW: AsyncWrite + Unpin,
+{
     let started = Instant::now();
-    let last = Cell::new(started);
+    let mut last_active = started;
+    let activity = Cell::new(false);
     let first_down = Cell::new(None);
 
-    let up = copy(lr, rw, Dir::Up, conn, stats, &last, &first_down);
-    let down = copy(rr, lw, Dir::Down, conn, stats, &last, &first_down);
+    let up = CopyBuf::new(lr, rw, Dir::Up, conn, stats, &activity, &first_down);
+    let down = CopyBuf::new(rr, lw, Dir::Down, conn, stats, &activity, &first_down);
     let cancelled = conn.cancelled();
     tokio::pin!(up, down, cancelled);
 
@@ -78,23 +205,50 @@ where
             r = &mut up, if !up_done => {
                 up_done = true;
                 if let Err(e) = r {
-                    return RelayEnd { first_down: first_down.get().map(|t| t.duration_since(started)), reason: format!("upload (app to remote) failed: {e}"), abnormal: true };
+                    return RelayEnd {
+                        first_down: first_down.get().map(|t| t.duration_since(started)),
+                        reason: format!("upload (app to remote) failed: {e}"),
+                        abnormal: true,
+                    };
                 }
             }
             r = &mut down, if !down_done => {
                 down_done = true;
                 if let Err(e) = r {
-                    return RelayEnd { first_down: first_down.get().map(|t| t.duration_since(started)), reason: format!("download (remote to app) failed: {e}"), abnormal: true };
+                    return RelayEnd {
+                        first_down: first_down.get().map(|t| t.duration_since(started)),
+                        reason: format!("download (remote to app) failed: {e}"),
+                        abnormal: true,
+                    };
                 }
             }
             _ = &mut cancelled => {
-                return RelayEnd { first_down: first_down.get().map(|t| t.duration_since(started)), reason: "closed by policy switch".to_string(), abnormal: false };
+                return RelayEnd {
+                    first_down: first_down.get().map(|t| t.duration_since(started)),
+                    reason: "closed by policy switch".to_string(),
+                    abnormal: false,
+                };
             }
             _ = ticker.tick() => {
-                let limit = if up_done || down_done { HALF_CLOSED_TIMEOUT } else { IDLE_TIMEOUT };
-                if last.get().elapsed() > limit {
-                    let which = if up_done { "upload finished, download idle" } else if down_done { "download finished, upload idle" } else { "both directions idle" };
-                    return RelayEnd { first_down: first_down.get().map(|t| t.duration_since(started)), reason: format!("idle timeout: {which}"), abnormal: true };
+                // 数据面仅置位布尔标记，每 10 秒检查一次再读时钟，避免热路径每块调用 Instant::now()。
+                if activity.replace(false) {
+                    last_active = Instant::now();
+                } else {
+                    let limit = if up_done || down_done { HALF_CLOSED_TIMEOUT } else { IDLE_TIMEOUT };
+                    if last_active.elapsed() > limit {
+                        let which = if up_done {
+                            "upload finished, download idle"
+                        } else if down_done {
+                            "download finished, upload idle"
+                        } else {
+                            "both directions idle"
+                        };
+                        return RelayEnd {
+                            first_down: first_down.get().map(|t| t.duration_since(started)),
+                            reason: format!("idle timeout: {which}"),
+                            abnormal: true,
+                        };
+                    }
                 }
             }
         }
@@ -108,67 +262,166 @@ where
     }
 }
 
-async fn copy<Rd, Wr>(
-    mut r: Rd,
-    mut w: Wr,
+/// 单向零拷贝搬运 Future：直接从 `AsyncBufRead` 借切片写入 `AsyncWrite`，
+/// 写出后不立刻 flush，读侧未就绪（要等待）之前才 flush，同时支持部分写即时 `consume`。
+struct CopyBuf<'a, Rd, Wr> {
+    r: Rd,
+    w: Wr,
     dir: Dir,
-    conn: &ConnGuard,
-    stats: &Stats,
-    last: &Cell<Instant>,
-    first_down: &Cell<Option<Instant>>,
-) -> io::Result<()>
-where
-    Rd: AsyncRead + Unpin,
-    Wr: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; BUF_SIZE];
-    // 写出后不立刻 flush：读侧还有立即可读的数据就接着转发，读不到（要等待）之前再 flush。
-    // 大块传输时 flush（lwIP 的 tcp_output、带缓冲出站的一条记录）不再每 8 KiB 一次；
-    // 交互流量读侧马上 Pending，照样在等待前 flush，不增加延迟。
-    let mut unflushed = false;
-    loop {
-        let ready = if unflushed {
-            // `read` 可取消：未就绪时丢弃这次读取不会丢数据
-            tokio::select! {
-                biased;
-                r = r.read(&mut buf) => Some(r),
-                _ = std::future::ready(()) => None,
-            }
-        } else {
-            None
-        };
-        let n = match ready {
-            Some(result) => result,
-            None => {
-                // 读到数据后总会写出并重新置位，这里不必清除标记
-                if unflushed {
-                    w.flush().await.map_err(tag(write_side(dir)))?;
-                }
-                r.read(&mut buf).await
-            }
+    conn: &'a ConnGuard,
+    stats: &'a Stats,
+    activity: &'a Cell<bool>,
+    first_down: &'a Cell<Option<Instant>>,
+    unflushed: bool,
+    shutting_down: bool,
+}
+
+impl<'a, Rd, Wr> CopyBuf<'a, Rd, Wr> {
+    fn new(
+        r: Rd,
+        w: Wr,
+        dir: Dir,
+        conn: &'a ConnGuard,
+        stats: &'a Stats,
+        activity: &'a Cell<bool>,
+        first_down: &'a Cell<Option<Instant>>,
+    ) -> Self {
+        Self {
+            r,
+            w,
+            dir,
+            conn,
+            stats,
+            activity,
+            first_down,
+            unflushed: false,
+            shutting_down: false,
         }
-        .map_err(tag(read_side(dir)))?;
-        if n > 0 && matches!(dir, Dir::Down) && first_down.get().is_none() {
-            first_down.set(Some(Instant::now()));
-        }
-        if n == 0 {
-            let _ = w.shutdown().await;
-            return Ok(());
-        }
-        if n == buf.len() && buf.len() < BUF_MAX {
-            buf.resize(buf.len() * 2, 0);
-        }
-        w.write_all(&buf[..n]).await.map_err(tag(write_side(dir)))?;
-        unflushed = true;
-        last.set(Instant::now());
-        match dir {
+    }
+
+    fn record(&self, n: usize) {
+        self.activity.set(true);
+        match self.dir {
             Dir::Up => {
-                conn.add_up(n as u64);
-                stats.add_up(n as u64);
+                self.conn.add_up(n as u64);
+                self.stats.add_up(n as u64);
             }
             Dir::Down => {
-                conn.add_down(n as u64);
-                stats.add_down(n as u64);
+                self.conn.add_down(n as u64);
+                self.stats.add_down(n as u64);
+            }
+        }
+    }
+}
+
+impl<Rd, Wr> Future for CopyBuf<'_, Rd, Wr>
+where
+    Rd: AsyncBufRead + Unpin,
+    Wr: AsyncWrite + Unpin,
+{
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut poll_bytes = 0usize;
+
+        loop {
+            if this.shutting_down {
+                if this.unflushed {
+                    match Pin::new(&mut this.w).poll_flush(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => this.unflushed = false,
+                        Poll::Ready(Err(e)) => {
+                            return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+                        }
+                    }
+                }
+                let _ = ready!(Pin::new(&mut this.w).poll_shutdown(cx));
+                return Poll::Ready(Ok(()));
+            }
+
+            let buf = match Pin::new(&mut this.r).poll_fill_buf(cx) {
+                Poll::Pending => {
+                    if this.unflushed {
+                        match Pin::new(&mut this.w).poll_flush(cx) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Ok(())) => this.unflushed = false,
+                            Poll::Ready(Err(e)) => {
+                                return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+                            }
+                        }
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    return Poll::Ready(Err(tag(read_side(this.dir))(e)));
+                }
+                Poll::Ready(Ok([])) => {
+                    this.shutting_down = true;
+                    continue;
+                }
+                Poll::Ready(Ok(buf)) => buf,
+            };
+
+            if matches!(this.dir, Dir::Down) && this.first_down.get().is_none() {
+                this.first_down.set(Some(Instant::now()));
+            }
+
+            let buf_len = buf.len();
+            let mut written = 0usize;
+            let mut write_err: Option<io::Error> = None;
+            while written < buf_len {
+                match Pin::new(&mut this.w).poll_write(cx, &buf[written..]) {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(0)) => {
+                        write_err = Some(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero byte into writer",
+                        ));
+                        break;
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        written += n;
+                        this.unflushed = true;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        write_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            if written > 0 {
+                Pin::new(&mut this.r).consume(written);
+                this.record(written);
+                poll_bytes += written;
+            }
+
+            if let Some(e) = write_err {
+                return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+            }
+
+            if written == 0 {
+                if this.unflushed {
+                    match Pin::new(&mut this.w).poll_flush(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => this.unflushed = false,
+                        Poll::Ready(Err(e)) => {
+                            return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+                        }
+                    }
+                }
+                return Poll::Pending;
+            }
+
+            if written < buf_len {
+                // `poll_write` 已返回 Pending 并注册了写侧 waker。
+                return Poll::Pending;
+            }
+
+            if poll_bytes >= MAX_BYTES_PER_POLL {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
         }
     }
@@ -177,6 +430,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     #[tokio::test]
     async fn one_small_request_flushes_buffered_outbound() {
         use crate::stats::ConnRegistry;

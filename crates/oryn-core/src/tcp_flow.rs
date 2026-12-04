@@ -393,7 +393,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             }
             phase.complete();
             let started = std::time::Instant::now();
-            let end = relay::relay(stream, crate::offload::Offload::new(remote), &conn, &ctx.stats).await;
+            let end = relay::relay_tunnel(stream, crate::offload::Offload::new(remote), &conn, &ctx.stats).await;
             let ms = |d: Option<u64>| d.map_or_else(|| "-".to_string(), |v| format!("{v} ms"));
             let summary = format!(
                 "TCP #{id} {label} via {chain} ended: {} (up {} B, down {} B, {:.1}s, connect {}, first byte {})",
@@ -447,7 +447,7 @@ async fn self_loopback(
             let _ = remote.set_nodelay(true);
             conn.set_connect_ms(connect_started.elapsed());
             phase.complete();
-            let end = relay::relay(stream, crate::offload::Offload::new(Box::new(remote)), &conn, &ctx.stats).await;
+            let end = relay::relay_tunnel(stream, crate::offload::Offload::new(Box::new(remote)), &conn, &ctx.stats).await;
             if end.abnormal {
                 conn.set_error(&end.reason);
             }
@@ -496,7 +496,7 @@ async fn synthetic_endpoint(
     let flow = FlowContext::new(id, Network::Tcp, source, destination);
     let conn = Rc::new(ctx.conns.register(&flow, vec!["DIRECT".into()], "SYNTHETIC".into()));
     phase.complete();
-    let end = relay::relay(stream, crate::synthetic::SyntheticStream::default(), &conn, &ctx.stats).await;
+    let end = relay::relay_lwip(stream, crate::synthetic::SyntheticStream::default(), &conn, &ctx.stats).await;
     if end.abnormal {
         conn.set_error(&end.reason);
     }

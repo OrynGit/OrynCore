@@ -7,7 +7,27 @@
  *
  * 所有函数只能在 Core 事件循环线程调用。
  */
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
+#define ORYN_HAVE_MMAP 1
+#else
+#define ORYN_HAVE_MMAP 0
+#endif
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#include <arm_neon.h>
+#define ORYN_ARM64_NEON 1
+#else
+#define ORYN_ARM64_NEON 0
+#endif
 
 #include "lwip/init.h"
 #include "lwip/netif.h"
@@ -16,6 +36,544 @@
 #include "lwip/tcp.h"
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/timeouts.h"
+
+/* ============================================================================
+ * 单线程 O(1) 分级 Slab 分配器（lwIP MEM_CUSTOM_ALLOCATOR）
+ *
+ * 所有 lwIP 调用均固定在事件循环单线程上，无需锁与原子操作：
+ * - 6 档大小覆盖 ACK / 1500 MTU / 4064 MTU 全尺寸 TCP pbuf，均 16 字节对齐；
+ * - 按需 mmap 64 KiB slab，总映射 + 大块分配严格受限于 MEM_SIZE（4 MiB）；
+ * - 活跃传输期空 slab 留在 g_empty 供 O(1) 复用，零 syscall / 零 madvise；
+ * - 跨档位触发上限、内存压力或重置时 munmap 空 slab，立即归还物理页。
+ * ============================================================================ */
+
+#define ORYN_MEM_LIMIT      ((size_t)MEM_SIZE)
+#define ORYN_SLAB_SIZE      ((size_t)(64 * 1024))
+#define ORYN_SLAB_HDR_SIZE  ((size_t)64)
+#define ORYN_NUM_CLASSES    6
+
+static const size_t ORYN_CLASS_SIZES[ORYN_NUM_CLASSES] = {
+  128, 256, 512, 1024, 1600, 4224
+};
+
+struct OrynSlab {
+  struct OrynSlab *prev;
+  struct OrynSlab *next;
+  void *free_head;
+  uint16_t cls;
+  uint16_t used;
+  uint16_t cap;
+};
+
+struct OrynSlotHdr {
+  struct OrynSlab *slab; /* NULL 表示超大块直映分配 */
+  size_t large_len;      /* 仅 slab == NULL 时有效：mmap 总长度 */
+};
+
+static struct OrynSlab *g_partial[ORYN_NUM_CLASSES];
+static struct OrynSlab *g_empty[ORYN_NUM_CLASSES];
+static struct OrynSlab *g_full[ORYN_NUM_CLASSES];
+static size_t g_mem_mapped = 0;
+static size_t g_mem_used = 0;
+static size_t g_mem_peak_used = 0;
+static size_t g_mem_peak_mapped = 0;
+
+static inline int oryn_size_class(size_t size)
+{
+  if (size <= 512) {
+    if (size <= 128) return 0;
+    if (size <= 256) return 1;
+    return 2;
+  }
+  if (size <= 1600) {
+    return (size <= 1024) ? 3 : 4;
+  }
+  if (size <= 4224) {
+    return 5;
+  }
+  return -1;
+}
+
+static inline void slab_push(struct OrynSlab **head, struct OrynSlab *s)
+{
+  s->prev = NULL;
+  s->next = *head;
+  if (*head != NULL) {
+    (*head)->prev = s;
+  }
+  *head = s;
+}
+
+static inline void slab_unlink(struct OrynSlab **head, struct OrynSlab *s)
+{
+  if (s->prev != NULL) {
+    s->prev->next = s->next;
+  } else {
+    *head = s->next;
+  }
+  if (s->next != NULL) {
+    s->next->prev = s->prev;
+  }
+  s->prev = NULL;
+  s->next = NULL;
+}
+
+static void *oryn_os_map(size_t len)
+{
+#if ORYN_HAVE_MMAP
+  void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  return (p == MAP_FAILED) ? NULL : p;
+#else
+  return malloc(len);
+#endif
+}
+
+static void oryn_os_unmap(void *p, size_t len)
+{
+#if ORYN_HAVE_MMAP
+  munmap(p, len);
+#else
+  (void)len;
+  free(p);
+#endif
+}
+
+static size_t oryn_page_size(void)
+{
+  static size_t cached = 0;
+  if (cached == 0) {
+#if ORYN_HAVE_MMAP
+    long ps = sysconf(_SC_PAGESIZE);
+    cached = (ps > 0) ? (size_t)ps : 4096;
+#else
+    cached = 4096;
+#endif
+  }
+  return cached;
+}
+
+static int oryn_reclaim_one_empty_slab(void)
+{
+  for (int i = ORYN_NUM_CLASSES - 1; i >= 0; i--) {
+    struct OrynSlab *s = g_empty[i];
+    if (s != NULL) {
+      slab_unlink(&g_empty[i], s);
+      oryn_os_unmap(s, ORYN_SLAB_SIZE);
+      g_mem_mapped -= ORYN_SLAB_SIZE;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static struct OrynSlab *oryn_new_slab(int cls)
+{
+  while (g_mem_mapped + ORYN_SLAB_SIZE > ORYN_MEM_LIMIT) {
+    if (!oryn_reclaim_one_empty_slab()) {
+      return NULL;
+    }
+  }
+  uint8_t *base = (uint8_t *)oryn_os_map(ORYN_SLAB_SIZE);
+  if (base == NULL) {
+    return NULL;
+  }
+  g_mem_mapped += ORYN_SLAB_SIZE;
+  if (g_mem_mapped > g_mem_peak_mapped) {
+    g_mem_peak_mapped = g_mem_mapped;
+  }
+  struct OrynSlab *s = (struct OrynSlab *)(void *)base;
+  s->prev = NULL;
+  s->next = NULL;
+  s->cls = (uint16_t)cls;
+  s->used = 0;
+
+  const size_t slot_usable = ORYN_CLASS_SIZES[cls];
+  const size_t stride = sizeof(struct OrynSlotHdr) + slot_usable;
+  const size_t count = (ORYN_SLAB_SIZE - ORYN_SLAB_HDR_SIZE) / stride;
+  s->cap = (uint16_t)count;
+
+  void *head = NULL;
+  uint8_t *cursor = base + ORYN_SLAB_HDR_SIZE + (count - 1) * stride;
+  for (size_t i = 0; i < count; i++) {
+    struct OrynSlotHdr *hdr = (struct OrynSlotHdr *)(void *)cursor;
+    hdr->slab = s;
+    hdr->large_len = 0;
+    void *payload = (void *)(hdr + 1);
+    *(void **)payload = head;
+    head = payload;
+    cursor -= stride;
+  }
+  s->free_head = head;
+  return s;
+}
+
+void *oryn_lwip_mem_malloc(size_t size)
+{
+  if (size == 0) {
+    return NULL;
+  }
+  int cls = oryn_size_class(size);
+  if (cls >= 0) {
+    struct OrynSlab *s = g_partial[cls];
+    if (s == NULL) {
+      s = g_empty[cls];
+      if (s != NULL) {
+        slab_unlink(&g_empty[cls], s);
+        slab_push(&g_partial[cls], s);
+      } else {
+        s = oryn_new_slab(cls);
+        if (s == NULL) {
+          return NULL;
+        }
+        slab_push(&g_partial[cls], s);
+      }
+    }
+    void *ptr = s->free_head;
+    s->free_head = *(void **)ptr;
+    s->used++;
+    if (s->free_head == NULL) {
+      slab_unlink(&g_partial[cls], s);
+      slab_push(&g_full[cls], s);
+    }
+    g_mem_used += ORYN_CLASS_SIZES[cls];
+    if (g_mem_used > g_mem_peak_used) {
+      g_mem_peak_used = g_mem_used;
+    }
+    return ptr;
+  }
+
+  /* 罕见超大块（> 4224 B，如 IP 分片重组大包）：直接按页映射，共享同一 4 MiB 上限 */
+  size_t ps = oryn_page_size();
+  size_t need = sizeof(struct OrynSlotHdr) + size;
+  if (need < size) {
+    return NULL;
+  }
+  size_t total = (need + ps - 1) & ~(ps - 1);
+  if (total < need) {
+    return NULL;
+  }
+  while (g_mem_mapped + total > ORYN_MEM_LIMIT) {
+    if (!oryn_reclaim_one_empty_slab()) {
+      return NULL;
+    }
+  }
+  struct OrynSlotHdr *hdr = (struct OrynSlotHdr *)oryn_os_map(total);
+  if (hdr == NULL) {
+    return NULL;
+  }
+  hdr->slab = NULL;
+  hdr->large_len = total;
+  g_mem_mapped += total;
+  if (g_mem_mapped > g_mem_peak_mapped) {
+    g_mem_peak_mapped = g_mem_mapped;
+  }
+  g_mem_used += total;
+  if (g_mem_used > g_mem_peak_used) {
+    g_mem_peak_used = g_mem_used;
+  }
+  return (void *)(hdr + 1);
+}
+
+void *oryn_lwip_mem_calloc(size_t count, size_t size)
+{
+  if (count == 0 || size == 0) {
+    return NULL;
+  }
+  if (count > SIZE_MAX / size) {
+    return NULL;
+  }
+  size_t total = count * size;
+  void *p = oryn_lwip_mem_malloc(total);
+  if (p != NULL) {
+    memset(p, 0, total);
+  }
+  return p;
+}
+
+void oryn_lwip_mem_free(void *ptr)
+{
+  if (ptr == NULL) {
+    return;
+  }
+  struct OrynSlotHdr *hdr = ((struct OrynSlotHdr *)ptr) - 1;
+  struct OrynSlab *s = hdr->slab;
+  if (s == NULL) {
+    size_t total = hdr->large_len;
+    g_mem_used -= total;
+    g_mem_mapped -= total;
+    oryn_os_unmap(hdr, total);
+    return;
+  }
+  int cls = (int)s->cls;
+  int was_full = (s->free_head == NULL);
+  *(void **)ptr = s->free_head;
+  s->free_head = ptr;
+  s->used--;
+  g_mem_used -= ORYN_CLASS_SIZES[cls];
+  if (s->used == 0) {
+    if (was_full) {
+      slab_unlink(&g_full[cls], s);
+    } else {
+      slab_unlink(&g_partial[cls], s);
+    }
+    slab_push(&g_empty[cls], s);
+  } else if (was_full) {
+    slab_unlink(&g_full[cls], s);
+    slab_push(&g_partial[cls], s);
+  }
+}
+
+/* 释放各档位中超出 keep_per_class 的空 slab，立即归还物理内存页。 */
+void oryn_lwip_mem_trim(int keep_per_class)
+{
+  if (keep_per_class < 0) {
+    keep_per_class = 0;
+  }
+  for (int i = 0; i < ORYN_NUM_CLASSES; i++) {
+    int kept = 0;
+    struct OrynSlab *s = g_empty[i];
+    while (s != NULL) {
+      struct OrynSlab *next = s->next;
+      if (kept < keep_per_class) {
+        kept++;
+      } else {
+        slab_unlink(&g_empty[i], s);
+        oryn_os_unmap(s, ORYN_SLAB_SIZE);
+        g_mem_mapped -= ORYN_SLAB_SIZE;
+      }
+      s = next;
+    }
+  }
+}
+
+/* 诊断统计：[used, mapped, peak_used, peak_mapped]。 */
+void oryn_lwip_mem_stats(uint64_t *out)
+{
+  out[0] = (uint64_t)g_mem_used;
+  out[1] = (uint64_t)g_mem_mapped;
+  out[2] = (uint64_t)g_mem_peak_used;
+  out[3] = (uint64_t)g_mem_peak_mapped;
+}
+
+/* ============================================================================
+ * 校验和与单遍复制校验和（ARM64 NEON / 便携 64 位宽累加）
+ *
+ * 与 lwIP LWIP_CHKSUM 约定一致：返回未按位取反的主机字节序 16 位反码和。
+ * ============================================================================ */
+
+static inline uint16_t oryn_fold_u64(uint64_t sum)
+{
+  sum = (sum & 0xFFFFFFFFULL) + (sum >> 32);
+  sum = (sum & 0xFFFFULL) + (sum >> 16);
+  sum = (sum & 0xFFFFULL) + (sum >> 16);
+  sum = (sum & 0xFFFFULL) + (sum >> 16);
+  return (uint16_t)sum;
+}
+
+uint16_t oryn_lwip_chksum(const void *dataptr, int len)
+{
+  if (len <= 0) {
+    return 0;
+  }
+  const uint8_t *s = (const uint8_t *)dataptr;
+  size_t n = (size_t)len;
+  uint64_t sum = 0;
+
+#if ORYN_ARM64_NEON
+  if (n >= 16) {
+    uint32x4_t a0 = vdupq_n_u32(0);
+    uint32x4_t a1 = vdupq_n_u32(0);
+    uint32x4_t a2 = vdupq_n_u32(0);
+    uint32x4_t a3 = vdupq_n_u32(0);
+    while (n >= 64) {
+      a0 = vpadalq_u16(a0, vreinterpretq_u16_u8(vld1q_u8(s)));
+      a1 = vpadalq_u16(a1, vreinterpretq_u16_u8(vld1q_u8(s + 16)));
+      a2 = vpadalq_u16(a2, vreinterpretq_u16_u8(vld1q_u8(s + 32)));
+      a3 = vpadalq_u16(a3, vreinterpretq_u16_u8(vld1q_u8(s + 48)));
+      s += 64;
+      n -= 64;
+    }
+    while (n >= 16) {
+      a0 = vpadalq_u16(a0, vreinterpretq_u16_u8(vld1q_u8(s)));
+      s += 16;
+      n -= 16;
+    }
+    uint64x2_t s64 = vpadalq_u32(vpadalq_u32(vdupq_n_u64(0), a0), a1);
+    s64 = vpadalq_u32(s64, a2);
+    s64 = vpadalq_u32(s64, a3);
+    sum = vgetq_lane_u64(s64, 0) + vgetq_lane_u64(s64, 1);
+  }
+  while (n >= 4) {
+    uint32_t w;
+    memcpy(&w, s, 4);
+    sum += w;
+    s += 4;
+    n -= 4;
+  }
+  if (n >= 2) {
+    uint16_t w;
+    memcpy(&w, s, 2);
+    sum += w;
+    s += 2;
+    n -= 2;
+  }
+  if (n == 1) {
+    sum += (uint64_t)(*s);
+  }
+  return oryn_fold_u64(sum);
+#elif !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  while (n >= 8) {
+    uint32_t w0, w1;
+    memcpy(&w0, s, 4);
+    memcpy(&w1, s + 4, 4);
+    sum += w0;
+    sum += w1;
+    s += 8;
+    n -= 8;
+  }
+  if (n >= 4) {
+    uint32_t w;
+    memcpy(&w, s, 4);
+    sum += w;
+    s += 4;
+    n -= 4;
+  }
+  if (n >= 2) {
+    uint16_t w;
+    memcpy(&w, s, 2);
+    sum += w;
+    s += 2;
+    n -= 2;
+  }
+  if (n == 1) {
+    sum += (uint64_t)(*s);
+  }
+  return oryn_fold_u64(sum);
+#else
+  while (n >= 2) {
+    sum += ((uint64_t)s[0] << 8) | s[1];
+    s += 2;
+    n -= 2;
+  }
+  if (n == 1) {
+    sum += (uint64_t)s[0] << 8;
+  }
+  return lwip_htons(oryn_fold_u64(sum));
+#endif
+}
+
+uint16_t oryn_lwip_chksum_copy(void *dst, const void *src, uint16_t len)
+{
+  if (len == 0) {
+    return 0;
+  }
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  size_t n = (size_t)len;
+  uint64_t sum = 0;
+
+#if ORYN_ARM64_NEON
+  if (n >= 16) {
+    uint32x4_t a0 = vdupq_n_u32(0);
+    uint32x4_t a1 = vdupq_n_u32(0);
+    uint32x4_t a2 = vdupq_n_u32(0);
+    uint32x4_t a3 = vdupq_n_u32(0);
+    while (n >= 64) {
+      uint8x16_t v0 = vld1q_u8(s);
+      uint8x16_t v1 = vld1q_u8(s + 16);
+      uint8x16_t v2 = vld1q_u8(s + 32);
+      uint8x16_t v3 = vld1q_u8(s + 48);
+      vst1q_u8(d, v0);
+      vst1q_u8(d + 16, v1);
+      vst1q_u8(d + 32, v2);
+      vst1q_u8(d + 48, v3);
+      a0 = vpadalq_u16(a0, vreinterpretq_u16_u8(v0));
+      a1 = vpadalq_u16(a1, vreinterpretq_u16_u8(v1));
+      a2 = vpadalq_u16(a2, vreinterpretq_u16_u8(v2));
+      a3 = vpadalq_u16(a3, vreinterpretq_u16_u8(v3));
+      s += 64;
+      d += 64;
+      n -= 64;
+    }
+    while (n >= 16) {
+      uint8x16_t v = vld1q_u8(s);
+      vst1q_u8(d, v);
+      a0 = vpadalq_u16(a0, vreinterpretq_u16_u8(v));
+      s += 16;
+      d += 16;
+      n -= 16;
+    }
+    uint64x2_t s64 = vpadalq_u32(vpadalq_u32(vdupq_n_u64(0), a0), a1);
+    s64 = vpadalq_u32(s64, a2);
+    s64 = vpadalq_u32(s64, a3);
+    sum = vgetq_lane_u64(s64, 0) + vgetq_lane_u64(s64, 1);
+  }
+  while (n >= 4) {
+    uint32_t w;
+    memcpy(&w, s, 4);
+    memcpy(d, &w, 4);
+    sum += w;
+    s += 4;
+    d += 4;
+    n -= 4;
+  }
+  if (n >= 2) {
+    uint16_t w;
+    memcpy(&w, s, 2);
+    memcpy(d, &w, 2);
+    sum += w;
+    s += 2;
+    d += 2;
+    n -= 2;
+  }
+  if (n == 1) {
+    uint8_t b = *s;
+    *d = b;
+    sum += (uint64_t)b;
+  }
+  return oryn_fold_u64(sum);
+#elif !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  while (n >= 8) {
+    uint32_t w0, w1;
+    memcpy(&w0, s, 4);
+    memcpy(&w1, s + 4, 4);
+    memcpy(d, &w0, 4);
+    memcpy(d + 4, &w1, 4);
+    sum += w0;
+    sum += w1;
+    s += 8;
+    d += 8;
+    n -= 8;
+  }
+  if (n >= 4) {
+    uint32_t w;
+    memcpy(&w, s, 4);
+    memcpy(d, &w, 4);
+    sum += w;
+    s += 4;
+    d += 4;
+    n -= 4;
+  }
+  if (n >= 2) {
+    uint16_t w;
+    memcpy(&w, s, 2);
+    memcpy(d, &w, 2);
+    sum += w;
+    s += 2;
+    d += 2;
+    n -= 2;
+  }
+  if (n == 1) {
+    uint8_t b = *s;
+    *d = b;
+    sum += (uint64_t)b;
+  }
+  return oryn_fold_u64(sum);
+#else
+  memcpy(dst, src, len);
+  return oryn_lwip_chksum(dst, (int)len);
+#endif
+}
 
 /* 输出回调直接拿到 pbuf 链，由接收方一次性拷进自己的缓冲（少一次经静态中转区的整包拷贝）。 */
 typedef void (*oryn_output_fn)(void *ctx, const struct pbuf *p);
@@ -111,6 +669,84 @@ int8_t oryn_lwip_input(const uint8_t *data, size_t len)
   return err;
 }
 
+#ifdef ORYN_ZERO_COPY_INPUT
+static void oryn_stack_pbuf_free(struct pbuf *p)
+{
+  /* 栈上临时 custom pbuf，在 g_netif.input 返回前释放完毕。 */
+  LWIP_UNUSED_ARG(p);
+}
+
+/* 零拷贝输入未分片的 TCP 包：仅把 IP+TCP 头（<=128 字节）复制到栈上供 tcp_input 原地改字节序，
+ * 负载直接只读引用输入切片；正常顺序到达在 on_recv 中一步拷入 RecvBuffer，乱序时由
+ * tcp_seg_copy 复制到独立 PBUF_RAM。返回前断言栈上 pbuf 均已释放。 */
+int8_t oryn_lwip_input_tcp(const uint8_t *data, size_t len, uint16_t hdr_len)
+{
+  if (len == 0 || len > 0xFFFF) {
+    return ERR_VAL;
+  }
+  if (hdr_len < 40 || hdr_len > 128 || (size_t)hdr_len > len) {
+    return oryn_lwip_input(data, len);
+  }
+  uint64_t hdr_storage[16];
+  memcpy(hdr_storage, data, hdr_len);
+
+  struct pbuf_custom hdr_pc;
+  hdr_pc.custom_free_function = oryn_stack_pbuf_free;
+  struct pbuf *p = pbuf_alloced_custom(
+    PBUF_RAW, hdr_len, PBUF_REF, &hdr_pc, hdr_storage, (u16_t)sizeof(hdr_storage)
+  );
+  if (p == NULL) {
+    return oryn_lwip_input(data, len);
+  }
+
+  struct pbuf_custom pay_pc;
+  int has_payload = (len > (size_t)hdr_len);
+  if (has_payload) {
+    uint16_t pay_len = (uint16_t)(len - (size_t)hdr_len);
+    pay_pc.custom_free_function = oryn_stack_pbuf_free;
+    struct pbuf *pay = pbuf_alloced_custom(
+      PBUF_RAW, pay_len, PBUF_REF, &pay_pc, (void *)(data + hdr_len), pay_len
+    );
+    if (pay == NULL) {
+      return oryn_lwip_input(data, len);
+    }
+    p->next = pay;
+    p->tot_len = (u16_t)len;
+  }
+
+  err_t err = g_netif.input(p, &g_netif);
+  if (err != ERR_OK) {
+    pbuf_free(p);
+  }
+  LWIP_ASSERT("oryn_lwip_input_tcp: hdr_pbuf leaked", hdr_pc.pbuf.ref == 0);
+  if (has_payload) {
+    LWIP_ASSERT("oryn_lwip_input_tcp: pay_pbuf leaked", pay_pc.pbuf.ref == 0);
+  }
+  return err;
+}
+#else
+int8_t oryn_lwip_input_tcp(const uint8_t *data, size_t len, uint16_t hdr_len)
+{
+  LWIP_UNUSED_ARG(hdr_len);
+  return oryn_lwip_input(data, len);
+}
+#endif
+
+/* 一次性复制整条 pbuf 链，跳过空节点（零拷贝输入路径中头部 pbuf 剥离后 len == 0）。 */
+uint16_t oryn_pbuf_copy_all(const struct pbuf *p, void *dst)
+{
+  uint8_t *out = (uint8_t *)dst;
+  uint16_t copied = 0;
+  for (const struct pbuf *q = p; q != NULL; q = q->next) {
+    if (q->len > 0) {
+      memcpy(out, q->payload, q->len);
+      out += q->len;
+      copied = (uint16_t)(copied + q->len);
+    }
+  }
+  return copied;
+}
+
 /* ACK 拉长（lwIP 补丁 ORYN_ACK_STRETCH）会让不足 ORYN_ACK_EVERY 个段的尾巴等 250 ms 的慢定时器才确认，发送端的重传
  * 定时器先到期就会伪重传并砍拥塞窗口（真机单流上行偶发掉到 4.5 Gbps、发送端 18 个重传而没有任何丢包计数）。
  * Core 每批输入处理完调用这里：有延迟确认挂着就立即发出去，吞吐期间仍是每 8 段一个 ACK，批尾不再等定时器。 */
@@ -162,17 +798,37 @@ uint32_t oryn_tcp_sndbuf(const struct tcp_pcb *pcb)
   return (uint32_t)pcb->snd_buf;
 }
 
-/* 新连接的初始接收窗口。lwIP 的 tcp_recved 每消费一批数据就把窗口加上同样多（上限 TCP_WND），
- * 所以快的连接很快涨到满窗口，慢的连接（出站拥塞）只会缓冲初始窗口那么多，不会让每条连接都占 TCP_WND 的内存。 */
+/* 新连接的初始接收窗口。必须同步更新 rcv_ann_right_edge，否则 tcp_update_rcv_ann_wnd
+ * 仍按 SYN-ACK 时的 TCP_WND 计算右边界，向对端通告 512 KiB 窗口而内部只接受 64 KiB，
+ * 导致首个突发包被 lwIP 静默丢弃且慢启动内存保护失效。 */
 void oryn_tcp_init_rcv_wnd(struct tcp_pcb *pcb, uint32_t wnd)
 {
   pcb->rcv_wnd = wnd;
   pcb->rcv_ann_wnd = wnd;
+  pcb->rcv_ann_right_edge = pcb->rcv_nxt + wnd;
 }
 
 void oryn_tcp_nagle_disable(struct tcp_pcb *pcb)
 {
   tcp_nagle_disable(pcb);
+}
+
+/* 批量写入收尾：在最后一个待发段补上 PSH 标志并立即触发 tcp_output。 */
+void oryn_tcp_flush(struct tcp_pcb *pcb)
+{
+  if (pcb == NULL) {
+    return;
+  }
+  if (pcb->unsent != NULL) {
+    struct tcp_seg *seg = pcb->unsent;
+    while (seg->next != NULL) {
+      seg = seg->next;
+    }
+    if (seg->tcphdr != NULL) {
+      TCPH_SET_FLAG(seg->tcphdr, TCP_PSH);
+    }
+  }
+  tcp_output(pcb);
 }
 
 /*
@@ -235,4 +891,5 @@ void oryn_lwip_reset(void)
   }
   g_output = NULL;
   g_output_ctx = NULL;
+  oryn_lwip_mem_trim(0);
 }

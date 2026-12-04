@@ -22,6 +22,7 @@ pub const ERR_RST: err_t = -14;
 pub const ERR_CLSD: err_t = -15;
 
 pub const TCP_WRITE_FLAG_COPY: u8 = 0x01;
+pub const TCP_WRITE_FLAG_MORE: u8 = 0x02;
 /// tcp_poll 间隔，单位为粗粒度定时器周期（500ms）。
 pub const TCP_POLL_INTERVAL: u8 = 2;
 
@@ -37,15 +38,26 @@ extern "C" {
     // 胶水层（csrc/oryn_lwip_shim.c）
     pub fn oryn_lwip_setup(mtu: u16, output: OutputFn, ctx: *mut c_void);
     pub fn oryn_lwip_input(data: *const u8, len: usize) -> err_t;
+    pub fn oryn_lwip_input_tcp(data: *const u8, len: usize, hdr_len: u16) -> err_t;
+    pub fn oryn_pbuf_copy_all(p: *const pbuf, dst: *mut c_void) -> u16;
     pub fn oryn_lwip_check_timeouts();
     pub fn oryn_lwip_flush_acks();
     pub fn oryn_lwip_sleeptime() -> u32;
     pub fn oryn_lwip_reset();
     pub fn oryn_lwip_pcb_counts(out: *mut u32);
+    pub fn oryn_lwip_mem_trim(keep_per_class: c_int);
+    pub fn oryn_lwip_mem_stats(out: *mut u64);
+    #[cfg(test)]
+    pub fn oryn_lwip_mem_malloc(size: usize) -> *mut c_void;
+    #[cfg(test)]
+    pub fn oryn_lwip_mem_free(ptr: *mut c_void);
+    pub fn oryn_lwip_chksum(dataptr: *const c_void, len: c_int) -> u16;
+    pub fn oryn_lwip_chksum_copy(dst: *mut c_void, src: *const c_void, len: u16) -> u16;
     pub fn oryn_tcp_listen(port: u16, arg: *mut c_void, accept: TcpAcceptFn) -> *mut tcp_pcb;
     pub fn oryn_tcp_sndbuf(pcb: *const tcp_pcb) -> u32;
     pub fn oryn_tcp_init_rcv_wnd(pcb: *mut tcp_pcb, wnd: u32);
     pub fn oryn_tcp_nagle_disable(pcb: *mut tcp_pcb);
+    pub fn oryn_tcp_flush(pcb: *mut tcp_pcb);
     pub fn oryn_tcp_endpoints(
         pcb: *const tcp_pcb,
         local_addr: *mut u8,

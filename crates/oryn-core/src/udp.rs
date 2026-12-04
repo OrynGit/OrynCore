@@ -487,11 +487,11 @@ async fn run_session_io(
             DEAD_SESSION_IDLE
         };
         idle_limit.set(idle);
-        loop {
-            let deadline = tokio::time::Instant::from_std(last_active.get() + idle);
-            match &packet_conn {
-                // 被拒绝或建立失败：在空闲超时前持续丢弃，避免每个包都重新路由
-                None => tokio::select! {
+        match &packet_conn {
+            // 被拒绝或建立失败：外层超时为 60s，这里单独按 DEAD_SESSION_IDLE（10s）回收。
+            None => loop {
+                let deadline = tokio::time::Instant::from_std(last_active.get() + idle);
+                tokio::select! {
                     p = rx.recv() => match p {
                         Some(_) => {} // recv 已经退账。
                         None => break,
@@ -499,8 +499,12 @@ async fn run_session_io(
                     _ = tokio::time::sleep_until(deadline) => {
                         if last_active.get().elapsed() >= idle { break; }
                     }
-                },
-                Some(pc) => tokio::select! {
+                }
+            },
+            // 正常会话的 60s 空闲超时已由外层 `run_session` 的单定时器负责，
+            // 热路径不再为每个 UDP 包创建并取消 Tokio 定时器。
+            Some(pc) => loop {
+                tokio::select! {
                     p = rx.recv() => match p {
                         Some(payload) => {
                             let n = payload.len() as u64;
@@ -530,11 +534,8 @@ async fn run_session_io(
                             break;
                         }
                     },
-                    _ = tokio::time::sleep_until(deadline) => {
-                        if last_active.get().elapsed() >= idle { break; }
-                    }
-                },
-            }
+                }
+            },
         }
     };
     tokio::select! {

@@ -262,6 +262,9 @@ mod sampler {
     }
 
     pub fn profile() -> serde_json::Value {
+        if !debug_enabled() {
+            return serde_json::Value::Null;
+        }
         let mut top: Vec<(u64, u64)> = (0..SLOTS)
             .filter_map(|i| {
                 let k = KEYS[i].load(Relaxed);

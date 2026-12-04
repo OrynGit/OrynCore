@@ -19,8 +19,14 @@ const TCP_ACK: u8 = 0x10;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Parsed<'a> {
-    /// TCP 段。`syn` 表示连接请求（SYN 且非 ACK）。
-    Tcp { dst_port: u16, syn: bool },
+    /// TCP 段。`syn` 表示连接请求（SYN 且非 ACK）；`hdr_len` 为 IP+TCP 总头部字节数（非法时为 0），
+    /// `ip_len` 为 IP 报文有效总长度。
+    Tcp {
+        dst_port: u16,
+        syn: bool,
+        hdr_len: u16,
+        ip_len: usize,
+    },
     /// 未分片的 UDP 数据报。
     Udp {
         src: SocketAddr,
@@ -57,7 +63,14 @@ fn parse_v4(pkt: &[u8]) -> Parsed<'_> {
     }
     let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
     let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-    transport(pkt[9], &pkt[ihl..total], IpAddr::V4(src), IpAddr::V4(dst))
+    transport(
+        pkt[9],
+        &pkt[ihl..total],
+        ihl,
+        total,
+        IpAddr::V4(src),
+        IpAddr::V4(dst),
+    )
 }
 
 fn parse_v6(pkt: &[u8]) -> Parsed<'_> {
@@ -75,22 +88,39 @@ fn parse_v6(pkt: &[u8]) -> Parsed<'_> {
     transport(
         pkt[6],
         &pkt[40..40 + payload_len],
+        40,
+        40 + payload_len,
         IpAddr::V6(Ipv6Addr::from(src)),
         IpAddr::V6(Ipv6Addr::from(dst)),
     )
 }
 
-fn transport(proto: u8, seg: &[u8], src: IpAddr, dst: IpAddr) -> Parsed<'_> {
+fn transport(
+    proto: u8,
+    seg: &[u8],
+    ip_hdr_len: usize,
+    ip_len: usize,
+    src: IpAddr,
+    dst: IpAddr,
+) -> Parsed<'_> {
     match proto {
         PROTO_TCP => {
             if seg.len() < 20 {
                 return Parsed::Invalid;
             }
             let dst_port = u16::from_be_bytes([seg[2], seg[3]]);
+            let tcp_hdr_len = ((seg[12] >> 4) as usize) * 4;
+            let hdr_len = if tcp_hdr_len >= 20 && tcp_hdr_len <= seg.len() {
+                (ip_hdr_len + tcp_hdr_len) as u16
+            } else {
+                0
+            };
             let flags = seg[13];
             Parsed::Tcp {
                 dst_port,
                 syn: flags & TCP_SYN != 0 && flags & TCP_ACK == 0,
+                hdr_len,
+                ip_len,
             }
         }
         PROTO_UDP => {
@@ -124,79 +154,131 @@ fn to_v4(ip: IpAddr) -> Option<Ipv4Addr> {
 
 /// 构造一个 UDP 包（用于把出站收到的数据报写回隧道）。地址族不一致时返回 None。
 pub fn build_udp(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if build_udp_into(src, dst, payload, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 复用调用方 `out` 缓冲构造 UDP IP 包（零额外分配），地址族不一致或超长时返回 false。
+pub fn build_udp_into(src: SocketAddr, dst: SocketAddr, payload: &[u8], out: &mut Vec<u8>) -> bool {
     let udp_len = 8 + payload.len();
+    out.clear();
     match (src.ip(), dst.ip()) {
         (IpAddr::V6(s), IpAddr::V6(d))
             if s.to_ipv4_mapped().is_none() || d.to_ipv4_mapped().is_none() =>
         {
             if udp_len > u16::MAX as usize {
-                return None;
+                return false;
             }
-            let mut out = Vec::with_capacity(40 + udp_len);
-            out.extend_from_slice(&[0x60, 0, 0, 0]);
-            out.extend_from_slice(&(udp_len as u16).to_be_bytes());
-            out.push(PROTO_UDP);
-            out.push(64);
-            out.extend_from_slice(&s.octets());
-            out.extend_from_slice(&d.octets());
-            push_udp(&mut out, src.port(), dst.port(), payload);
-            let mut sum = sum_bytes(0, &s.octets());
-            sum = sum_bytes(sum, &d.octets());
+            let total = 40 + udp_len;
+            out.reserve(total);
+            let s_oct = s.octets();
+            let d_oct = d.octets();
+            let mut hdr = [0u8; 48];
+            hdr[0] = 0x60;
+            hdr[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            hdr[6] = PROTO_UDP;
+            hdr[7] = 64;
+            hdr[8..24].copy_from_slice(&s_oct);
+            hdr[24..40].copy_from_slice(&d_oct);
+            hdr[40..42].copy_from_slice(&src.port().to_be_bytes());
+            hdr[42..44].copy_from_slice(&dst.port().to_be_bytes());
+            hdr[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            let mut sum = sum_bytes(0, &s_oct);
+            sum = sum_bytes(sum, &d_oct);
             sum += udp_len as u32 + PROTO_UDP as u32;
-            finish_udp_checksum(&mut out[40..], sum);
-            Some(out)
+            sum = sum_bytes(sum, &hdr[40..48]);
+            sum = sum_payload(sum, payload);
+            let mut c = checksum(sum);
+            if c == 0 {
+                c = 0xFFFF;
+            }
+            hdr[46..48].copy_from_slice(&c.to_be_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(payload);
+            true
         }
         (s, d) => {
-            let (s, d) = (to_v4(s)?, to_v4(d)?);
+            let (Some(s), Some(d)) = (to_v4(s), to_v4(d)) else {
+                return false;
+            };
             let total = 20 + udp_len;
             if total > u16::MAX as usize {
-                return None;
+                return false;
             }
-            let mut out = Vec::with_capacity(total);
-            out.push(0x45);
-            out.push(0);
-            out.extend_from_slice(&(total as u16).to_be_bytes());
-            out.extend_from_slice(&IP_ID.fetch_add(1, Ordering::Relaxed).to_be_bytes());
-            out.extend_from_slice(&[0, 0, 64, PROTO_UDP, 0, 0]);
-            out.extend_from_slice(&s.octets());
-            out.extend_from_slice(&d.octets());
-            let hsum = checksum(sum_bytes(0, &out[..20]));
-            out[10..12].copy_from_slice(&hsum.to_be_bytes());
-            push_udp(&mut out, src.port(), dst.port(), payload);
-            let mut sum = sum_bytes(0, &s.octets());
-            sum = sum_bytes(sum, &d.octets());
+            out.reserve(total);
+            let s_oct = s.octets();
+            let d_oct = d.octets();
+            let mut hdr = [0u8; 28];
+            hdr[0] = 0x45;
+            hdr[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            hdr[4..6].copy_from_slice(&IP_ID.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+            hdr[8] = 64;
+            hdr[9] = PROTO_UDP;
+            hdr[12..16].copy_from_slice(&s_oct);
+            hdr[16..20].copy_from_slice(&d_oct);
+            let hsum = checksum(sum_bytes(0, &hdr[..20]));
+            hdr[10..12].copy_from_slice(&hsum.to_be_bytes());
+            hdr[20..22].copy_from_slice(&src.port().to_be_bytes());
+            hdr[22..24].copy_from_slice(&dst.port().to_be_bytes());
+            hdr[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            let mut sum = sum_bytes(0, &s_oct);
+            sum = sum_bytes(sum, &d_oct);
             sum += udp_len as u32 + PROTO_UDP as u32;
-            finish_udp_checksum(&mut out[20..], sum);
-            Some(out)
+            sum = sum_bytes(sum, &hdr[20..28]);
+            sum = sum_payload(sum, payload);
+            let mut c = checksum(sum);
+            if c == 0 {
+                c = 0xFFFF;
+            }
+            hdr[26..28].copy_from_slice(&c.to_be_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(payload);
+            true
         }
     }
 }
 
-fn push_udp(out: &mut Vec<u8>, sport: u16, dport: u16, payload: &[u8]) {
-    out.extend_from_slice(&sport.to_be_bytes());
-    out.extend_from_slice(&dport.to_be_bytes());
-    out.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(payload);
-}
-
-fn finish_udp_checksum(udp: &mut [u8], pseudo: u32) {
-    let mut c = checksum(sum_bytes(pseudo, udp));
-    if c == 0 {
-        c = 0xFFFF;
+/// 偶数偏移起始的负载校验和累加：>= 64 字节走 ARM64 NEON / 64 位 C 路径加速。
+#[inline]
+fn sum_payload(sum: u32, payload: &[u8]) -> u32 {
+    if payload.len() >= 64 {
+        // SAFETY: `oryn_lwip_chksum` 是无状态纯函数，只读取 `payload[..len]`。
+        let raw = unsafe {
+            crate::lwip::oryn_lwip_chksum(
+                payload.as_ptr().cast(),
+                payload.len() as std::ffi::c_int,
+            )
+        };
+        // `oryn_lwip_chksum` 返回本机字节序折叠和；小端机上与大端累加和互为字节交换。
+        let be_sum = u16::from_be(raw) as u32;
+        sum + be_sum
+    } else {
+        sum_bytes(sum, payload)
     }
-    udp[6..8].copy_from_slice(&c.to_be_bytes());
 }
 
-fn sum_bytes(mut sum: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
+fn sum_bytes(sum: u32, data: &[u8]) -> u32 {
+    let mut acc = sum as u64;
+    let mut chunks = data.chunks_exact(8);
     for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        acc += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
+        acc += u32::from_be_bytes([c[4], c[5], c[6], c[7]]) as u64;
     }
-    if let [b] = chunks.remainder() {
-        sum += (*b as u32) << 8;
+    let mut rem = chunks.remainder();
+    while rem.len() >= 2 {
+        acc += u16::from_be_bytes([rem[0], rem[1]]) as u64;
+        rem = &rem[2..];
     }
-    sum
+    if let [b] = rem {
+        acc += (*b as u64) << 8;
+    }
+    acc = (acc & 0xFFFF_FFFF) + (acc >> 32);
+    acc = (acc & 0xFFFF) + (acc >> 16);
+    acc as u32
 }
 
 fn checksum(mut sum: u32) -> u16 {
@@ -513,12 +595,15 @@ mod tests {
         pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
         pkt[9] = PROTO_TCP;
         pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[32] = 5 << 4;
         pkt[33] = TCP_SYN;
         assert_eq!(
             parse(&pkt),
             Parsed::Tcp {
                 dst_port: 443,
-                syn: true
+                syn: true,
+                hdr_len: 40,
+                ip_len: 40,
             }
         );
         pkt[33] = TCP_SYN | TCP_ACK;
@@ -526,12 +611,78 @@ mod tests {
             parse(&pkt),
             Parsed::Tcp {
                 dst_port: 443,
-                syn: false
+                syn: false,
+                hdr_len: 40,
+                ip_len: 40,
             }
         );
         pkt[6] = 0x20; // MF
         assert_eq!(parse(&pkt), Parsed::Other);
         assert_eq!(parse(&pkt[..10]), Parsed::Invalid);
         assert_eq!(parse(&[0x70]), Parsed::Invalid);
+    }
+
+    #[test]
+    fn build_udp_into_checksum_matches_scalar_reference() {
+        fn ref_sum(mut acc: u32, data: &[u8]) -> u32 {
+            let mut i = 0;
+            while i + 1 < data.len() {
+                acc += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+                i += 2;
+            }
+            if i < data.len() {
+                acc += (data[i] as u32) << 8;
+            }
+            while acc >> 16 != 0 {
+                acc = (acc & 0xFFFF) + (acc >> 16);
+            }
+            acc
+        }
+
+        let s4: SocketAddr = "198.18.0.1:54321".parse().unwrap();
+        let d4: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let s6: SocketAddr = "[fd7a:115c:a1e0::1]:54321".parse().unwrap();
+        let d6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        let mut buf = Vec::with_capacity(2048);
+
+        let mut lengths: Vec<usize> = (0..=140).collect();
+        lengths.extend([255, 256, 257, 511, 512, 1023, 1024, 1200, 1471, 1472]);
+        for &len in &lengths {
+            let patterns: [Vec<u8>; 3] = [
+                vec![0x00; len],
+                vec![0xFF; len],
+                (0..len)
+                    .map(|i| ((i as u32).wrapping_mul(131).wrapping_add(17)) as u8)
+                    .collect(),
+            ];
+            for payload in &patterns {
+                // IPv4
+                assert!(build_udp_into(s4, d4, payload, &mut buf));
+                assert_eq!(checksum(ref_sum(0, &buf[..20])), 0, "v4 ip hdr len={len}");
+                let p4 = ref_sum(0, &buf[12..20]) + (buf.len() - 20) as u32 + PROTO_UDP as u32;
+                assert_eq!(checksum(ref_sum(p4, &buf[20..])), 0, "v4 udp len={len}");
+                assert_eq!(
+                    parse(&buf),
+                    Parsed::Udp {
+                        src: s4,
+                        dst: d4,
+                        payload: payload.as_slice()
+                    }
+                );
+
+                // IPv6
+                assert!(build_udp_into(s6, d6, payload, &mut buf));
+                let p6 = ref_sum(0, &buf[8..40]) + (buf.len() - 40) as u32 + PROTO_UDP as u32;
+                assert_eq!(checksum(ref_sum(p6, &buf[40..])), 0, "v6 udp len={len}");
+                assert_eq!(
+                    parse(&buf),
+                    Parsed::Udp {
+                        src: s6,
+                        dst: d6,
+                        payload: payload.as_slice()
+                    }
+                );
+            }
+        }
     }
 }

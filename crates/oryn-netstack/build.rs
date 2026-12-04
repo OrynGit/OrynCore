@@ -35,7 +35,7 @@ fn main() {
         .flag_if_supported("-Wno-address")
         .flag_if_supported("-Wno-unused-but-set-variable")
         .warnings(false)
-        .opt_level(2);
+        .opt_level(3);
     build.compile("oryn_lwip");
 
     println!("cargo:rerun-if-changed=csrc");

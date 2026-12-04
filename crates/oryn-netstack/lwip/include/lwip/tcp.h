@@ -342,6 +342,9 @@ struct tcp_pcb {
   /* These are ordered by sequence number: */
   struct tcp_seg *unsent;   /* Unsent (queued) segments. */
   struct tcp_seg *unacked;  /* Sent but unacknowledged segments. */
+#ifdef ORYN_UNACKED_TAIL
+  struct tcp_seg *unacked_tail; /* Tail of unacked list for O(1) append in tcp_output. */
+#endif /* ORYN_UNACKED_TAIL */
 #if TCP_QUEUE_OOSEQ
   struct tcp_seg *ooseq;    /* Received out of sequence segments. */
 #endif /* TCP_QUEUE_OOSEQ */

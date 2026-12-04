@@ -1674,6 +1674,24 @@ tcp_seg_copy(struct tcp_seg *seg)
     return NULL;
   }
   SMEMCPY((u8_t *)cseg, (const u8_t *)seg, sizeof(struct tcp_seg));
+#ifdef ORYN_ZERO_COPY_INPUT
+  if ((seg->p->flags & PBUF_FLAG_IS_CUSTOM) != 0) {
+    u16_t data_len = seg->p->tot_len;
+    struct pbuf *q = pbuf_alloc(PBUF_RAW, (u16_t)(TCP_HLEN + data_len), PBUF_RAM);
+    if (q == NULL) {
+      memp_free(MEMP_TCP_SEG, cseg);
+      return NULL;
+    }
+    SMEMCPY(q->payload, seg->tcphdr, TCP_HLEN);
+    cseg->tcphdr = (struct tcp_hdr *)q->payload;
+    pbuf_remove_header(q, TCP_HLEN);
+    if (data_len > 0) {
+      pbuf_copy_partial(seg->p, q->payload, data_len, 0);
+    }
+    cseg->p = q;
+    return cseg;
+  }
+#endif /* ORYN_ZERO_COPY_INPUT */
   pbuf_ref(cseg->p);
   return cseg;
 }
@@ -2171,6 +2189,9 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
     tcp_segs_free(pcb->unsent);
     tcp_segs_free(pcb->unacked);
     pcb->unacked = pcb->unsent = NULL;
+#ifdef ORYN_UNACKED_TAIL
+    pcb->unacked_tail = NULL;
+#endif /* ORYN_UNACKED_TAIL */
 #if TCP_OVERSIZE
     pcb->unsent_oversize = 0;
 #endif /* TCP_OVERSIZE */

@@ -524,27 +524,77 @@ async fn event_loop(
         if *stop.borrow() {
             break;
         }
+        ctx.stack.set_in_loop(false);
         tokio::select! {
+            biased;
             _ = stop.changed() => break,
+            msg = rx.recv() => {
+                ctx.stack.set_in_loop(true);
+                crate::perf::add(&crate::perf::LOOP_MSG, 1);
+                match msg {
+                    Some(Msg::Packets(batch, bytes)) => {
+                        queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                        for p in &batch {
+                            ctx.stack.input_packet(p);
+                        }
+                        if ctx.stack.has_pending_dispatch() {
+                            dispatch(&ctx);
+                        }
+                    }
+                    Some(Msg::Command(req, reply)) => {
+                        let is_pressure = req["cmd"] == "pressure";
+                        dispatch_command(&ctx, req, reply);
+                        if is_pressure {
+                            trim_utun_for_pressure(utun.as_mut(), ctx.admission.pressure());
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = &mut timer => {
+                ctx.stack.set_in_loop(true);
+                crate::perf::add(&crate::perf::LOOP_TIMER, 1);
+                let next = ctx.stack.poll_timers();
+                timer.as_mut().reset(tokio::time::Instant::now() + next);
+                if ctx.stack.has_pending_dispatch() {
+                    dispatch(&ctx);
+                }
+            }
+            _ = notify.notified() => {
+                ctx.stack.set_in_loop(true);
+                ctx.stack.clear_wake_pending();
+                crate::perf::add(&crate::perf::LOOP_NOTIFY, 1);
+                if ctx.stack.has_pending_dispatch() {
+                    let t = std::time::Instant::now();
+                    dispatch(&ctx);
+                    crate::perf::add(&crate::perf::DISPATCH_NS, crate::perf::since(t));
+                }
+            }
             result = async {
                 match utun.as_mut() {
                     Some(io) => Some(io.next(&ctx.stack).await),
                     None => std::future::pending().await,
                 }
             }, if utun_enabled => {
+                ctx.stack.set_in_loop(true);
                 match result {
                     Some(Ok(n)) if n > 0 => {
                         crate::perf::add(&crate::perf::LOOP_UTUN, 1);
                         // 一批包全部交给 lwIP 后统一分发一次
-                        let t = std::time::Instant::now();
+                        let t0 = std::time::Instant::now();
                         if let Some(io) = utun.as_ref() {
                             io.for_each_received(|packet| ctx.stack.input_packet(packet));
                         }
                         ctx.stack.flush_acks();
-                        crate::perf::add(&crate::perf::INPUT_NS, crate::perf::since(t));
-                        let t = std::time::Instant::now();
-                        dispatch(&ctx);
-                        crate::perf::add(&crate::perf::DISPATCH_NS, crate::perf::since(t));
+                        let t1 = std::time::Instant::now();
+                        crate::perf::add(
+                            &crate::perf::INPUT_NS,
+                            t1.duration_since(t0).as_nanos() as u64,
+                        );
+                        if ctx.stack.has_pending_dispatch() {
+                            dispatch(&ctx);
+                            crate::perf::add(&crate::perf::DISPATCH_NS, crate::perf::since(t1));
+                        }
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
@@ -554,33 +604,14 @@ async fn event_loop(
                     None => break,
                 }
             }
-            msg = rx.recv() => match msg {
-                Some(Msg::Packets(batch, bytes)) => {
-                    queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
-                    for p in &batch {
-                        ctx.stack.input_packet(p);
-                    }
-                    dispatch(&ctx);
-                }
-                Some(Msg::Command(req, reply)) => {
-                    dispatch_command(&ctx, req, reply);
-                }
-                None => break,
-            },
-            _ = notify.notified() => {
-                crate::perf::add(&crate::perf::LOOP_NOTIFY, 1);
-                let t = std::time::Instant::now();
-                dispatch(&ctx);
-                crate::perf::add(&crate::perf::DISPATCH_NS, crate::perf::since(t));
-            }
-            _ = &mut timer => {
-                let next = ctx.stack.poll_timers();
-                timer.as_mut().reset(tokio::time::Instant::now() + next);
-                dispatch(&ctx);
-            }
         }
         crate::perf::add(&crate::perf::LOOP_ITERS, 1);
-        let out = crate::ingest_selftest::capture(ctx.stack.take_output());
+        let raw_out = ctx.stack.take_output();
+        let out = if crate::perf::ingest_selftest_enabled() {
+            crate::ingest_selftest::capture(raw_out)
+        } else {
+            raw_out
+        };
         if !out.is_empty() {
             if let Some(io) = utun.as_mut() {
                 let t = std::time::Instant::now();
@@ -597,6 +628,18 @@ async fn event_loop(
         } else {
             ctx.stack.recycle_output_batch(out);
         }
+    }
+}
+
+fn trim_utun_for_pressure(
+    utun: Option<&mut crate::utun_threads::UtunIo>,
+    level: crate::admission::PressureLevel,
+) {
+    let Some(io) = utun else { return };
+    match level {
+        crate::admission::PressureLevel::Normal => {}
+        crate::admission::PressureLevel::Elevated => io.trim_pools(128, 64),
+        crate::admission::PressureLevel::Critical => io.trim_pools(32, 16),
     }
 }
 
@@ -675,6 +718,10 @@ fn str_arg<'a>(req: &'a Value, key: &str) -> Option<&'a str> {
 
 fn pcb_json((active, time_wait, listen): (u32, u32, u32)) -> Value {
     json!({"active": active, "time_wait": time_wait, "listen": listen})
+}
+
+fn lwip_mem_json((used, mapped, peak_used, peak_mapped): (u64, u64, u64, u64)) -> Value {
+    json!({"used": used, "mapped": mapped, "peak_used": peak_used, "peak_mapped": peak_mapped})
 }
 
 fn parse_pressure(req: &Value) -> Result<crate::admission::PressureLevel, &'static str> {
@@ -825,6 +872,18 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                 Err(error) => return json!({"error": error}),
             };
             ctx.admission.set_pressure(level);
+            // 内存承压时主动回收 lwIP 空闲 slab、输出包回收池与 Offload 块池。
+            match level {
+                crate::admission::PressureLevel::Normal => {}
+                crate::admission::PressureLevel::Elevated => {
+                    ctx.stack.trim_memory(1, 128);
+                    crate::offload::trim_pool(8);
+                }
+                crate::admission::PressureLevel::Critical => {
+                    ctx.stack.trim_memory(0, 32);
+                    crate::offload::trim_pool(0);
+                }
+            }
             // 宿主可同时报告扩展进程还能再用多少内存（字节），用于内存闸
             if let Some(bytes) = req.get("available").and_then(Value::as_u64) {
                 if let Some((live, _)) = crate::alloc::heap_usage() {
@@ -887,6 +946,7 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             "dns_mapping": ctx.dns.mapping_len(),
             "listeners": ctx.stack.listener_count(),
             "lwip_pcb": pcb_json(ctx.stack.pcb_counts()),
+            "lwip_mem": lwip_mem_json(ctx.stack.lwip_mem_stats()),
             "utun_buffer_full_drops": oryn_netstack::utun::BUFFER_FULL_DROPS.load(Relaxed),
             "output_dropped": ctx.stack.output_dropped(),
             "mode": state.router().mode().as_str(),
@@ -1869,6 +1929,54 @@ mod utun_tests {
         }
         engine.stop();
         assert!(worst < Duration::from_millis(100), "worst SYN-ACK latency {worst:?}");
+    }
+
+    #[test]
+    fn pressure_critical_trims_lwip_slabs_and_reports_lwip_mem() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (local, peer) = UnixDatagram::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut engine = Engine::new(b"rules:\n  - MATCH,REJECT\n", b"{}").unwrap();
+        engine.start_with_utun_fd(Some(local.as_raw_fd())).unwrap();
+        // 触发一次 SYN-ACK 使 lwIP 分配至少一个 slab
+        let syn = build_tcp(
+            "198.18.0.10:42000".parse().unwrap(),
+            "203.0.113.8:443".parse().unwrap(),
+            1,
+            0,
+            TCP_FLAG_SYN,
+            65535,
+            &[],
+        )
+        .unwrap();
+        let mut frame = Vec::new();
+        encode_frame(IpVersion::V4, &syn, &mut frame).unwrap();
+        peer.send(&frame).unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = peer.recv(&mut buf).unwrap();
+        let before = engine.command(br#"{"cmd":"stats"}"#);
+        let mapped_before = before["lwip_mem"]["mapped"].as_u64().unwrap();
+        assert!(mapped_before > 0, "expected lwIP slab mapped after SYN-ACK");
+        // 丢弃半开连接并下发 critical 压力指令：空 slab 必须立刻 munmap
+        let rst = build_tcp(
+            "198.18.0.10:42000".parse().unwrap(),
+            "203.0.113.8:443".parse().unwrap(),
+            2,
+            0,
+            oryn_netstack::packet::TCP_FLAG_RST,
+            0,
+            &[],
+        )
+        .unwrap();
+        encode_frame(IpVersion::V4, &rst, &mut frame).unwrap();
+        peer.send(&frame).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let resp = engine.command(br#"{"cmd":"pressure","level":"critical"}"#);
+        assert_eq!(resp["ok"], true);
+        let after = engine.command(br#"{"cmd":"stats"}"#);
+        assert_eq!(after["lwip_mem"]["used"].as_u64().unwrap(), 0);
+        assert_eq!(after["lwip_mem"]["mapped"].as_u64().unwrap(), 0);
+        engine.stop();
     }
 }
 

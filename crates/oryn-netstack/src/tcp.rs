@@ -1,8 +1,9 @@
-//! 基于 lwIP pcb 的 TCP 流，实现 `AsyncRead + AsyncWrite`。
+//! 基于 lwIP pcb 的 TCP 流，实现 `AsyncRead + AsyncBufRead + AsyncWrite`。
 //!
 //! 生命周期：lwIP 回调通过 `tcp_arg` 持有 [`ConnState`] 的一份强引用。
 //! - lwIP 释放 pcb 时（`err` 回调）释放这份引用；
-//! - Rust 侧先 Drop 时，先解除回调再关闭 pcb，同样释放这份引用。
+//! - Rust 侧最后一个句柄（[`LwipTcpStream`] 或拆分后的 [`LwipReadHalf`] / [`LwipWriteHalf`]）Drop 时，
+//!   先解除回调再关闭 pcb，同样释放这份引用。
 //!
 //! 所有 lwIP 调用都在不持有 `RefCell` 借用的情况下进行，避免回调重入时冲突。
 
@@ -14,7 +15,7 @@ use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::lwip::{self, err_t, pbuf, tcp_pcb, ERR_CLSD, ERR_MEM, ERR_OK};
 use crate::stack::StackShared;
@@ -30,7 +31,7 @@ const SEND_MIN: usize = 32 * 1024;
 /// 新连接的初始接收窗口（与握手里不带缩放的 65535 一致）。
 ///
 /// lwIP 的接收窗口是「窗口 + 已缓冲」守恒的：消费多少放行多少，窗口自己不会变大，所以初始值就是上限。
-/// 这里做接收窗口的“慢启动”（见 `poll_read`）：relay 读完后缓冲不超过窗口一半时额外多放行，直到 `RCV_WND_MAX`；
+/// 这里做接收窗口的“慢启动”（见 `ack_consumed`）：relay 读完后缓冲不超过窗口一半时额外多放行，直到 `RCV_WND_MAX`；
 /// 对端慢、缓冲一直排不空的连接保持小窗口，避免很多慢连接各自缓冲 256 KiB。
 const INITIAL_RCV_WND: u32 = 65535;
 const RCV_WND_MAX: u32 = 512 * 1024;
@@ -40,8 +41,14 @@ fn send_cap(senders: u32) -> usize {
 }
 
 struct ConnState {
+    /// Rust 侧仍存活的句柄数（未拆分时为 1，拆分为读写两半后为 2）；归零时关闭 pcb。
+    open_halves: Cell<u8>,
     /// 是否已计入 `StackShared::senders`（有未确认数据）。
     sending: Cell<bool>,
+    /// 延迟刷出模式下是否存在尚未调用 `oryn_tcp_flush` 的待发数据。
+    unsent_dirty: Cell<bool>,
+    /// 最近一个 `on_poll` 周期（1 秒）内是否收到过应用侧数据；空闲后自动释放空的接收缓冲。
+    recv_touched: Cell<bool>,
     /// 当前放行的接收窗口总量（窗口 + 已缓冲），从 `INITIAL_RCV_WND` 起按需增长。
     rcv_window: Cell<u32>,
     pcb: Cell<*mut tcp_pcb>,
@@ -91,7 +98,8 @@ impl RecvBuffer {
         self.data.reserve(len);
         let old_len = self.data.len();
         let dst = self.data.spare_capacity_mut().as_mut_ptr() as *mut c_void;
-        let copied = lwip::pbuf_copy_partial(p, dst, len as u16, 0) as usize;
+        let copied = lwip::oryn_pbuf_copy_all(p, dst) as usize;
+        debug_assert_eq!(copied, len);
         self.data.set_len(old_len + copied);
         copied
     }
@@ -108,6 +116,108 @@ impl RecvBuffer {
             self.offset = 0;
         }
         n
+    }
+}
+
+/// `AsyncBufRead` 正在被消费的接收块：通过与 `ConnState::recv` O(1) 交换缓冲，
+/// 避免额外整块拷贝，也不在 `.await` 期间持有 `RefCell` 借用。
+struct ReadActive {
+    data: Vec<u8>,
+    offset: usize,
+}
+
+impl ReadActive {
+    fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.offset)
+    }
+
+    fn poll_fill_buf<'a>(
+        &'a mut self,
+        state: &ConnState,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<&'a [u8]>> {
+        if self.offset < self.data.len() {
+            return Poll::Ready(Ok(&self.data[self.offset..]));
+        }
+        self.data.clear();
+        self.offset = 0;
+        {
+            let mut recv = state.recv.borrow_mut();
+            if recv.available() > 0 {
+                std::mem::swap(&mut self.data, &mut recv.data);
+                self.offset = recv.offset;
+                recv.offset = 0;
+            }
+        }
+        if self.offset < self.data.len() {
+            return Poll::Ready(Ok(&self.data[self.offset..]));
+        }
+        if state.eof.get() {
+            return Poll::Ready(Ok(&[]));
+        }
+        if state.error.get().is_some() || state.pcb.get().is_null() {
+            return Poll::Ready(Err(state.io_error()));
+        }
+        *state.read_waker.borrow_mut() = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn consume(&mut self, state: &ConnState, amt: usize) {
+        let n = amt.min(self.remaining());
+        if n == 0 {
+            return;
+        }
+        self.offset += n;
+        if self.offset == self.data.len() {
+            self.data.clear();
+            self.offset = 0;
+            let mut recv = state.recv.borrow_mut();
+            if recv.available() == 0 {
+                // 无积压时把容量更大的单份缓冲交回 RecvBuffer 复用并释放多余缓冲；
+                // 连接空闲 1 秒后 on_poll 会进一步释放 RecvBuffer，使空闲连接不长期占内存。
+                if self.data.capacity() > recv.data.capacity() {
+                    std::mem::swap(&mut self.data, &mut recv.data);
+                }
+                if self.data.capacity() > 0 {
+                    self.data = Vec::new();
+                }
+            }
+        }
+        state.ack_consumed(n, self.remaining());
+    }
+
+    fn poll_read(
+        &mut self,
+        state: &ConnState,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.remaining() > 0 {
+            let n = self.remaining().min(buf.remaining());
+            buf.put_slice(&self.data[self.offset..self.offset + n]);
+            self.consume(state, n);
+            return Poll::Ready(Ok(()));
+        }
+        let n = state.recv.borrow_mut().read_into(buf);
+        if n > 0 {
+            state.ack_consumed(n, 0);
+            return Poll::Ready(Ok(()));
+        }
+        if state.eof.get() {
+            return Poll::Ready(Ok(()));
+        }
+        if state.error.get().is_some() || state.pcb.get().is_null() {
+            return Poll::Ready(Err(state.io_error()));
+        }
+        *state.read_waker.borrow_mut() = Some(cx.waker().clone());
+        Poll::Pending
     }
 }
 
@@ -135,20 +245,205 @@ impl ConnState {
         }
     }
 
-    /// 通知事件循环把 lwIP 产生的输出写回隧道。
-    fn flush(&self) {
-        if let Some(s) = self.stack.upgrade() {
-            s.wake();
+    /// 解除 lwIP 回调并释放 lwIP 持有的引用，返回 pcb（可能为空）。
+    fn detach(&self) -> *mut tcp_pcb {
+        self.set_sending(false);
+        self.unsent_dirty.set(false);
+        let pcb = self.pcb.replace(std::ptr::null_mut());
+        if !pcb.is_null() {
+            unsafe {
+                lwip::tcp_arg(pcb, std::ptr::null_mut());
+                lwip::tcp_recv(pcb, None);
+                lwip::tcp_sent(pcb, None);
+                lwip::tcp_err(pcb, None);
+                lwip::tcp_poll(pcb, None, 0);
+                drop(Rc::from_raw(self as *const ConnState));
+            }
         }
+        pcb
+    }
+
+    /// 释放一个 Rust 侧句柄；最后一个句柄离开时关闭 pcb。
+    fn release_half(&self) {
+        let prev = self.open_halves.get();
+        if prev <= 1 {
+            self.open_halves.set(0);
+            let dirty = self.unsent_dirty.replace(false);
+            let pcb = self.detach();
+            if !pcb.is_null() {
+                unsafe {
+                    if dirty {
+                        lwip::oryn_tcp_flush(pcb);
+                    }
+                    if lwip::tcp_close(pcb) != ERR_OK {
+                        lwip::tcp_abort(pcb);
+                    }
+                }
+            }
+        } else {
+            self.open_halves.set(prev - 1);
+        }
+    }
+
+    fn io_error(&self) -> io::Error {
+        match self.error.get() {
+            Some(lwip::ERR_RST) => io::ErrorKind::ConnectionReset.into(),
+            Some(lwip::ERR_ABRT) => io::ErrorKind::ConnectionAborted.into(),
+            Some(e) => io::Error::other(format!("lwIP error {e}")),
+            None => io::ErrorKind::NotConnected.into(),
+        }
+    }
+
+    fn ack_received(&self, mut n: usize) {
+        let pcb = self.pcb.get();
+        if pcb.is_null() {
+            return;
+        }
+        while n > 0 {
+            let chunk = n.min(u16::MAX as usize);
+            unsafe { lwip::tcp_recved(pcb, chunk as u16) };
+            n -= chunk;
+        }
+    }
+
+    fn ack_consumed(&self, amt: usize, active_remaining: usize) {
+        if amt == 0 {
+            return;
+        }
+        let window = self.rcv_window.get();
+        // 消费者跟得上（读完后缓冲不超过窗口一半）才增长；稳定传输时新数据一直在来，缓冲很难读空
+        let buffered = active_remaining + self.recv.borrow().available();
+        let keeping_up = buffered <= window as usize / 2;
+        let extra = if keeping_up {
+            (RCV_WND_MAX - window).min(amt as u32)
+        } else {
+            0
+        };
+        self.rcv_window.set(window + extra);
+        self.ack_received(amt + extra as usize);
+    }
+
+    fn poll_write(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        defer_flush: bool,
+    ) -> Poll<io::Result<usize>> {
+        let pcb = self.pcb.get();
+        if pcb.is_null() || self.error.get().is_some() {
+            return Poll::Ready(Err(self.io_error()));
+        }
+        if self.tx_shutdown.get() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let space = unsafe { lwip::oryn_tcp_sndbuf(pcb) } as usize;
+        let inflight = SND_BUF.saturating_sub(space);
+        let senders = self.stack.upgrade().map_or(1, |s| s.senders.get());
+        let allowed = send_cap(senders).saturating_sub(inflight).min(space);
+        if allowed == 0 {
+            if self.unsent_dirty.replace(false) {
+                unsafe { lwip::oryn_tcp_flush(pcb) };
+            }
+            *self.write_waker.borrow_mut() = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        // 分段写入超过 u16::MAX 的切片（例如 64 KiB = 65536）：
+        // 中间块带 TCP_WRITE_FLAG_MORE，避免旧路径拆成 65535 + 1 产生 1 字节残包。
+        let total = buf.len().min(allowed);
+        let mut written = 0usize;
+        let mut hit_mem = false;
+        while written < total {
+            let rem = total - written;
+            let chunk = rem.min(u16::MAX as usize);
+            let mut flags = lwip::TCP_WRITE_FLAG_COPY;
+            if defer_flush || written + chunk < total {
+                flags |= lwip::TCP_WRITE_FLAG_MORE;
+            }
+            let err = unsafe {
+                lwip::tcp_write(
+                    pcb,
+                    buf.as_ptr().add(written) as *const c_void,
+                    chunk as u16,
+                    flags,
+                )
+            };
+            if err == ERR_MEM {
+                hit_mem = true;
+                break;
+            }
+            if err != ERR_OK {
+                if written > 0 {
+                    break;
+                }
+                return Poll::Ready(Err(io::Error::other(format!("tcp_write failed: {err}"))));
+            }
+            written += chunk;
+        }
+        if written == 0 {
+            // 内存或队列已满：等 sent / poll 回调唤醒
+            *self.write_waker.borrow_mut() = Some(cx.waker().clone());
+            self.unsent_dirty.set(false);
+            unsafe { lwip::oryn_tcp_flush(pcb) };
+            return Poll::Pending;
+        }
+        self.set_sending(true);
+        if !defer_flush || hit_mem || written == allowed {
+            self.unsent_dirty.set(false);
+            if defer_flush {
+                unsafe { lwip::oryn_tcp_flush(pcb) };
+            } else {
+                unsafe { lwip::tcp_output(pcb) };
+            }
+        } else {
+            self.unsent_dirty.set(true);
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush_output(&self) -> Poll<io::Result<()>> {
+        if self.unsent_dirty.replace(false) {
+            let pcb = self.pcb.get();
+            if !pcb.is_null() {
+                unsafe { lwip::oryn_tcp_flush(pcb) };
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown_tx(&self) -> Poll<io::Result<()>> {
+        let pcb = self.pcb.get();
+        if !pcb.is_null() && !self.tx_shutdown.replace(true) {
+            if self.unsent_dirty.replace(false) {
+                unsafe { lwip::oryn_tcp_flush(pcb) };
+            }
+            unsafe { lwip::tcp_shutdown(pcb, 0, 1) };
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
 pub struct LwipTcpStream {
     state: Rc<ConnState>,
+    active: ReadActive,
     /// 应用原本要连接的地址（即 Flow 的目的地址）。
     local: SocketAddr,
     /// 应用的源地址。
     remote: SocketAddr,
+}
+
+/// 拆分后的只读半端（无锁、零额外堆分配，支持零拷贝 `AsyncBufRead`）。
+pub struct LwipReadHalf {
+    state: Rc<ConnState>,
+    active: ReadActive,
+}
+
+/// 拆分后的只写半端（无锁、零额外堆分配，可选延迟合并刷出）。
+pub struct LwipWriteHalf {
+    state: Rc<ConnState>,
+    defer_flush: bool,
 }
 
 impl LwipTcpStream {
@@ -156,6 +451,11 @@ impl LwipTcpStream {
     pub(crate) unsafe fn attach(pcb: *mut tcp_pcb, stack: Weak<StackShared>) -> Self {
         let (local, remote) = endpoints(pcb);
         let state = Rc::new(ConnState {
+            open_halves: Cell::new(1),
+            sending: Cell::new(false),
+            unsent_dirty: Cell::new(false),
+            recv_touched: Cell::new(false),
+            rcv_window: Cell::new(INITIAL_RCV_WND),
             pcb: Cell::new(pcb),
             recv: RefCell::new(RecvBuffer::new()),
             eof: Cell::new(false),
@@ -163,8 +463,6 @@ impl LwipTcpStream {
             read_waker: RefCell::new(None),
             write_waker: RefCell::new(None),
             tx_shutdown: Cell::new(false),
-            sending: Cell::new(false),
-            rcv_window: Cell::new(INITIAL_RCV_WND),
             stack,
         });
         let arg = Rc::into_raw(state.clone()) as *mut c_void;
@@ -177,6 +475,7 @@ impl LwipTcpStream {
         lwip::oryn_tcp_init_rcv_wnd(pcb, INITIAL_RCV_WND);
         LwipTcpStream {
             state,
+            active: ReadActive::new(),
             local,
             remote,
         }
@@ -192,66 +491,54 @@ impl LwipTcpStream {
         self.remote
     }
 
+    /// 零锁拆分为独立的读写两半，避免 `tokio::io::split` 的 `Arc<BiLock>` 分配与原子竞争。
+    pub fn split(mut self) -> (LwipReadHalf, LwipWriteHalf) {
+        // 先置为 3，构造两个半端后 self 在函数末尾 Drop 减为 2。
+        self.state.open_halves.set(3);
+        let active = std::mem::replace(&mut self.active, ReadActive::new());
+        let read = LwipReadHalf {
+            state: self.state.clone(),
+            active,
+        };
+        let write = LwipWriteHalf {
+            state: self.state.clone(),
+            defer_flush: false,
+        };
+        (read, write)
+    }
+
     /// 发送 RST 立即终止连接（用于 REJECT）。
     pub fn abort(self) {
-        let pcb = self.detach();
+        let pcb = self.state.detach();
         if !pcb.is_null() {
             unsafe { lwip::tcp_abort(pcb) };
-            self.state.flush();
         }
     }
+}
 
-    /// 解除 lwIP 回调并释放 lwIP 持有的引用，返回 pcb（可能为空）。
-    fn detach(&self) -> *mut tcp_pcb {
-        self.state.set_sending(false);
-        let pcb = self.state.pcb.replace(std::ptr::null_mut());
-        if !pcb.is_null() {
-            unsafe {
-                lwip::tcp_arg(pcb, std::ptr::null_mut());
-                lwip::tcp_recv(pcb, None);
-                lwip::tcp_sent(pcb, None);
-                lwip::tcp_err(pcb, None);
-                lwip::tcp_poll(pcb, None, 0);
-                drop(Rc::from_raw(Rc::as_ptr(&self.state)));
-            }
-        }
-        pcb
-    }
-
-    fn io_error(&self) -> io::Error {
-        match self.state.error.get() {
-            Some(lwip::ERR_RST) => io::ErrorKind::ConnectionReset.into(),
-            Some(lwip::ERR_ABRT) => io::ErrorKind::ConnectionAborted.into(),
-            Some(e) => io::Error::other(format!("lwIP error {e}")),
-            None => io::ErrorKind::NotConnected.into(),
-        }
-    }
-
-    fn ack_received(&self, mut n: usize) {
-        let pcb = self.state.pcb.get();
-        if pcb.is_null() {
-            return;
-        }
-        while n > 0 {
-            let chunk = n.min(u16::MAX as usize);
-            unsafe { lwip::tcp_recved(pcb, chunk as u16) };
-            n -= chunk;
-        }
-        self.state.flush();
+impl LwipWriteHalf {
+    /// 允许把相邻多次 `poll_write` 合并进 lwIP `unsent` 尾部（减少跨块半包与 `tcp_output` 次数）。
+    /// 调用方必须保证在等待下一批数据前调用 `poll_flush`（如 `relay` 的 `CopyBuf`）。
+    pub fn set_deferred_flush(&mut self, enabled: bool) {
+        self.defer_flush = enabled;
     }
 }
 
 impl Drop for LwipTcpStream {
     fn drop(&mut self) {
-        let pcb = self.detach();
-        if !pcb.is_null() {
-            unsafe {
-                if lwip::tcp_close(pcb) != ERR_OK {
-                    lwip::tcp_abort(pcb);
-                }
-            }
-            self.state.flush();
-        }
+        self.state.release_half();
+    }
+}
+
+impl Drop for LwipReadHalf {
+    fn drop(&mut self) {
+        self.state.release_half();
+    }
+}
+
+impl Drop for LwipWriteHalf {
+    fn drop(&mut self) {
+        self.state.release_half();
     }
 }
 
@@ -261,27 +548,20 @@ impl AsyncRead for LwipTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let n = {
-            let n = self.state.recv.borrow_mut().read_into(buf);
-            n
-        };
-        if n > 0 {
-            let window = self.state.rcv_window.get();
-            // 消费者跟得上（读完后缓冲不超过窗口一半）才增长；稳定传输时新数据一直在来，缓冲很难读空
-            let keeping_up = self.state.recv.borrow().available() <= window as usize / 2;
-            let extra = if keeping_up { (RCV_WND_MAX - window).min(n as u32) } else { 0 };
-            self.state.rcv_window.set(window + extra);
-            self.ack_received(n + extra as usize);
-            return Poll::Ready(Ok(()));
-        }
-        if self.state.eof.get() {
-            return Poll::Ready(Ok(()));
-        }
-        if self.state.error.get().is_some() || self.state.pcb.get().is_null() {
-            return Poll::Ready(Err(self.io_error()));
-        }
-        *self.state.read_waker.borrow_mut() = Some(cx.waker().clone());
-        Poll::Pending
+        let this = self.get_mut();
+        this.active.poll_read(&this.state, cx, buf)
+    }
+}
+
+impl AsyncBufRead for LwipTcpStream {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let this = self.get_mut();
+        this.active.poll_fill_buf(&this.state, cx)
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        this.active.consume(&this.state, amt);
     }
 }
 
@@ -291,60 +571,56 @@ impl AsyncWrite for LwipTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let pcb = self.state.pcb.get();
-        if pcb.is_null() || self.state.error.get().is_some() {
-            return Poll::Ready(Err(self.io_error()));
-        }
-        if self.state.tx_shutdown.get() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let space = unsafe { lwip::oryn_tcp_sndbuf(pcb) } as usize;
-        let inflight = SND_BUF.saturating_sub(space);
-        let senders = self.state.stack.upgrade().map_or(1, |s| s.senders.get());
-        let allowed = send_cap(senders).saturating_sub(inflight).min(space);
-        if allowed == 0 {
-            *self.state.write_waker.borrow_mut() = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        let n = buf.len().min(allowed).min(u16::MAX as usize);
-        let err = unsafe {
-            lwip::tcp_write(
-                pcb,
-                buf.as_ptr() as *const c_void,
-                n as u16,
-                lwip::TCP_WRITE_FLAG_COPY,
-            )
-        };
-        if err == ERR_MEM {
-            // 内存或队列已满：等 sent / poll 回调唤醒
-            *self.state.write_waker.borrow_mut() = Some(cx.waker().clone());
-            unsafe { lwip::tcp_output(pcb) };
-            self.state.flush();
-            return Poll::Pending;
-        }
-        if err != ERR_OK {
-            return Poll::Ready(Err(io::Error::other(format!("tcp_write failed: {err}"))));
-        }
-        self.state.set_sending(true);
-        unsafe { lwip::tcp_output(pcb) };
-        self.state.flush();
-        Poll::Ready(Ok(n))
+        self.state.poll_write(cx, buf, false)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+        self.state.poll_flush_output()
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let pcb = self.state.pcb.get();
-        if !pcb.is_null() && !self.state.tx_shutdown.replace(true) {
-            unsafe { lwip::tcp_shutdown(pcb, 0, 1) };
-            self.state.flush();
-        }
-        Poll::Ready(Ok(()))
+        self.state.poll_shutdown_tx()
+    }
+}
+
+impl AsyncRead for LwipReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.active.poll_read(&this.state, cx, buf)
+    }
+}
+
+impl AsyncBufRead for LwipReadHalf {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let this = self.get_mut();
+        this.active.poll_fill_buf(&this.state, cx)
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        this.active.consume(&this.state, amt);
+    }
+}
+
+impl AsyncWrite for LwipWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.state.poll_write(cx, buf, self.defer_flush)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.state.poll_flush_output()
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.state.poll_shutdown_tx()
     }
 }
 
@@ -386,6 +662,7 @@ unsafe extern "C" fn on_recv(
         st.wake_read();
         return ERR_OK;
     }
+    st.recv_touched.set(true);
     let len = lwip::oryn_pbuf_tot_len(p) as usize;
     let copied = st.recv.borrow_mut().append_pbuf(p, len);
     lwip::pbuf_free(p);
@@ -408,6 +685,14 @@ unsafe extern "C" fn on_sent(arg: *mut c_void, pcb: *mut tcp_pcb, _len: u16) -> 
 
 unsafe extern "C" fn on_poll(arg: *mut c_void, _pcb: *mut tcp_pcb) -> err_t {
     if let Some(st) = state(arg) {
+        // 连续 1 秒无入站数据且缓冲已排空时释放堆容量，避免长连接空闲后滞留数百 KiB 内存。
+        if !st.recv_touched.replace(false) {
+            if let Ok(mut recv) = st.recv.try_borrow_mut() {
+                if recv.available() == 0 && recv.data.capacity() > 0 {
+                    recv.data = Vec::new();
+                }
+            }
+        }
         st.wake_write();
     }
     ERR_OK
@@ -420,6 +705,7 @@ unsafe extern "C" fn on_err(arg: *mut c_void, err: err_t) {
     }
     let st = Rc::from_raw(arg as *const ConnState);
     st.set_sending(false);
+    st.unsent_dirty.set(false);
     st.pcb.set(std::ptr::null_mut());
     if err == ERR_CLSD {
         st.eof.set(true);

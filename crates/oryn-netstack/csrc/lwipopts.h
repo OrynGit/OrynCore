@@ -55,10 +55,14 @@
 #define LWIP_NETIF_STATUS_CALLBACK      0
 #define LWIP_NETIF_LINK_CALLBACK        0
 
-/* 内存：固定上限。堆放 TCP 发送队列的数据（每连接最多 TCP_SND_BUF），4 MiB 能容纳 8 条满窗口的连接。
- * 实测：改用系统 malloc + 总量上限虽然去掉了 mem_malloc 热点，但 4 条以上并发下行连接的总吞吐从 13 Gbps 掉到 3 Gbps
- *（malloc 的 madvise / 跨线程释放开销），不要这样改。 */
+/* 内存：单线程 O(1) 分级 slab 分配器（oryn_lwip_shim.c），按需 mmap 64 KiB slab，总上限 4 MiB。
+ * 空闲或内存压力时通过 oryn_lwip_mem_trim() munmap 空 slab 归还物理页，活跃流期间零系统调用、
+ * 零 madvise、零线性链表扫描（原 lwIP mem_malloc 在多流下行占事件循环线程 9–23% CPU）。 */
 #define MEM_LIBC_MALLOC                 0
+#define MEM_CUSTOM_ALLOCATOR            1
+#define MEM_CUSTOM_MALLOC(size)         oryn_lwip_mem_malloc(size)
+#define MEM_CUSTOM_CALLOC(count, size)  oryn_lwip_mem_calloc(count, size)
+#define MEM_CUSTOM_FREE(ptr)            oryn_lwip_mem_free(ptr)
 #define MEMP_MEM_MALLOC                 0
 #define MEM_ALIGNMENT                   8
 #define MEM_SIZE                        (4 * 1024 * 1024)
@@ -67,6 +71,16 @@
 #define MEMP_NUM_TCP_PCB_LISTEN         128
 #define MEMP_NUM_TCP_SEG                4096
 #define PBUF_POOL_SIZE                  32
+
+/* 校验和：ARM64 NEON / 64 位宽累加 + tcp_write 复制时顺带完成载荷校验和（单遍扫描）。 */
+#define LWIP_CHKSUM                     oryn_lwip_chksum
+#define TCP_CHECKSUM_ON_COPY            1
+#define LWIP_CHKSUM_COPY(dst, src, len) oryn_lwip_chksum_copy((dst), (src), (len))
+
+/* 零拷贝 TCP 输入与 unacked 尾指针（lwip/PATCHES.md） */
+#define LWIP_SUPPORT_CUSTOM_PBUF        1
+#define ORYN_ZERO_COPY_INPUT            1
+#define ORYN_UNACKED_TAIL               1
 
 /* TCP：针对 iOS Extension 调小窗口与缓冲 */
 /* MSS 只是编译期上限：实际 MSS 取 min(TCP_MSS, 虚拟接口 MTU - 40)，由 Core 的 mtu 选项决定。 */

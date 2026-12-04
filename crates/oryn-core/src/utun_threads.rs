@@ -24,8 +24,10 @@ use tokio::sync::Notify;
 
 use crate::perf;
 
-/// 一次读取 / 发送的最大包数。
-const BATCH: usize = 32;
+/// 一次批量读取的最大包数（读线程常驻 32 帧工作集）。
+const RX_BATCH: usize = 32;
+/// 一次批量发送的最大包数（仅用栈上数组，不增加常驻堆内存）。
+const TX_BATCH: usize = 64;
 /// 读队列最多积压的包数；满了读线程暂停读取。
 const RX_QUEUE_MAX: usize = 512;
 /// 回收池里最多保留的读缓冲数。
@@ -38,6 +40,10 @@ const TX_DONE_MAX: usize = 256;
 const AF_HEADER_LEN: usize = 4;
 /// utun 套接字收发缓冲目标大小。
 const SOCKET_BUFFER: libc::c_int = 8 * 1024 * 1024;
+
+/// 静态地址族帧头，避免 `send_batch` 每次批量发送分配 `Vec`。
+static AF_V4_HDR: [u8; AF_HEADER_LEN] = (libc::AF_INET as u32).to_be_bytes();
+static AF_V6_HDR: [u8; AF_HEADER_LEN] = (libc::AF_INET6 as u32).to_be_bytes();
 
 /// Darwin 的 `struct msghdr_x`（`recvmsg_x` / `sendmsg_x` 使用的批量消息头）。
 #[repr(C)]
@@ -98,11 +104,17 @@ fn note_error(code: i32) {
 
 struct RxQueue {
     frames: Vec<Vec<u8>>,
+    /// 合并进同一把锁，使读线程与事件循环每批均只需加锁一次。
+    pool: Vec<Vec<u8>>,
+    /// 读线程是否因队列满正挂在 `rx_space` 上等待，避免每批空发 `__psynch_cvsignal`。
+    reader_waiting: bool,
 }
 
 struct TxQueue {
     packets: VecDeque<Vec<u8>>,
     bytes: usize,
+    /// 已发送待事件循环归还到 `LwipStack::recycled` 的包缓冲，与 `packets` 共用一把锁。
+    done: Vec<Vec<u8>>,
     /// 写线程正在等待新包。
     idle: bool,
 }
@@ -116,10 +128,8 @@ struct Shared {
     rx: Mutex<RxQueue>,
     rx_ready: Notify,
     rx_space: Condvar,
-    rx_pool: Mutex<Vec<Vec<u8>>>,
     tx: Mutex<TxQueue>,
     tx_ready: Condvar,
-    tx_done: Mutex<Vec<Vec<u8>>>,
     frame_cap: usize,
 }
 
@@ -142,6 +152,8 @@ pub struct UtunThreads {
     shared: Arc<Shared>,
     /// 事件循环当前正在处理的一批帧（含 4 字节 address-family 头）。
     current: Vec<Vec<u8>>,
+    /// 从 `tx.done` O(1) 换出待回收包的复写容器，避免每次 `enqueue` 分配。
+    tx_recycle: Vec<Vec<u8>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -181,17 +193,20 @@ impl UtunThreads {
             wake_write,
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
-            rx: Mutex::new(RxQueue { frames: Vec::new() }),
+            rx: Mutex::new(RxQueue {
+                frames: Vec::new(),
+                pool: Vec::new(),
+                reader_waiting: false,
+            }),
             rx_ready: Notify::new(),
             rx_space: Condvar::new(),
-            rx_pool: Mutex::new(Vec::new()),
             tx: Mutex::new(TxQueue {
                 packets: VecDeque::new(),
                 bytes: 0,
+                done: Vec::new(),
                 idle: false,
             }),
             tx_ready: Condvar::new(),
-            tx_done: Mutex::new(Vec::new()),
             frame_cap: (mtu as usize + 64).clamp(2048, 65_535 + 64),
         });
         let mut threads = Vec::new();
@@ -219,25 +234,27 @@ impl UtunThreads {
         Ok(Self {
             shared,
             current: Vec::new(),
+            tx_recycle: Vec::new(),
             threads,
         })
     }
 
     /// 等待读线程交来一批包，返回包数。读线程出错时返回该错误。
     pub async fn next(&mut self) -> io::Result<usize> {
-        // 上一批已处理完：缓冲还给读线程复用
-        if !self.current.is_empty() {
-            let mut pool = self.shared.rx_pool.lock().unwrap();
-            let room = RX_POOL_MAX.saturating_sub(pool.len());
-            for mut frame in self.current.drain(..).take(room) {
-                frame.clear();
-                pool.push(frame);
-            }
-            self.current.clear();
-        }
         loop {
+            let notified = self.shared.rx_ready.notified();
+            tokio::pin!(notified);
             {
                 let mut queue = self.shared.rx.lock().unwrap();
+                // 上一批已处理完：在同一次加锁中把缓冲还给读线程复用
+                if !self.current.is_empty() {
+                    let room = RX_POOL_MAX.saturating_sub(queue.pool.len());
+                    for mut frame in self.current.drain(..).take(room) {
+                        frame.clear();
+                        queue.pool.push(frame);
+                    }
+                    self.current.clear();
+                }
                 if !queue.frames.is_empty() {
                     perf::sample_depth(
                         &perf::UQ_SUM,
@@ -246,15 +263,21 @@ impl UtunThreads {
                         queue.frames.len() as u64,
                     );
                     std::mem::swap(&mut self.current, &mut queue.frames);
+                    let wake_reader = queue.reader_waiting;
+                    queue.reader_waiting = false;
                     drop(queue);
-                    self.shared.rx_space.notify_one();
+                    if wake_reader {
+                        self.shared.rx_space.notify_one();
+                    }
                     return Ok(self.current.len());
                 }
+                // 持锁期间注册 waiter，避免与读线程 0 → 非空边沿触发丢失唤醒。
+                notified.as_mut().enable();
             }
             if let Some(error) = self.shared.error.lock().unwrap().take() {
                 return Err(error);
             }
-            self.shared.rx_ready.notified().await;
+            notified.await;
         }
     }
 
@@ -267,33 +290,38 @@ impl UtunThreads {
 
     /// 把 Core 产生的输出包交给写线程。
     pub fn enqueue(&mut self, mut packets: Vec<Vec<u8>>, stack: &LwipStack) -> io::Result<()> {
-        {
-            let mut done = self.shared.tx_done.lock().unwrap();
-            for packet in done.drain(..) {
-                stack.recycle_output_packet(packet);
-            }
-        }
-        let mut queue = self.shared.tx.lock().unwrap();
         let mut invalid = false;
-        for packet in packets.drain(..) {
-            if !matches!(packet.first().map(|b| b >> 4), Some(4) | Some(6)) {
-                invalid = true;
-                continue;
+        let mut drops = 0u64;
+        let wake = {
+            let mut queue = self.shared.tx.lock().unwrap();
+            if !queue.done.is_empty() {
+                std::mem::swap(&mut self.tx_recycle, &mut queue.done);
             }
-            if queue.packets.len() >= TX_QUEUE_MAX_PKTS
-                || queue.bytes.saturating_add(packet.len()) > TX_QUEUE_MAX_BYTES
-            {
-                perf::add(&perf::TX_QUEUE_DROPS, 1);
-                stack.recycle_output_packet(packet);
-                continue; // 有界丢弃，不阻塞或终止事件循环。
+            for packet in packets.drain(..) {
+                if !matches!(packet.first().map(|b| b >> 4), Some(4) | Some(6)) {
+                    invalid = true;
+                    continue;
+                }
+                if queue.packets.len() >= TX_QUEUE_MAX_PKTS
+                    || queue.bytes.saturating_add(packet.len()) > TX_QUEUE_MAX_BYTES
+                {
+                    drops += 1;
+                    self.tx_recycle.push(packet);
+                    continue; // 有界丢弃，不阻塞或终止事件循环。
+                }
+                queue.bytes += packet.len();
+                queue.packets.push_back(packet);
             }
-            queue.bytes += packet.len();
-            queue.packets.push_back(packet);
-        }
-        let wake = queue.idle;
-        drop(queue);
+            queue.idle
+        };
         if wake {
             self.shared.tx_ready.notify_one();
+        }
+        if drops > 0 {
+            perf::add(&perf::TX_QUEUE_DROPS, drops);
+        }
+        for packet in self.tx_recycle.drain(..) {
+            stack.recycle_output_packet(packet);
         }
         stack.recycle_output_batch(packets);
         if invalid {
@@ -303,6 +331,27 @@ impl UtunThreads {
             ));
         }
         Ok(())
+    }
+
+    /// 内存承压时收缩读写回收池，释放突增后滞留的空闲帧缓冲。
+    pub fn trim_pools(&mut self, max_rx_pool: usize, max_tx_done: usize) {
+        {
+            let mut rx = self.shared.rx.lock().unwrap();
+            if rx.pool.len() > max_rx_pool {
+                rx.pool.truncate(max_rx_pool);
+                rx.pool.shrink_to(max_rx_pool);
+            }
+        }
+        {
+            let mut tx = self.shared.tx.lock().unwrap();
+            if tx.done.len() > max_tx_done {
+                tx.done.truncate(max_tx_done);
+                tx.done.shrink_to(max_tx_done);
+            }
+        }
+        if self.tx_recycle.capacity() > max_tx_done.max(32) {
+            self.tx_recycle.shrink_to(max_tx_done.max(32));
+        }
     }
 }
 
@@ -318,7 +367,10 @@ impl Drop for UtunThreads {
                 1,
             )
         };
-        self.shared.rx_space.notify_all();
+        {
+            let _guard = self.shared.rx.lock().unwrap();
+            self.shared.rx_space.notify_all();
+        }
         {
             let _guard = self.shared.tx.lock().unwrap();
             self.shared.tx_ready.notify_all();
@@ -379,8 +431,8 @@ fn read_frames(
 ) -> io::Result<usize> {
     let want = bufs.len();
     if let Some(call) = *batch_fn {
-        let mut iov: [libc::iovec; BATCH] = unsafe { std::mem::zeroed() };
-        let mut hdrs: [MsgHdrX; BATCH] = unsafe { std::mem::zeroed() };
+        let mut iov: [libc::iovec; RX_BATCH] = unsafe { std::mem::zeroed() };
+        let mut hdrs: [MsgHdrX; RX_BATCH] = unsafe { std::mem::zeroed() };
         for i in 0..want {
             iov[i] = libc::iovec {
                 iov_base: bufs[i].as_mut_ptr().cast(),
@@ -478,10 +530,12 @@ fn reader(shared: Arc<Shared>) {
     let cap = shared.frame_cap;
     let mut batch_fn = lookup_batch("recvmsg_x");
     perf::RX_MODE.store(if batch_fn.is_some() { 2 } else { 1 }, Relaxed);
-    let mut bufs: Vec<Vec<u8>> = (0..BATCH).map(|_| Vec::with_capacity(cap)).collect();
-    let mut valid: Vec<Vec<u8>> = Vec::with_capacity(BATCH);
+    let mut bufs: Vec<Vec<u8>> = (0..RX_BATCH).map(|_| Vec::with_capacity(cap)).collect();
+    let mut valid: Vec<Vec<u8>> = Vec::with_capacity(RX_BATCH);
     let mut last_errors = 0u64;
+    let mut batch_count = 0u64;
     'outer: loop {
+        perf::READER_CPU_NS.store(thread_cpu(), Relaxed);
         match wait_fd(&shared, libc::POLLIN, -1) {
             Ok(true) => {}
             Ok(false) => break,
@@ -490,21 +544,9 @@ fn reader(shared: Arc<Shared>) {
                 break;
             }
         }
-        perf::READER_CPU_NS.store(thread_cpu(), Relaxed);
         loop {
             if shared.stopped() {
                 break 'outer;
-            }
-            // 读队列满：暂停读取，等事件循环消费
-            {
-                let mut queue = shared.rx.lock().unwrap();
-                while queue.frames.len() >= RX_QUEUE_MAX && !shared.stopped() {
-                    queue = shared
-                        .rx_space
-                        .wait_timeout(queue, Duration::from_millis(20))
-                        .unwrap()
-                        .0;
-                }
             }
             if perf::debug_enabled() {
                 // 内核 utun 控制套接字接收缓冲里等着我们取走的包数（SO_NUMRCVPKT = 0x1112）
@@ -542,29 +584,74 @@ fn reader(shared: Arc<Shared>) {
                 }
                 break;
             }
+            let mut batch_pkts = 0u64;
+            let mut batch_bytes = 0u64;
             for buf in bufs.iter_mut().take(received) {
                 let ok = !buf.is_empty() && decode_frame(buf).is_ok();
                 if ok {
-                    perf::add(&perf::RX_PKTS, 1);
-                    perf::add(&perf::RX_BYTES, (buf.len() - AF_HEADER_LEN) as u64);
+                    batch_pkts += 1;
+                    batch_bytes += (buf.len() - AF_HEADER_LEN) as u64;
                     valid.push(std::mem::take(buf));
                 } else {
                     buf.clear();
                 }
             }
-            if !valid.is_empty() {
-                shared.rx.lock().unwrap().frames.append(&mut valid);
-                shared.rx_ready.notify_one();
+            if batch_pkts > 0 {
+                perf::add(&perf::RX_PKTS, batch_pkts);
+                perf::add(&perf::RX_BYTES, batch_bytes);
             }
-            // 补齐被交出去的缓冲
-            if bufs.iter().any(|b| b.capacity() == 0) {
-                let mut pool = shared.rx_pool.lock().unwrap();
-                for buf in bufs.iter_mut().filter(|b| b.capacity() == 0) {
-                    *buf = pool.pop().unwrap_or_else(|| Vec::with_capacity(cap));
+            let mut need_wait = false;
+            if !valid.is_empty() {
+                let was_empty = {
+                    let mut queue = shared.rx.lock().unwrap();
+                    let was_empty = queue.frames.is_empty();
+                    queue.frames.append(&mut valid);
+                    // 在同一次加锁中从回收池补齐交出去的缓冲，减少锁切换
+                    for buf in bufs.iter_mut().take(received) {
+                        if buf.capacity() == 0 {
+                            if let Some(recycled) = queue.pool.pop() {
+                                *buf = recycled;
+                            }
+                        }
+                    }
+                    need_wait = queue.frames.len() >= RX_QUEUE_MAX;
+                    was_empty
+                };
+                // 仅在 0 → 非空边沿唤醒事件循环
+                if was_empty {
+                    shared.rx_ready.notify_one();
                 }
+                // 池不够时在锁外补分配
+                for buf in bufs.iter_mut().take(received) {
+                    if buf.capacity() == 0 {
+                        *buf = Vec::with_capacity(cap);
+                    }
+                }
+            }
+            batch_count += 1;
+            if batch_count & 63 == 0 {
+                perf::READER_CPU_NS.store(thread_cpu(), Relaxed);
+            }
+            if need_wait {
+                let mut queue = shared.rx.lock().unwrap();
+                while queue.frames.len() >= RX_QUEUE_MAX && !shared.stopped() {
+                    queue.reader_waiting = true;
+                    queue = shared
+                        .rx_space
+                        .wait_timeout(queue, Duration::from_millis(20))
+                        .unwrap()
+                        .0;
+                }
+                queue.reader_waiting = false;
+            }
+            // `recvmsg_x(MSG_DONTWAIT)` 与回退 `recvmsg` 循环返回 `< RX_BATCH` 意味着内核队列已读空，
+            // 直接回 `poll(POLLIN)` 避免每次下行 ACK 后白跑一次返回 `EAGAIN` 的系统调用。
+            if received < RX_BATCH {
+                break;
             }
         }
     }
+    perf::READER_CPU_NS.store(thread_cpu(), Relaxed);
 }
 
 enum Sent {
@@ -576,13 +663,23 @@ fn writer(shared: Arc<Shared>) {
     let fd = shared.fd.as_raw_fd();
     let mut batch_fn = lookup_batch("sendmsg_x");
     perf::TX_MODE.store(if batch_fn.is_some() { 2 } else { 1 }, Relaxed);
-    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(BATCH);
+    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(TX_BATCH);
+    let mut batch_count = 0u64;
     loop {
         {
             let mut queue = shared.tx.lock().unwrap();
-            while queue.packets.is_empty() && !shared.stopped() {
-                queue.idle = true;
-                queue = shared.tx_ready.wait(queue).unwrap();
+            // 在同一次加锁中把上一批已发缓冲还进 `done`
+            if !batch.is_empty() {
+                let room = TX_DONE_MAX.saturating_sub(queue.done.len());
+                queue.done.extend(batch.drain(..).take(room));
+                batch.clear();
+            }
+            if queue.packets.is_empty() && !shared.stopped() {
+                perf::WRITER_CPU_NS.store(thread_cpu(), Relaxed);
+                while queue.packets.is_empty() && !shared.stopped() {
+                    queue.idle = true;
+                    queue = shared.tx_ready.wait(queue).unwrap();
+                }
             }
             queue.idle = false;
             if shared.stopped() {
@@ -594,24 +691,23 @@ fn writer(shared: Arc<Shared>) {
                 &perf::TQ_MAX,
                 queue.packets.len() as u64,
             );
-            let take = queue.packets.len().min(BATCH);
+            let take = queue.packets.len().min(TX_BATCH);
             for _ in 0..take {
                 let packet = queue.packets.pop_front().unwrap();
                 queue.bytes -= packet.len();
                 batch.push(packet);
             }
         }
-        perf::WRITER_CPU_NS.store(thread_cpu(), Relaxed);
         if let Err(e) = send_batch(&shared, fd, &mut batch, &mut batch_fn) {
             shared.fail(e);
             break;
         }
-        let mut done = shared.tx_done.lock().unwrap();
-        let room = TX_DONE_MAX.saturating_sub(done.len());
-        done.extend(batch.drain(..).take(room));
-        drop(done);
-        batch.clear();
+        batch_count += 1;
+        if batch_count & 63 == 0 {
+            perf::WRITER_CPU_NS.store(thread_cpu(), Relaxed);
+        }
     }
+    perf::WRITER_CPU_NS.store(thread_cpu(), Relaxed);
 }
 
 /// 诊断心跳：每 250 ms 把计数与队列长度写到临时目录，事件循环卡死后仍可从设备上取回。
@@ -657,13 +753,14 @@ fn wait_fd_timeout(shared: &Shared, ms: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-fn af_header(packet: &[u8]) -> [u8; AF_HEADER_LEN] {
-    let af = if packet[0] >> 4 == 6 {
-        libc::AF_INET6
+#[inline]
+fn af_header_ptr(packet: &[u8]) -> *mut libc::c_void {
+    let hdr = if packet[0] >> 4 == 6 {
+        &AF_V6_HDR
     } else {
-        libc::AF_INET
+        &AF_V4_HDR
     };
-    (af as u32).to_be_bytes()
+    hdr.as_ptr().cast_mut().cast()
 }
 
 /// 发送整批；内核缓冲满（`EAGAIN`）时等待可写，`ENOBUFS` 丢弃该包（TCP 会重传）。
@@ -679,17 +776,13 @@ fn send_batch(
             return Ok(());
         }
         if let Some(call) = *batch_fn {
-            let count = (batch.len() - index).min(BATCH);
-            let headers: Vec<[u8; AF_HEADER_LEN]> = batch[index..index + count]
-                .iter()
-                .map(|p| af_header(p))
-                .collect();
-            let mut iov: [libc::iovec; BATCH * 2] = unsafe { std::mem::zeroed() };
-            let mut hdrs: [MsgHdrX; BATCH] = unsafe { std::mem::zeroed() };
+            let count = (batch.len() - index).min(TX_BATCH);
+            let mut iov: [libc::iovec; TX_BATCH * 2] = unsafe { std::mem::zeroed() };
+            let mut hdrs: [MsgHdrX; TX_BATCH] = unsafe { std::mem::zeroed() };
             for i in 0..count {
                 let packet = &batch[index + i];
                 iov[2 * i] = libc::iovec {
-                    iov_base: headers[i].as_ptr().cast_mut().cast(),
+                    iov_base: af_header_ptr(packet),
                     iov_len: AF_HEADER_LEN,
                 };
                 iov[2 * i + 1] = libc::iovec {
@@ -712,11 +805,14 @@ fn send_batch(
             perf::add(&perf::TX_NS, perf::since(start));
             perf::add(&perf::TX_CALLS, 1);
             if n > 0 {
-                for packet in &batch[index..index + n as usize] {
-                    perf::add(&perf::TX_PKTS, 1);
-                    perf::add(&perf::TX_BYTES, packet.len() as u64);
+                let sent = n as usize;
+                let mut sent_bytes = 0u64;
+                for packet in &batch[index..index + sent] {
+                    sent_bytes += packet.len() as u64;
                 }
-                index += n as usize;
+                perf::add(&perf::TX_PKTS, sent as u64);
+                perf::add(&perf::TX_BYTES, sent_bytes);
+                index += sent;
                 continue;
             }
             let code = if n == 0 { libc::EAGAIN } else { errno() };
@@ -761,10 +857,9 @@ fn send_batch(
 }
 
 fn send_one(shared: &Shared, fd: RawFd, packet: &[u8]) -> io::Result<Sent> {
-    let header = af_header(packet);
     let mut iov = [
         libc::iovec {
-            iov_base: header.as_ptr().cast_mut().cast(),
+            iov_base: af_header_ptr(packet),
             iov_len: AF_HEADER_LEN,
         },
         libc::iovec {
@@ -840,6 +935,12 @@ impl UtunIo {
         match self {
             Self::Threads(io) => io.enqueue(packets, stack),
             Self::Poll(io) => io.enqueue(packets, stack),
+        }
+    }
+
+    pub fn trim_pools(&mut self, max_rx_pool: usize, max_tx_done: usize) {
+        if let Self::Threads(io) = self {
+            io.trim_pools(max_rx_pool, max_tx_done);
         }
     }
 }

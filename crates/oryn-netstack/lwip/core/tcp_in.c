@@ -902,6 +902,9 @@ tcp_process(struct tcp_pcb *pcb)
         /* If there's nothing left to acknowledge, stop the retransmit
            timer, otherwise reset it to start again */
         if (pcb->unacked == NULL) {
+#ifdef ORYN_UNACKED_TAIL
+          pcb->unacked_tail = NULL;
+#endif /* ORYN_UNACKED_TAIL */
           pcb->rtime = -1;
         } else {
           pcb->rtime = 0;
@@ -1299,6 +1302,9 @@ tcp_receive(struct tcp_pcb *pcb)
       /* If there's nothing left to acknowledge, stop the retransmit
          timer, otherwise reset it to start again */
       if (pcb->unacked == NULL) {
+#ifdef ORYN_UNACKED_TAIL
+        pcb->unacked_tail = NULL;
+#endif /* ORYN_UNACKED_TAIL */
         pcb->rtime = -1;
       } else {
         pcb->rtime = 0;

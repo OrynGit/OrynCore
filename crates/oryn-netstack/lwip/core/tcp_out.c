@@ -1328,10 +1328,17 @@ tcp_output(struct tcp_pcb *pcb)
   pcb->persist_backoff = 0;
 
   /* useg should point to last segment on unacked queue */
+#ifdef ORYN_UNACKED_TAIL
+  useg = pcb->unacked_tail;
+  LWIP_ASSERT("tcp_output: unacked_tail mismatch",
+              (pcb->unacked == NULL && useg == NULL) ||
+              (pcb->unacked != NULL && useg != NULL && useg->next == NULL));
+#else
   useg = pcb->unacked;
   if (useg != NULL) {
     for (; useg->next != NULL; useg = useg->next);
   }
+#endif /* ORYN_UNACKED_TAIL */
   /* data available and window allows it to be sent? */
   while (seg != NULL &&
          lwip_ntohl(seg->tcphdr->seqno) - pcb->lastack + seg->len <= wnd) {
@@ -1385,6 +1392,9 @@ tcp_output(struct tcp_pcb *pcb)
       if (pcb->unacked == NULL) {
         pcb->unacked = seg;
         useg = seg;
+#ifdef ORYN_UNACKED_TAIL
+        pcb->unacked_tail = seg;
+#endif /* ORYN_UNACKED_TAIL */
         /* unacked list is not empty? */
       } else {
         /* In the case of fast retransmit, the packet should not go to the tail
@@ -1403,6 +1413,9 @@ tcp_output(struct tcp_pcb *pcb)
           /* add segment to tail of unacked list */
           useg->next = seg;
           useg = useg->next;
+#ifdef ORYN_UNACKED_TAIL
+          pcb->unacked_tail = useg;
+#endif /* ORYN_UNACKED_TAIL */
         }
       }
       /* do not queue empty segments on the unacked list */
@@ -1668,6 +1681,9 @@ tcp_rexmit_rto_prepare(struct tcp_pcb *pcb)
   pcb->unsent = pcb->unacked;
   /* unacked queue is now empty */
   pcb->unacked = NULL;
+#ifdef ORYN_UNACKED_TAIL
+  pcb->unacked_tail = NULL;
+#endif /* ORYN_UNACKED_TAIL */
 
   /* Mark RTO in-progress */
   tcp_set_flags(pcb, TF_RTO);
@@ -1748,6 +1764,11 @@ tcp_rexmit(struct tcp_pcb *pcb)
   /* Move the first unacked segment to the unsent queue */
   /* Keep the unsent queue sorted. */
   pcb->unacked = seg->next;
+#ifdef ORYN_UNACKED_TAIL
+  if (pcb->unacked == NULL) {
+    pcb->unacked_tail = NULL;
+  }
+#endif /* ORYN_UNACKED_TAIL */
 
   cur_seg = &(pcb->unsent);
   while (*cur_seg &&
