@@ -139,6 +139,7 @@ impl ConnGuard {
         self.info.inbound.set(inbound);
     }
 
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub fn set_modified(&self) {
         self.info.modified.set(true);
     }

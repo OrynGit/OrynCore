@@ -783,13 +783,20 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
     let state = ctx.state();
 
     match str_arg(req, "cmd").unwrap_or("") {
+        #[cfg(feature = "inspection")]
         "script_status" => {
             json!({"scripts":state.http_plan.scripts.iter().map(|s|json!({"name":s.name,"kind":s.kind,"result":state.scripts.results.lock().unwrap().get(&s.name).cloned()})).collect::<Vec<_>>() })
         }
+        #[cfg(not(feature = "inspection"))]
+        "script_status" => json!({"scripts": []}),
         "events" => json!({ "events": crate::events::drain() }),
+        #[cfg(feature = "inspection")]
         "script_notifications" => {
             json!({"notifications":state.scripts.notifications.lock().unwrap().drain(..).collect::<Vec<_>>()})
         }
+        #[cfg(not(feature = "inspection"))]
+        "script_notifications" => json!({"notifications": []}),
+        #[cfg(feature = "inspection")]
         "run_script" => {
             let Some(name) = str_arg(req, "name") else {
                 return json!({"error":"run_script needs name"});
@@ -807,6 +814,8 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             state.spawn(async move { crate::scripts::auxiliary(st, spec).await });
             json!({"ok":true,"pending":true})
         }
+        #[cfg(not(feature = "inspection"))]
+        "run_script" => json!({"error": "scripts are not compiled in"}),
         "module_status" => {
             json!({"modules":state.config.modules.iter().map(|m|json!({"url":m.url,"enabled":m.enabled,"metadata":m.inline.as_ref().map(|i|&i.meta),"arguments":m.inline.as_ref().map(|i|&i.arguments)})).collect::<Vec<_>>() })
         }

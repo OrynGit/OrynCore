@@ -133,6 +133,11 @@ impl RuleSet {
         matches!(self, RuleSet::Classical(c) if c.others.iter().any(|m| m.needs_payload(None)))
     }
 
+    /// 是否包含取决于 Android 应用包名的规则（`PROCESS-NAME`）。
+    pub(crate) fn needs_package(&self) -> bool {
+        matches!(self, RuleSet::Classical(c) if c.others.iter().any(|m| m.needs_package(None)))
+    }
+
     /// Fake-IP Flow 匹配本集合前是否需要真实目的 IP：纯域名集合（常见的广告 / 分流清单）不需要。
     pub(crate) fn needs_ip(&self) -> bool {
         match self {
@@ -369,6 +374,8 @@ pub struct RuleSetSlot {
     info: Mutex<SlotInfo>,
     /// 当前已加载规则集是否包含需要首包的规则（动态随后台更新变化）。
     needs_payload: AtomicBool,
+    /// 当前已加载规则集是否包含 `PROCESS-NAME` 规则（动态随后台更新变化）。
+    needs_package: AtomicBool,
     /// 是否正在后台下载或解析更新。
     updating: AtomicBool,
 }
@@ -381,8 +388,10 @@ impl RuleSetSlot {
     pub fn set(&self, set: RuleSet, updated: SystemTime) {
         let count = set.len();
         let needs_payload = set.needs_payload();
+        let needs_package = set.needs_package();
         *self.data.write().unwrap() = Some(Arc::new(set));
         self.needs_payload.store(needs_payload, Ordering::Release);
+        self.needs_package.store(needs_package, Ordering::Release);
         let mut info = self.info.lock().unwrap();
         info.count = count;
         info.updated = Some(updated);
@@ -399,6 +408,10 @@ impl RuleSetSlot {
 
     pub fn needs_payload(&self) -> bool {
         self.needs_payload.load(Ordering::Acquire)
+    }
+
+    pub fn needs_package(&self) -> bool {
+        self.needs_package.load(Ordering::Acquire)
     }
 
     /// 尝试标记开始更新；已有并发更新进行中时返回 `false`。
@@ -435,6 +448,7 @@ impl RuleSetStore {
             data: RwLock::new(None),
             info: Mutex::new(SlotInfo::default()),
             needs_payload: AtomicBool::new(false),
+            needs_package: AtomicBool::new(false),
             updating: AtomicBool::new(false),
         })
     }

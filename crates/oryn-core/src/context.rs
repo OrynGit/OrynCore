@@ -4,14 +4,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "inspection")]
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(feature = "inspection")]
 use std::time::SystemTime;
 
 use log::warn;
 use oryn_config::{Mode, OutboundKind, ProxyProviderSource, RuntimeConfig};
 use oryn_dns::{DirectTargetResolver, DnsEngine, ProxyServerResolver, Routing};
+#[cfg(feature = "inspection")]
 use oryn_http_inspect::Plan as HttpPlan;
 use oryn_netstack::LwipStack;
 use oryn_outbound::{
@@ -33,17 +37,23 @@ pub const MAX_CONCURRENT_DNS: usize = 128;
 pub struct RuntimeState {
     pub base_config: RuntimeConfig,
     pub aux_cancel: tokio::sync::watch::Sender<bool>,
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub compiled_modules_enabled: Vec<bool>,
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub module_compile_warnings: Vec<String>,
     pub config: RuntimeConfig,
     pub routing: Arc<Routing>,
     pub rule_sets: Arc<RuleSetStore>,
     pub health: Arc<HealthStore>,
     pub sessions: Vec<Arc<dyn SessionControl>>,
+    #[cfg(feature = "inspection")]
     pub http_plan: Rc<HttpPlan>,
     pub scripts: Arc<crate::scripts::ScriptHost>,
+    #[cfg(feature = "inspection")]
     pub mitm_ca: Option<Rc<RefCell<oryn_mitm::CertificateAuthority>>>,
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub http_transactions: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub http_bodies: Arc<tokio::sync::Semaphore>,
     pub geo_started: Cell<bool>,
     needs_geo: bool,
@@ -79,6 +89,7 @@ impl Drop for RuntimeState {
     }
 }
 
+#[cfg(feature = "inspection")]
 type CachedCa = (
     PathBuf,
     Option<(SystemTime, u64)>,
@@ -101,14 +112,18 @@ pub struct EngineCtx {
     pub config_generation: Cell<u64>,
     pub resource_revision: Cell<u64>,
     pub proxy_provider_overrides: RefCell<HashMap<String, String>>,
+    #[cfg(feature = "inspection")]
     mitm_ca_cache: RefCell<Option<CachedCa>>,
     pub script_host: Arc<crate::scripts::ScriptHost>,
     pub http_transactions: Option<Arc<tokio::sync::Semaphore>>,
     pub http_bodies: Arc<tokio::sync::Semaphore>,
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub http_connections: Option<Arc<tokio::sync::Semaphore>>,
     /// 已建立下游可派生多个上游，独立限制其 TCP/TLS/HTTP 建立阶段。
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub http_upstream_establish: Arc<tokio::sync::Semaphore>,
     /// 客户端拒绝 MITM 证书（证书固定）或握手超时的主机：一段时间内直通不解密。
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub mitm_bypass: RefCell<HashMap<(String, u16), std::time::Instant>>,
     pub stack: LwipStack,
     pub dns: Arc<DnsEngine>,
@@ -150,7 +165,9 @@ fn block_quic_mode(value: &str) -> Option<&'static str> {
 }
 
 /// MITM 握手失败后直通的时长与条目上限。
+#[cfg(feature = "inspection")]
 const MITM_BYPASS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+#[cfg(feature = "inspection")]
 const MAX_MITM_BYPASS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +188,7 @@ impl EngineCtx {
         }
     }
 
+    #[cfg(feature = "inspection")]
     pub fn mitm_bypassed(&self, host: &str, port: u16) -> bool {
         let mut map = self.mitm_bypass.borrow_mut();
         let key = (host.to_owned(), port);
@@ -184,6 +202,7 @@ impl EngineCtx {
         }
     }
 
+    #[cfg(feature = "inspection")]
     pub fn bypass_mitm(&self, host: &str, port: u16) {
         let mut map = self.mitm_bypass.borrow_mut();
         if map.len() >= MAX_MITM_BYPASS {
@@ -249,6 +268,7 @@ impl EngineCtx {
             config_generation: Cell::new(0),
             resource_revision: Cell::new(0),
             proxy_provider_overrides: RefCell::new(HashMap::new()),
+            #[cfg(feature = "inspection")]
             mitm_ca_cache: RefCell::new(None),
             script_host: Arc::new(crate::scripts::ScriptHost::new_with_pools(
                 options.data_dir.as_deref(),
@@ -305,6 +325,7 @@ impl EngineCtx {
         ctx
     }
 
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub fn system_version(&self) -> &str {
         &self.options.system_version
     }
@@ -313,6 +334,7 @@ impl EngineCtx {
         self.options.data_dir.as_deref()
     }
 
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub(crate) fn resource_limits(&self) -> crate::options::ResourceLimits {
         self.options.resource_profile.limits()
     }
@@ -403,26 +425,43 @@ impl EngineCtx {
 
     /// 加载一份新配置：构建出站、路由、DNS，并启动后台任务。
     pub fn apply_config(self: &Rc<Self>, config: RuntimeConfig) {
+        #[cfg(feature = "inspection")]
         self.apply_config_inner(ApplyMode::FullReload, config, Vec::new());
+        #[cfg(not(feature = "inspection"))]
+        self.apply_config_inner(ApplyMode::FullReload, config);
     }
 
     pub(crate) fn apply_prepared(self: &Rc<Self>, prepared: crate::modules::PreparedConfig) {
-        let (config, plans) = prepared.into_parts();
-        self.apply_config_inner(ApplyMode::FullReload, config, plans);
+        #[cfg(feature = "inspection")]
+        {
+            let (config, plans) = prepared.into_parts();
+            self.apply_config_inner(ApplyMode::FullReload, config, plans);
+        }
+        #[cfg(not(feature = "inspection"))]
+        self.apply_config_inner(ApplyMode::FullReload, prepared.into_parts());
     }
 
     pub(crate) fn apply_partial(self: &Rc<Self>, config: RuntimeConfig) {
+        #[cfg(feature = "inspection")]
         self.apply_config_inner(ApplyMode::PartialUpdate, config, Vec::new());
+        #[cfg(not(feature = "inspection"))]
+        self.apply_config_inner(ApplyMode::PartialUpdate, config);
     }
 
     pub(crate) fn apply_prepared_partial(
         self: &Rc<Self>,
         prepared: crate::modules::PreparedConfig,
     ) {
-        let (config, plans) = prepared.into_parts();
-        self.apply_config_inner(ApplyMode::PartialUpdate, config, plans);
+        #[cfg(feature = "inspection")]
+        {
+            let (config, plans) = prepared.into_parts();
+            self.apply_config_inner(ApplyMode::PartialUpdate, config, plans);
+        }
+        #[cfg(not(feature = "inspection"))]
+        self.apply_config_inner(ApplyMode::PartialUpdate, prepared.into_parts());
     }
 
+    #[cfg(feature = "inspection")]
     fn load_or_reuse_mitm_ca(
         &self,
         warnings: &mut Vec<String>,
@@ -471,7 +510,7 @@ impl EngineCtx {
         self: &Rc<Self>,
         mode: ApplyMode,
         config: RuntimeConfig,
-        plans: Vec<(usize, HttpPlan)>,
+        #[cfg(feature = "inspection")] plans: Vec<(usize, HttpPlan)>,
     ) {
         if let Err(error) = self.validate_virtual_interface(&config) {
             warn!("configuration retained: {error}");
@@ -503,146 +542,171 @@ impl EngineCtx {
             }
         }
 
-        let can_reuse_plan =
-            is_reload && plans.is_empty() && base_config.modules == old.base_config.modules;
-        let (http_plan, compiled_modules_enabled, module_compile_warnings) = if can_reuse_plan {
-            for (spec, &enabled) in config
-                .modules
-                .iter_mut()
-                .zip(&old.compiled_modules_enabled)
-            {
-                spec.enabled = enabled;
-            }
-            config
-                .warnings
-                .extend(old.module_compile_warnings.iter().cloned());
-            (
-                old.http_plan.clone(),
-                old.compiled_modules_enabled.clone(),
-                old.module_compile_warnings.clone(),
-            )
-        } else {
-            let mut module_compile_warnings = Vec::new();
-            for spec in &mut config.modules {
-                let Some(ir) = spec.inline.as_ref().filter(|_| spec.enabled) else {
-                    continue;
-                };
-                match crate::modules::allowed(ir, self.system_version()) {
-                    Ok(warnings) => {
-                        let label = spec.url.as_deref().unwrap_or("inline");
-                        for w in warnings {
-                            let msg = format!("module {label}: {w}");
-                            module_compile_warnings.push(msg.clone());
-                            config.warnings.push(msg);
-                        }
-                    }
-                    Err(reason) => {
-                        spec.enabled = false;
-                        let msg = format!(
-                            "module {} disabled: {reason}",
-                            spec.url.as_deref().unwrap_or("inline")
-                        );
-                        module_compile_warnings.push(msg.clone());
-                        config.warnings.push(msg);
-                    }
+        #[cfg(feature = "inspection")]
+        let (http_plan, compiled_modules_enabled, module_compile_warnings) = {
+            let can_reuse_plan =
+                is_reload && plans.is_empty() && base_config.modules == old.base_config.modules;
+            if can_reuse_plan {
+                for (spec, &enabled) in config
+                    .modules
+                    .iter_mut()
+                    .zip(&old.compiled_modules_enabled)
+                {
+                    spec.enabled = enabled;
                 }
-            }
-            let limits = self.options.resource_profile.limits();
-            let inspect_limits = limits.inspect_limits();
-            let mut plans = plans.into_iter().peekable();
-            let mut plan = HttpPlan::with_max_body(limits.http_max_body);
-            for (index, spec) in config
-                .modules
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, m)| m.enabled)
-            {
-                if let Some(ir) = &spec.inline {
-                    // allowed 已执行；只有 prepare 接受的同一份 spec 才能携带 Plan。
-                    while plans.peek().is_some_and(|(i, _)| *i < index) {
-                        plans.next(); // allowed 禁用的模块不复用，也不保留其 Plan。
-                    }
-                    let cached = if plans.peek().is_some_and(|(i, _)| *i == index) {
-                        plans.next().map(|(_, plan)| plan)
-                    } else {
-                        None
+                config
+                    .warnings
+                    .extend(old.module_compile_warnings.iter().cloned());
+                (
+                    old.http_plan.clone(),
+                    old.compiled_modules_enabled.clone(),
+                    old.module_compile_warnings.clone(),
+                )
+            } else {
+                let mut module_compile_warnings = Vec::new();
+                for spec in &mut config.modules {
+                    let Some(ir) = spec.inline.as_ref().filter(|_| spec.enabled) else {
+                        continue;
                     };
-                    let compiled = match cached {
-                        Some(plan) => Ok(plan),
-                        None => oryn_http_inspect::compile_module_with_limits(
-                            ir,
-                            &spec.arguments.iter().cloned().collect(),
-                            &spec.resources,
-                            &spec.policy_map,
-                            inspect_limits,
-                        ),
-                    };
-                    match compiled {
-                        Ok(p) => {
-                            let env = Arc::new(spec.env.clone());
-                            plan.request.extend(p.request);
-                            plan.response.extend(p.response);
-                            plan.scripts.extend(p.scripts.into_iter().map(|mut s| {
-                                s.env = Arc::clone(&env);
-                                s
-                            }));
-                            module_compile_warnings.extend(p.warnings.iter().cloned());
-                            config.warnings.extend(p.warnings);
+                    match crate::modules::allowed(ir, self.system_version()) {
+                        Ok(warnings) => {
+                            let label = spec.url.as_deref().unwrap_or("inline");
+                            for w in warnings {
+                                let msg = format!("module {label}: {w}");
+                                module_compile_warnings.push(msg.clone());
+                                config.warnings.push(msg);
+                            }
                         }
-                        Err(e) => {
+                        Err(reason) => {
                             spec.enabled = false;
-                            let msg = format!("module disabled; compile failed: {e}");
+                            let msg = format!(
+                                "module {} disabled: {reason}",
+                                spec.url.as_deref().unwrap_or("inline")
+                            );
                             module_compile_warnings.push(msg.clone());
                             config.warnings.push(msg);
                         }
                     }
                 }
-            }
-            drop(plans);
-            if plan.scripts.len() > limits.max_scripts {
-                plan.scripts.truncate(limits.max_scripts);
-                let msg = format!("script count exceeds {}", limits.max_scripts);
-                module_compile_warnings.push(msg.clone());
-                config.warnings.push(msg);
-            }
-            plan.share_jq_programs();
-            let compiled_modules_enabled = config.modules.iter().map(|m| m.enabled).collect();
-            (
-                Rc::new(plan),
-                compiled_modules_enabled,
-                module_compile_warnings,
-            )
-        };
-        if let Err(e) = oryn_config::merge_module_patches(&mut config) {
-            config.warnings.push(e.to_string());
-        }
-        // 模块声明了 MITM 主机却没开 MITM 时，针对 https:// 的重写与脚本不会生效，提示用户。
-        if !config.mitm.enabled {
-            let mut needs = vec![];
-            for spec in config.modules.iter().filter(|m| m.enabled) {
-                let declares = spec.inline.as_ref().is_some_and(|ir| {
-                    ir.mitm.iter().any(|l| {
-                        l.split_once('=').is_some_and(|(k, v)| {
-                            k.trim().eq_ignore_ascii_case("hostname")
-                                && v.split(',').any(|h| {
-                                    !h.trim()
-                                        .trim_start_matches("%INSERT%")
-                                        .trim_start_matches("%APPEND%")
-                                        .trim()
-                                        .is_empty()
-                                })
-                        })
-                    })
-                });
-                if declares {
-                    needs.push(format!(
-                        "module {} declares MITM hostnames but MITM is disabled; its HTTPS rewrites and scripts will not run",
-                        spec.url.as_deref().unwrap_or("inline")
-                    ));
+                let limits = self.options.resource_profile.limits();
+                let inspect_limits = limits.inspect_limits();
+                let mut plans = plans.into_iter().peekable();
+                let mut plan = HttpPlan::with_max_body(limits.http_max_body);
+                for (index, spec) in config
+                    .modules
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, m)| m.enabled)
+                {
+                    if let Some(ir) = &spec.inline {
+                        // allowed 已执行；只有 prepare 接受的同一份 spec 才能携带 Plan。
+                        while plans.peek().is_some_and(|(i, _)| *i < index) {
+                            plans.next(); // allowed 禁用的模块不复用，也不保留其 Plan。
+                        }
+                        let cached = if plans.peek().is_some_and(|(i, _)| *i == index) {
+                            plans.next().map(|(_, plan)| plan)
+                        } else {
+                            None
+                        };
+                        let compiled = match cached {
+                            Some(plan) => Ok(plan),
+                            None => oryn_http_inspect::compile_module_with_limits(
+                                ir,
+                                &spec.arguments.iter().cloned().collect(),
+                                &spec.resources,
+                                &spec.policy_map,
+                                inspect_limits,
+                            ),
+                        };
+                        match compiled {
+                            Ok(p) => {
+                                let env = Arc::new(spec.env.clone());
+                                plan.request.extend(p.request);
+                                plan.response.extend(p.response);
+                                plan.scripts.extend(p.scripts.into_iter().map(|mut s| {
+                                    s.env = Arc::clone(&env);
+                                    s
+                                }));
+                                module_compile_warnings.extend(p.warnings.iter().cloned());
+                                config.warnings.extend(p.warnings);
+                            }
+                            Err(e) => {
+                                spec.enabled = false;
+                                let msg = format!("module disabled; compile failed: {e}");
+                                module_compile_warnings.push(msg.clone());
+                                config.warnings.push(msg);
+                            }
+                        }
+                    }
                 }
+                drop(plans);
+                if plan.scripts.len() > limits.max_scripts {
+                    plan.scripts.truncate(limits.max_scripts);
+                    let msg = format!("script count exceeds {}", limits.max_scripts);
+                    module_compile_warnings.push(msg.clone());
+                    config.warnings.push(msg);
+                }
+                plan.share_jq_programs();
+                let compiled_modules_enabled = config.modules.iter().map(|m| m.enabled).collect();
+                (
+                    Rc::new(plan),
+                    compiled_modules_enabled,
+                    module_compile_warnings,
+                )
             }
-            config.warnings.extend(needs);
+        };
+        #[cfg(not(feature = "inspection"))]
+        let (compiled_modules_enabled, module_compile_warnings) = {
+            if config.mitm.enabled {
+                config.mitm.enabled = false;
+                config
+                    .warnings
+                    .push("MITM is not supported in this build and was ignored".into());
+            }
+            if config.modules.iter().any(|m| m.enabled) {
+                for m in &mut config.modules {
+                    m.enabled = false;
+                }
+                config
+                    .warnings
+                    .push("modules are not supported in this build and were ignored".into());
+            }
+            (vec![false; config.modules.len()], Vec::new())
+        };
+        #[cfg(feature = "inspection")]
+        {
+            if let Err(e) = oryn_config::merge_module_patches(&mut config) {
+                config.warnings.push(e.to_string());
+            }
+            // 模块声明了 MITM 主机却没开 MITM 时，针对 https:// 的重写与脚本不会生效，提示用户。
+            if !config.mitm.enabled {
+                let mut needs = vec![];
+                for spec in config.modules.iter().filter(|m| m.enabled) {
+                    let declares = spec.inline.as_ref().is_some_and(|ir| {
+                        ir.mitm.iter().any(|l| {
+                            l.split_once('=').is_some_and(|(k, v)| {
+                                k.trim().eq_ignore_ascii_case("hostname")
+                                    && v.split(',').any(|h| {
+                                        !h.trim()
+                                            .trim_start_matches("%INSERT%")
+                                            .trim_start_matches("%APPEND%")
+                                            .trim()
+                                            .is_empty()
+                                    })
+                            })
+                        })
+                    });
+                    if declares {
+                        needs.push(format!(
+                            "module {} declares MITM hostnames but MITM is disabled; its HTTPS rewrites and scripts will not run",
+                            spec.url.as_deref().unwrap_or("inline")
+                        ));
+                    }
+                }
+                config.warnings.extend(needs);
+            }
         }
+        #[cfg(feature = "inspection")]
         let mitm_ca = if config.mitm.enabled {
             self.load_or_reuse_mitm_ca(&mut config.warnings)
         } else {
@@ -727,7 +791,10 @@ impl EngineCtx {
                 }
             }
         }
+        #[cfg(feature = "inspection")]
         let plan_changed = is_reload && !Rc::ptr_eq(&old.http_plan, &http_plan);
+        #[cfg(not(feature = "inspection"))]
+        let plan_changed = false;
 
         let state = Rc::new(RuntimeState {
             base_config,
@@ -739,8 +806,10 @@ impl EngineCtx {
             rule_sets: store,
             health,
             sessions,
+            #[cfg(feature = "inspection")]
             http_plan,
             scripts,
+            #[cfg(feature = "inspection")]
             mitm_ca,
             http_transactions: self.http_transactions.clone(),
             http_bodies: self.http_bodies.clone(),
@@ -809,8 +878,10 @@ fn empty_state(config: &RuntimeConfig, health: &Arc<HealthStore>) -> RuntimeStat
         rule_sets: store,
         health: health.clone(),
         sessions: Vec::new(),
+        #[cfg(feature = "inspection")]
         http_plan: Rc::new(HttpPlan::default()),
         scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+        #[cfg(feature = "inspection")]
         mitm_ca: None,
         http_transactions: Some(Arc::new(tokio::sync::Semaphore::new(32))),
         http_bodies: Arc::new(tokio::sync::Semaphore::new(

@@ -44,7 +44,7 @@ fn resource_profile_options_are_strict() {
         );
         assert!(mobile_plus.is_err());
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         assert!(removed_desktop.is_err());
         assert!(desktop_high.is_err());
@@ -63,7 +63,12 @@ fn resource_profile_options_are_strict() {
         );
         assert!(mobile_plus.is_err());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "linux"
+    )))]
     {
         assert!(removed_desktop.is_err());
         assert!(desktop_high.is_err());
@@ -81,7 +86,7 @@ fn resource_profile_budgets_and_reload_identity() {
     tokio::task::LocalSet::new().block_on(&rt, async {
         let profiles = [
             (ResourceProfile::Constrained, Some(256), 32, 128),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             (ResourceProfile::MobilePlus, Some(640), 64, 512),
             #[cfg(target_os = "macos")]
             (ResourceProfile::DesktopHigh, None, 128, 192),
@@ -127,7 +132,7 @@ fn resource_profile_budgets_and_reload_identity() {
                 ctx.udp.max_sessions(),
                 match profile {
                     ResourceProfile::Constrained => 1024,
-                    #[cfg(target_os = "ios")]
+                    #[cfg(any(target_os = "ios", target_os = "android"))]
                     ResourceProfile::MobilePlus => 1024,
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     ResourceProfile::DesktopHigh => 4096,
@@ -156,7 +161,7 @@ fn resource_profile_budgets_and_reload_identity() {
                         assert!(matches!(profile, ResourceProfile::DesktopHigh));
                     }
                     // MobilePlus 仅 iOS 编译入；Linux 上本分支不可达（DesktopHigh 不进 profiles）。
-                    #[cfg(target_os = "ios")]
+                    #[cfg(any(target_os = "ios", target_os = "android"))]
                     {
                         assert!(matches!(profile, ResourceProfile::MobilePlus));
                     }
@@ -196,7 +201,7 @@ fn mieru_session_limits_follow_resource_profile() {
     assert_eq!(ResourceProfile::Constrained.limits().mieru_sessions, 64);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert_eq!(ResourceProfile::DesktopHigh.limits().mieru_sessions, 512);
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     assert_eq!(ResourceProfile::MobilePlus.limits().mieru_sessions, 256);
 }
 
@@ -212,6 +217,7 @@ fn script_and_http_inspection_limits_follow_resource_profile() {
     assert_eq!(constrained.max_modules, 128);
     assert_eq!(constrained.max_scripts, 256);
     assert_eq!(constrained.max_module_resources, 16 << 20);
+    #[cfg(feature = "inspection")]
     assert_eq!(constrained.inspect_limits().max_body, 4 << 20);
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -226,10 +232,11 @@ fn script_and_http_inspection_limits_follow_resource_profile() {
         assert_eq!(desktop.max_modules, 256);
         assert_eq!(desktop.max_scripts, 512);
         assert_eq!(desktop.max_module_resources, 64 << 20);
+        #[cfg(feature = "inspection")]
         assert_eq!(desktop.inspect_limits().max_body, 8 << 20);
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         let mobile = ResourceProfile::MobilePlus.limits();
         assert_eq!(mobile.http_body_budget, 6 << 20);

@@ -14,7 +14,7 @@ use serde::Deserialize;
 pub enum ResourceProfile {
     #[serde(rename = "constrained")]
     Constrained,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     #[serde(rename = "mobile_plus")]
     MobilePlus,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -31,11 +31,11 @@ impl Default for ResourceProfile {
         {
             Self::Constrained
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             Self::MobilePlus
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
         {
             Self::Constrained
         }
@@ -43,6 +43,7 @@ impl Default for ResourceProfile {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "inspection"), allow(dead_code))]
 pub(crate) struct ResourceLimits {
     pub active: Option<usize>,
     pub establishing: usize,
@@ -81,6 +82,7 @@ pub(crate) struct ResourceLimits {
 }
 
 impl ResourceLimits {
+    #[cfg(feature = "inspection")]
     pub(crate) fn inspect_limits(self) -> oryn_http_inspect::InspectLimits {
         oryn_http_inspect::InspectLimits {
             max_body: self.http_max_body,
@@ -96,7 +98,7 @@ impl ResourceProfile {
             // 握手，establishing=8 会让后续握手集体排队（issue #7）。实测每连接净内存
             // ~0.1–0.2 MB（#5 取证），active 64→256 的最坏内存增量 ~40 MB，桌面可承受。
             Self::Constrained => (Some(256), 32, Some(128), 1024),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             Self::MobilePlus => (Some(640), 128, Some(512), 1024),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::DesktopHigh => (None, 128, None, 4096),
@@ -105,7 +107,7 @@ impl ResourceProfile {
             active,
             establishing,
             establishing_soft: match self {
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "android"))]
                 Self::MobilePlus => 64,
                 _ => establishing,
             },
@@ -113,7 +115,7 @@ impl ResourceProfile {
             http_connections: http,
             http_transactions: http,
             http_upstream_establish: match self {
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "android"))]
                 Self::MobilePlus => 32,
                 _ => establishing,
             },
@@ -125,13 +127,13 @@ impl ResourceProfile {
             },
             http_max_body: match self {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
-                Self::DesktopHigh => oryn_http_inspect::DESKTOP_MAX_BODY,
-                _ => oryn_http_inspect::MAX_BODY,
+                Self::DesktopHigh => 8 << 20,
+                _ => 4 << 20,
             },
             script_heap_limit: match self {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Self::DesktopHigh => 32 << 20,
-                _ => oryn_script::HEAP_LIMIT,
+                _ => 16 << 20,
             },
             script_bg_heap_limit: match self {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -165,7 +167,7 @@ impl ResourceProfile {
             },
             wg_buffer_budget: match self {
                 Self::Constrained => 4 << 20,
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "android"))]
                 Self::MobilePlus => 6 << 20,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Self::DesktopHigh => 64 << 20,
@@ -180,7 +182,7 @@ impl ResourceProfile {
             // Constrained 与引擎 active=Some(64) 对齐：会话提到 64 以上才不会被引擎准入挡住。
             mieru_sessions: match self {
                 Self::Constrained => 64,
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "android"))]
                 Self::MobilePlus => 256,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Self::DesktopHigh => 512,

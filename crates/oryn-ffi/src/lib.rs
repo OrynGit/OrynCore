@@ -6,6 +6,7 @@
 //! 每个导出函数都用 `catch_unwind` 包裹，panic 不会跨越 FFI 边界。
 #![allow(clippy::missing_safety_doc)]
 
+#[cfg(feature = "inspection")]
 use base64::Engine as _;
 use std::ffi::{c_char, c_void, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -118,20 +119,27 @@ pub extern "C" fn oryn_version() -> *const c_char {
 /// 私钥只应由 PacketTunnel 写入受 Data Protection 保护的 App Group 文件。
 #[no_mangle]
 pub extern "C" fn oryn_mitm_generate_ca() -> *mut c_char {
-    guard(
-        ptr::null_mut(),
-        || match oryn_mitm::CertificateAuthority::generate("Oryn MITM CA") {
-            Ok(ca) => {
-                let b64 = base64::engine::general_purpose::STANDARD;
-                let body = serde_json::json!({
-                    "certificate_der": b64.encode(&ca.material().certificate_der),
-                    "private_key_der": b64.encode(&ca.material().private_key_der),
-                });
-                to_c_string(&body.to_string())
-            }
-            Err(_) => ptr::null_mut(),
-        },
-    )
+    #[cfg(feature = "inspection")]
+    {
+        guard(
+            ptr::null_mut(),
+            || match oryn_mitm::CertificateAuthority::generate("Oryn MITM CA") {
+                Ok(ca) => {
+                    let b64 = base64::engine::general_purpose::STANDARD;
+                    let body = serde_json::json!({
+                        "certificate_der": b64.encode(&ca.material().certificate_der),
+                        "private_key_der": b64.encode(&ca.material().private_key_der),
+                    });
+                    to_c_string(&body.to_string())
+                }
+                Err(_) => ptr::null_mut(),
+            },
+        )
+    }
+    #[cfg(not(feature = "inspection"))]
+    {
+        ptr::null_mut()
+    }
 }
 
 /// 设置全局日志回调；`callback` 为 NULL 时取消。
@@ -349,21 +357,29 @@ pub unsafe extern "C" fn oryn_mitm_validate_ca(
     key: *const u8,
     key_len: usize,
 ) -> i32 {
-    guard(ORYN_ERR_INTERNAL, || {
-        if cert_len > 32768 || key_len > 32768 {
-            return ORYN_ERR_INVALID_ARGUMENT;
-        }
-        let (Some(cert), Some(key)) = (bytes(cert, cert_len), bytes(key, key_len)) else {
-            return ORYN_ERR_INVALID_ARGUMENT;
-        };
-        match oryn_mitm::CertificateAuthority::from_material(oryn_mitm::CaMaterial {
-            certificate_der: cert.to_vec(),
-            private_key_der: key.to_vec(),
-        }) {
-            Ok(_) => ORYN_OK,
-            Err(_) => ORYN_ERR_CONFIG,
-        }
-    })
+    #[cfg(feature = "inspection")]
+    {
+        guard(ORYN_ERR_INTERNAL, || {
+            if cert_len > 32768 || key_len > 32768 {
+                return ORYN_ERR_INVALID_ARGUMENT;
+            }
+            let (Some(cert), Some(key)) = (bytes(cert, cert_len), bytes(key, key_len)) else {
+                return ORYN_ERR_INVALID_ARGUMENT;
+            };
+            match oryn_mitm::CertificateAuthority::from_material(oryn_mitm::CaMaterial {
+                certificate_der: cert.to_vec(),
+                private_key_der: key.to_vec(),
+            }) {
+                Ok(_) => ORYN_OK,
+                Err(_) => ORYN_ERR_CONFIG,
+            }
+        })
+    }
+    #[cfg(not(feature = "inspection"))]
+    {
+        let _ = (cert, cert_len, key, key_len);
+        ORYN_ERR_CONFIG
+    }
 }
 
 #[cfg(test)]

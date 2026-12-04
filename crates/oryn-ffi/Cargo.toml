@@ -12,7 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 oryn-core.workspace = true
-oryn-mitm.workspace = true
+oryn-mitm = { workspace = true, optional = true }
 oryn-udp.workspace = true
 base64.workspace = true
 log.workspace = true
@@ -20,11 +20,12 @@ serde_json.workspace = true
 
 [features]
 # 全部协议默认编入（含 Extension 发布构建）；--no-default-features 为开发用精简版
-default = ["hysteria2", "tuic", "wireguard", "quic"]
+default = ["hysteria2", "tuic", "wireguard", "quic", "inspection"]
 quic = ["oryn-core/quic"]
 hysteria2 = ["oryn-core/hysteria2"]
 tuic = ["oryn-core/tuic"]
 wireguard = ["oryn-core/wireguard"]
+inspection = ["oryn-core/inspection", "dep:oryn-mitm"]
 
 [build-dependencies]
 cbindgen = { version = "0.29", default-features = false }
