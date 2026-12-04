@@ -19,6 +19,7 @@ use tokio::time::Instant;
 pub const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 排队等额度的最长时间。单元测试里取 0，保持「满额立即失败」的原语义，便于断言边界。
+#[cfg_attr(not(feature = "inspection"), allow(dead_code))]
 pub(crate) fn patience(secs: u64) -> Duration {
     if cfg!(test) {
         Duration::ZERO
@@ -440,6 +441,7 @@ pub struct Establishing {
     notify: Arc<Notify>,
 }
 impl Establishing {
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub fn on_timeout(&self, callback: impl FnOnce() + 'static) {
         *self.on_timeout.borrow_mut() = Some(Box::new(callback));
     }

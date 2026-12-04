@@ -400,7 +400,9 @@ async fn run_session_io(
             return;
         }
     }
-    flow.package = crate::android_package::lookup(&flow);
+    if state.router().needs_package(&flow) {
+        flow.package = crate::android_package::lookup(&flow);
+    }
     let decision = state.router().route(&flow);
     flow.route = Some(decision);
     let rule = state.router().rule_text(decision.rule);

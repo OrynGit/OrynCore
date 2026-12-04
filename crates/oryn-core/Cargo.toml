@@ -10,16 +10,16 @@ publish.workspace = true
 oryn-udp.workspace = true
 async-trait.workspace = true
 oryn-http.workspace = true
-oryn-http-inspect.workspace = true
-oryn-script.workspace = true
-cron = "0.15"
-chrono = "0.4"
-oryn-module.workspace = true
+oryn-http-inspect = { workspace = true, optional = true }
+oryn-script = { workspace = true, optional = true }
+cron = { version = "0.15", optional = true }
+chrono = { version = "0.4", optional = true }
+oryn-module = { workspace = true, optional = true }
 base64.workspace = true
 regex.workspace = true
 sha2.workspace = true
 url = "2"
-oryn-mitm.workspace = true
+oryn-mitm = { workspace = true, optional = true }
 oryn-tls.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
@@ -44,11 +44,20 @@ mimalloc = { workspace = true, optional = true }
 
 [features]
 # 全部协议默认编入（含 Extension 发布构建）；--no-default-features 为开发用精简版
-default = ["hysteria2", "tuic", "wireguard", "quic"]
+default = ["hysteria2", "tuic", "wireguard", "quic", "inspection"]
 quic = ["oryn-outbound/quic", "oryn-config/quic"]
 hysteria2 = ["oryn-outbound/hysteria2", "oryn-config/hysteria2"]
 tuic = ["oryn-outbound/tuic", "oryn-config/tuic"]
 wireguard = ["oryn-outbound/wireguard", "oryn-config/wireguard"]
+# MITM、HTTP 改写、Surge/Loon 模块与 QuickJS/JQ 脚本；Android 永久不提供，构建 .so 时可关闭以瘦身。
+inspection = [
+    "dep:oryn-http-inspect",
+    "dep:oryn-script",
+    "dep:oryn-mitm",
+    "dep:oryn-module",
+    "dep:cron",
+    "dep:chrono",
+]
 # 由 oryn-ffi 开启：全局分配器为 mimalloc，事件循环定期把空闲页还给系统（alloc.rs）
 mimalloc = ["dep:libmimalloc-sys", "dep:mimalloc"]
 

@@ -140,7 +140,9 @@ pub struct Router {
     rules: Vec<CompiledRule>,
     /// 规则本身（非规则集）是否要看首包（`PROTOCOL,HTTP` 等）。
     static_payload_rules: bool,
-    /// 本路由引用的规则集下标（已排序去重），用于在热更新后动态判断首包需求。
+    /// 规则本身（非规则集）是否包含 `PROCESS-NAME`。
+    static_package_rules: bool,
+    /// 本路由引用的规则集下标（已排序去重），用于在热更新后动态判断首包与包名需求。
     referenced_rule_sets: Vec<usize>,
     mode: AtomicU8,
     ipv6_support: AtomicBool,
@@ -172,6 +174,7 @@ impl Router {
             })
             .collect::<Vec<CompiledRule>>();
         let static_payload_rules = rules.iter().any(|r| r.matcher.needs_payload(None));
+        let static_package_rules = rules.iter().any(|r| r.matcher.needs_package(None));
         let mut referenced_rule_sets = Vec::new();
         for rule in &rules {
             rule.matcher.collect_rule_sets(&mut referenced_rule_sets);
@@ -181,6 +184,7 @@ impl Router {
         Router {
             outbound_count: config.outbounds.len(),
             static_payload_rules,
+            static_package_rules,
             referenced_rule_sets,
             mitm: config.mitm.clone(),
             reject: config
@@ -409,6 +413,31 @@ impl Router {
         }
         for rule in &self.rules {
             if rule.matcher.needs_payload(Some(&self.rule_sets)) {
+                return true;
+            }
+            if rule.policy != Policy::Pass && self.matches(rule, ctx) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// 路由前是否需要向平台查询连接所属应用包名（`PROCESS-NAME`）。
+    /// 无 `PROCESS-NAME` 规则、非 Rule 模式、或前置规则已决定策略时返回 `false`，避免每条连接跨 JNI 查询。
+    pub fn needs_package(&self, ctx: &FlowContext) -> bool {
+        if self.mode() != Mode::Rule {
+            return false;
+        }
+        let dynamic_package = self.referenced_rule_sets.iter().any(|&i| {
+            self.rule_sets
+                .slot(i)
+                .is_some_and(|slot| slot.needs_package())
+        });
+        if !self.static_package_rules && !dynamic_package {
+            return false;
+        }
+        for rule in &self.rules {
+            if rule.matcher.needs_package(Some(&self.rule_sets)) {
                 return true;
             }
             if rule.policy != Policy::Pass && self.matches(rule, ctx) {
@@ -740,5 +769,37 @@ rules:
         );
         slot.set(domain_only, SystemTime::now());
         assert!(!r.needs_payload(&flow));
+    }
+
+    #[test]
+    fn needs_package_skips_when_absent_or_short_circuited() {
+        let mut cfg = parse_config(
+            "proxies: [{name: P, type: socks5, server: 1.2.3.4, port: 1080}]\nrules:\n  - DOMAIN,direct.test,DIRECT\n  - MATCH,P\n",
+        )
+        .unwrap();
+        let store = Arc::new(RuleSetStore::new(&cfg.providers));
+        let r_without = Router::new(&cfg, Arc::clone(&store), Arc::new(GeoIp::default()));
+        let other = ctx("1.1.1.1:443", Some("other.test"), Network::Tcp);
+        assert!(!r_without.needs_package(&other));
+
+        let proxy_idx = cfg.outbound_index("P").unwrap();
+        cfg.rules.insert(
+            1,
+            oryn_config::RuleSpec {
+                kind: oryn_config::RuleKind::ProcessName("com.example.app".into()),
+                policy: Policy::Outbound(proxy_idx),
+                no_resolve: false,
+                text: "PROCESS-NAME,com.example.app,P".into(),
+            },
+        );
+        let r_with = Router::new(&cfg, Arc::clone(&store), Arc::new(GeoIp::default()));
+        let matched_before = ctx("1.1.1.1:443", Some("direct.test"), Network::Tcp);
+        assert!(!r_with.needs_package(&matched_before));
+        assert!(r_with.needs_package(&other));
+
+        r_with.set_mode(Mode::Direct);
+        assert!(!r_with.needs_package(&other));
+        r_with.set_mode(Mode::Global);
+        assert!(!r_with.needs_package(&other));
     }
 }

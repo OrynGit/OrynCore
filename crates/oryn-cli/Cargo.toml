@@ -21,8 +21,9 @@ serde_json.workspace = true
 
 [features]
 # 全部协议默认编入，与 oryn-ffi 一致
-default = ["hysteria2", "tuic", "wireguard", "quic"]
+default = ["hysteria2", "tuic", "wireguard", "quic", "inspection"]
 quic = ["oryn-core/quic"]
 hysteria2 = ["oryn-core/hysteria2"]
 tuic = ["oryn-core/tuic"]
 wireguard = ["oryn-core/wireguard"]
+inspection = ["oryn-core/inspection"]

@@ -192,6 +192,20 @@ impl Matcher {
         }
     }
 
+    /// 匹配结果是否取决于 Android 应用包名（`PROCESS-NAME`）。
+    pub fn needs_package(&self, rule_sets: Option<&RuleSetStore>) -> bool {
+        match self {
+            Matcher::ProcessName(_) => true,
+            Matcher::Logic(_, subs) => subs.iter().any(|(m, _)| m.needs_package(rule_sets)),
+            Matcher::Src(m) => m.needs_package(rule_sets),
+            Matcher::RuleSet(i) => rule_sets
+                .and_then(|s| s.slot(*i))
+                .and_then(|s| s.get())
+                .is_some_and(|set| set.needs_package()),
+            _ => false,
+        }
+    }
+
     /// 是否需要 GEOIP / ASN 数据库（`GEOIP,LAN` 除外）。
     pub fn uses_geo_db(&self) -> bool {
         match self {

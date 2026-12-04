@@ -124,8 +124,10 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         sniff::read_payload(&mut stream, &mut first, &mut flow).await;
     }
 
-    // 一个 Flow 只匹配一次。包名只在 Android 上查得到。
-    flow.package = crate::android_package::lookup(&flow);
+    // 一个 Flow 只匹配一次。只在规则确实需要 `PROCESS-NAME` 时才跨平台查包名。
+    if state.router().needs_package(&flow) {
+        flow.package = crate::android_package::lookup(&flow);
+    }
     let decision = state.router().route(&flow);
     flow.route = Some(decision);
     let rule = state.router().rule_text(decision.rule);
@@ -163,193 +165,196 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         return;
     }
 
-    let mut tls_host = Some(
-        flow.domain
-            .clone()
-            .unwrap_or_else(|| destination.ip().to_string()),
-    );
-    let list_match = |items: &[String]| {
-        items.iter().any(|s| {
-            oryn_config::listed_host_matches(
-                s,
-                flow.domain.as_deref(),
-                destination.port(),
-                oryn_config::ListedPort::Connection,
-            )
-        })
-    };
-    let raw = list_match(&state.config.raw_tcp_hosts);
-    let force_http = list_match(&state.config.force_http_hosts);
-    let mut mitm = !raw
-        && tls_host
-            .as_deref()
-            .is_some_and(|h| state.config.mitm.matches_with_force_http(h, destination.port(), force_http));
-    let inspect = !raw
-        && (mitm
-            || state.config.mitm.has_port(destination.port())
-            || !state.http_plan.is_empty() && matches!(destination.port(), 80 | 443 | 8080)
-            || force_http);
-    if inspect && first.is_empty() {
-        let mut buf = [0u8; 4096];
-        if let Ok(Ok(n)) =
-            tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await
-        {
-            first.extend_from_slice(&buf[..n]);
-        }
-    }
-    if inspect && first.first() == Some(&22) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match oryn_sniff::sniff_tls(&first) {
-                oryn_sniff::Sniff::Found(host) => {
-                    let sni_force_http = force_http
-                        || state.config.force_http_hosts.iter().any(|s| {
-                            oryn_config::listed_host_matches(
-                                s,
-                                Some(host.as_str()),
-                                destination.port(),
-                                oryn_config::ListedPort::Connection,
-                            )
-                        });
-                    mitm = !raw
-                        && state
-                            .config
-                            .mitm
-                            .matches_with_force_http(&host, destination.port(), sni_force_http);
-                    tls_host = Some(host);
-                    break;
-                }
-                oryn_sniff::Sniff::NeedMore if first.len() < 16384 => {
-                    let mut buf = [0u8; 2048];
-                    match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-                        Ok(Ok(n)) if n > 0 => first.extend_from_slice(&buf[..n]),
-                        _ => break,
-                    }
-                }
-                _ => break,
-            }
-        }
-    }
-    // 之前握手失败（证书固定 App、超时）的主机暂时直通，不再解密。
-    if mitm {
-        if let Some(h) = tls_host.as_deref() {
-            if ctx.mitm_bypassed(h, destination.port()) {
-                debug!("TCP #{id} {label} MITM bypassed after an earlier handshake failure");
-                mitm = false;
-            }
-        }
-    }
-    // 在证书创建之前取得 inspection 额度；容量拒绝不进入 bypass。
-    let clear_http = inspect && sniff::looks_like_http(&first);
-    let mut inspection_permit = if clear_http || mitm && first.first() == Some(&22) {
-        match ctx.http_connections.as_ref() {
-            // 额度满时等一会儿（其他检查连接结束即放行），超时才 RST；等待期间仍持有 establishing 额度，受 30 秒建立期限约束
-            Some(semaphore) => match tokio::time::timeout(
-                crate::admission::patience(8),
-                semaphore.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => Some(permit),
-                _ => { stream.abort(); return; }
-            },
-            None => None,
-        }
-    } else { None };
-    // 还没向客户端发送任何数据前取得证书配置；失败时整条连接直通，不断流。
-    let mut mitm_config = None;
-    if mitm && first.first() == Some(&22) {
-        let host = tls_host.clone().unwrap_or_else(|| destination.ip().to_string());
-        let config = state
-            .mitm_ca
-            .as_ref()
-            .ok_or_else(|| io::Error::other("MITM enabled without a valid CA"))
-            .and_then(|c| c.borrow_mut().server_config(&host, state.config.mitm.http2));
-        match config {
-            Ok(c) => mitm_config = Some(c),
-            Err(e) => {
-                warn!("TCP #{id} {label} MITM unavailable, passing through: {e}");
-                mitm = false;
-                inspection_permit.take();
-            }
-        }
-    }
-    if clear_http {
-        conn.set_protocol("http");
-    } else if inspect && first.first() == Some(&22) {
-        conn.set_protocol("tls");
-    }
-    if clear_http || mitm && first.first() == Some(&22) {
-        if mitm {
-            conn.set_modified();
-        }
-        let host = tls_host.unwrap_or_else(|| destination.ip().to_string());
-        let authority = if host.contains(':') {
-            format!("[{host}]")
-        } else {
-            host.clone()
-        };
-        let scheme = if mitm { "https" } else { "http" };
-        let default_port = if mitm { 443 } else { 80 };
-        let origin = if destination.port() == default_port {
-            format!("{scheme}://{authority}")
-        } else {
-            format!("{scheme}://{authority}:{}", destination.port())
-        };
-        let inspector = crate::http::Inspector {
-            scripts: state.scripts.clone(),
-            plan: state.http_plan.clone(),
-            outbound: resolved.leaf.clone(),
-            origin,
-            skip_verify: state.config.mitm.skip_server_cert_verify,
-            transactions: state.http_transactions.clone(),
-            upstream_establish: ctx.http_upstream_establish.clone(),
-            bodies: state.http_bodies.clone(),
-            max_body: state.http_plan.max_body,
-        };
-        let io = crate::http::FlowIo::new(first, stream, conn.clone(), ctx.stats.clone());
-        let operation = async {
-            if let Some(config) = mitm_config {
-                let timeout_ctx = ctx.clone();
-                let timeout_host = host.clone();
-                phase.on_timeout(move || timeout_ctx.bypass_mitm(&timeout_host, destination.port()));
-                let handshake = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    tokio_rustls::TlsAcceptor::from(config).accept(io),
+    #[cfg(feature = "inspection")]
+    {
+        let mut tls_host = Some(
+            flow.domain
+                .clone()
+                .unwrap_or_else(|| destination.ip().to_string()),
+        );
+        let list_match = |items: &[String]| {
+            items.iter().any(|s| {
+                oryn_config::listed_host_matches(
+                    s,
+                    flow.domain.as_deref(),
+                    destination.port(),
+                    oryn_config::ListedPort::Connection,
                 )
-                .await;
-                phase.clear_timeout();
-                let failure = match handshake {
-                    Ok(Ok(tls)) => {
-                        let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-                        phase.complete();
-                        return inspector.serve(tls, h2).await;
-                    }
-                    Ok(Err(e)) => e,
-                    Err(_) => io::Error::new(io::ErrorKind::TimedOut, "MITM TLS handshake timeout"),
-                };
-                // ServerHello 已发出，这条连接无法再直通；之后到该主机的连接直通（与 Surge 一致，
-                // 证书固定的 App 重试即可恢复）。
-                ctx.bypass_mitm(&host, destination.port());
-                Err(io::Error::new(
-                    failure.kind(),
-                    format!("{failure}; {host} passes through without MITM for 10 minutes"),
-                ))
-            } else {
-                phase.complete();
-                inspector.serve(io, false).await
-            }
+            })
         };
-        let result = tokio::select! { result = operation => result, _ = conn.cancelled() => Ok(()) };
-        if let Err(e) = result {
-            if e.kind() == io::ErrorKind::TimedOut {
-                debug!("TCP #{id} {label} HTTP inspection idle timeout: {e}");
-            } else {
-                conn.set_error(&e);
-                warn!("TCP #{id} {label} HTTP inspection: {e}");
+        let raw = list_match(&state.config.raw_tcp_hosts);
+        let force_http = list_match(&state.config.force_http_hosts);
+        let mut mitm = !raw
+            && tls_host
+                .as_deref()
+                .is_some_and(|h| state.config.mitm.matches_with_force_http(h, destination.port(), force_http));
+        let inspect = !raw
+            && (mitm
+                || state.config.mitm.has_port(destination.port())
+                || !state.http_plan.is_empty() && matches!(destination.port(), 80 | 443 | 8080)
+                || force_http);
+        if inspect && first.is_empty() {
+            let mut buf = [0u8; 4096];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await
+            {
+                first.extend_from_slice(&buf[..n]);
             }
         }
-        return;
+        if inspect && first.first() == Some(&22) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match oryn_sniff::sniff_tls(&first) {
+                    oryn_sniff::Sniff::Found(host) => {
+                        let sni_force_http = force_http
+                            || state.config.force_http_hosts.iter().any(|s| {
+                                oryn_config::listed_host_matches(
+                                    s,
+                                    Some(host.as_str()),
+                                    destination.port(),
+                                    oryn_config::ListedPort::Connection,
+                                )
+                            });
+                        mitm = !raw
+                            && state
+                                .config
+                                .mitm
+                                .matches_with_force_http(&host, destination.port(), sni_force_http);
+                        tls_host = Some(host);
+                        break;
+                    }
+                    oryn_sniff::Sniff::NeedMore if first.len() < 16384 => {
+                        let mut buf = [0u8; 2048];
+                        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+                            Ok(Ok(n)) if n > 0 => first.extend_from_slice(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        // 之前握手失败（证书固定 App、超时）的主机暂时直通，不再解密。
+        if mitm {
+            if let Some(h) = tls_host.as_deref() {
+                if ctx.mitm_bypassed(h, destination.port()) {
+                    debug!("TCP #{id} {label} MITM bypassed after an earlier handshake failure");
+                    mitm = false;
+                }
+            }
+        }
+        // 在证书创建之前取得 inspection 额度；容量拒绝不进入 bypass。
+        let clear_http = inspect && sniff::looks_like_http(&first);
+        let mut inspection_permit = if clear_http || mitm && first.first() == Some(&22) {
+            match ctx.http_connections.as_ref() {
+                // 额度满时等一会儿（其他检查连接结束即放行），超时才 RST；等待期间仍持有 establishing 额度，受 30 秒建立期限约束
+                Some(semaphore) => match tokio::time::timeout(
+                    crate::admission::patience(8),
+                    semaphore.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => Some(permit),
+                    _ => { stream.abort(); return; }
+                },
+                None => None,
+            }
+        } else { None };
+        // 还没向客户端发送任何数据前取得证书配置；失败时整条连接直通，不断流。
+        let mut mitm_config = None;
+        if mitm && first.first() == Some(&22) {
+            let host = tls_host.clone().unwrap_or_else(|| destination.ip().to_string());
+            let config = state
+                .mitm_ca
+                .as_ref()
+                .ok_or_else(|| io::Error::other("MITM enabled without a valid CA"))
+                .and_then(|c| c.borrow_mut().server_config(&host, state.config.mitm.http2));
+            match config {
+                Ok(c) => mitm_config = Some(c),
+                Err(e) => {
+                    warn!("TCP #{id} {label} MITM unavailable, passing through: {e}");
+                    mitm = false;
+                    inspection_permit.take();
+                }
+            }
+        }
+        if clear_http {
+            conn.set_protocol("http");
+        } else if inspect && first.first() == Some(&22) {
+            conn.set_protocol("tls");
+        }
+        if clear_http || mitm && first.first() == Some(&22) {
+            if mitm {
+                conn.set_modified();
+            }
+            let host = tls_host.unwrap_or_else(|| destination.ip().to_string());
+            let authority = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.clone()
+            };
+            let scheme = if mitm { "https" } else { "http" };
+            let default_port = if mitm { 443 } else { 80 };
+            let origin = if destination.port() == default_port {
+                format!("{scheme}://{authority}")
+            } else {
+                format!("{scheme}://{authority}:{}", destination.port())
+            };
+            let inspector = crate::http::Inspector {
+                scripts: state.scripts.clone(),
+                plan: state.http_plan.clone(),
+                outbound: resolved.leaf.clone(),
+                origin,
+                skip_verify: state.config.mitm.skip_server_cert_verify,
+                transactions: state.http_transactions.clone(),
+                upstream_establish: ctx.http_upstream_establish.clone(),
+                bodies: state.http_bodies.clone(),
+                max_body: state.http_plan.max_body,
+            };
+            let io = crate::http::FlowIo::new(first, stream, conn.clone(), ctx.stats.clone());
+            let operation = async {
+                if let Some(config) = mitm_config {
+                    let timeout_ctx = ctx.clone();
+                    let timeout_host = host.clone();
+                    phase.on_timeout(move || timeout_ctx.bypass_mitm(&timeout_host, destination.port()));
+                    let handshake = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        tokio_rustls::TlsAcceptor::from(config).accept(io),
+                    )
+                    .await;
+                    phase.clear_timeout();
+                    let failure = match handshake {
+                        Ok(Ok(tls)) => {
+                            let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                            phase.complete();
+                            return inspector.serve(tls, h2).await;
+                        }
+                        Ok(Err(e)) => e,
+                        Err(_) => io::Error::new(io::ErrorKind::TimedOut, "MITM TLS handshake timeout"),
+                    };
+                    // ServerHello 已发出，这条连接无法再直通；之后到该主机的连接直通（与 Surge 一致，
+                    // 证书固定的 App 重试即可恢复）。
+                    ctx.bypass_mitm(&host, destination.port());
+                    Err(io::Error::new(
+                        failure.kind(),
+                        format!("{failure}; {host} passes through without MITM for 10 minutes"),
+                    ))
+                } else {
+                    phase.complete();
+                    inspector.serve(io, false).await
+                }
+            };
+            let result = tokio::select! { result = operation => result, _ = conn.cancelled() => Ok(()) };
+            if let Err(e) = result {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    debug!("TCP #{id} {label} HTTP inspection idle timeout: {e}");
+                } else {
+                    conn.set_error(&e);
+                    warn!("TCP #{id} {label} HTTP inspection: {e}");
+                }
+            }
+            return;
+        }
     }
     drop(state);
     let connect_started = std::time::Instant::now();
