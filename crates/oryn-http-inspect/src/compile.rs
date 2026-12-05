@@ -1435,6 +1435,14 @@ pub fn compile_module_with_limits(
                 .push(format!("module rule `{rule}` skipped: {e}")),
         }
     }
+    let mut module_env = BTreeMap::new();
+    if m.format == ModuleFormat::Egern {
+        for a in &m.arguments {
+            if let Some(val) = overrides.get(&a.name).or(a.default.as_ref()) {
+                module_env.insert(a.name.clone(), val.clone());
+            }
+        }
+    }
     for script in &m.scripts {
         let mut warnings = Vec::new();
         let result = script_rule(
@@ -1450,7 +1458,16 @@ pub fn compile_module_with_limits(
         plan.warnings.extend(warnings.into_iter().map(|w| format!("{}:{}: script {script_name}: {w}", script.source.name, script.source.line)));
         match result {
             // 仅在脚本确实触发超时/正文上限截断或跳过时写入告警；符合限额的正常脚本不再逐条刷屏。
-            Ok(rule) => plan.scripts.push(rule),
+            Ok(mut rule) => {
+                if !module_env.is_empty() || !script.env.is_empty() {
+                    let mut merged = module_env.clone();
+                    for (k, v) in &script.env {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    rule.env = std::sync::Arc::new(merged);
+                }
+                plan.scripts.push(rule);
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -2302,5 +2319,38 @@ http-response ^https://sp\\.test/ requires-body=1 script-path=a.js, binary-body=
         plan.apply_response(&mut jresp, &jreq).unwrap();
         let jv: Value = serde_json::from_slice(&jresp.body).unwrap();
         assert_eq!(jv, serde_json::json!({"b": {"d": 3}}));
+    }
+
+    #[test]
+    fn compiles_egern_esm_script_with_env_schema_and_script_env() {
+        let yaml = r#"
+name: Egern Native Env
+env_schema:
+  CLIENT:
+    name: Client
+    default_value: Telegram
+  MODE:
+    name: Mode
+    default_value: default_mode
+scriptings:
+  - http_request:
+      name: Redirect
+      match: '^https://t\.me/'
+      script_url: https://example.test/native.js
+      env:
+        MODE: script_override
+"#;
+        let ir = oryn_module::parse_named(yaml, Some(ModuleFormat::Egern), "native.yaml").unwrap();
+        let mut resources = Resources::new();
+        resources.insert(
+            "https://example.test/native.js".into(),
+            Arc::<[u8]>::from(&b"export default async function(ctx) { return { url: ctx.env.CLIENT }; }"[..]),
+        );
+        let overrides = BTreeMap::from([("CLIENT".into(), "Swiftgram".into())]);
+        let plan = compile_module(&ir, &overrides, &resources).unwrap();
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+        assert_eq!(plan.scripts.len(), 1);
+        assert_eq!(plan.scripts[0].env.get("CLIENT").map(String::as_str), Some("Swiftgram"));
+        assert_eq!(plan.scripts[0].env.get("MODE").map(String::as_str), Some("script_override"));
     }
 }

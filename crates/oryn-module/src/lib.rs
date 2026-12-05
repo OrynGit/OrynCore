@@ -55,6 +55,8 @@ pub struct RewriteRule {
 pub struct ScriptDecl {
     pub text: String,
     pub source: ModuleSource,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleIR {
@@ -277,6 +279,7 @@ pub fn parse_named(
             "script" => out.scripts.push(ScriptDecl {
                 text: line.into(),
                 source,
+                env: BTreeMap::new(),
             }),
             "url rewrite" | "header rewrite" | "body rewrite" | "map local" | "rewrite" => {
                 out.rewrites.push(RewriteRule {

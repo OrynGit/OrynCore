@@ -942,32 +942,101 @@ impl<'s, F> Compiler<&'s str, F> {
                     _ => self.fail(name, Undefined::Filter(arity)),
                 }
             }
+            BinOp(l, parse::BinaryOp::Pipe(pat), r) => {
+                // 迭代展开右结合的 Pipe 链，避免长管道（如上百段 `a | b | ...`）在窄线程栈上溢出。
+                let mut stages: Vec<(TermId, Option<parse::Pattern<&'s str>>, Vec<&'s str>)> =
+                    Vec::new();
+                let mut cur_l = *l;
+                let mut cur_pat = pat;
+                let mut cur_r = *r;
+                loop {
+                    let lid = self.iterm(cur_l);
+                    let vars: Vec<_> = cur_pat.iter().flat_map(|p| p.vars()).copied().collect();
+                    vars.iter()
+                        .for_each(|v| self.locals.vars.push(Bind::Var(v)));
+                    stages.push((lid, cur_pat, vars));
+                    match cur_r {
+                        BinOp(nl, parse::BinaryOp::Pipe(npat), nr) => {
+                            cur_l = *nl;
+                            cur_pat = npat;
+                            cur_r = *nr;
+                        }
+                        tail => {
+                            let (mut right_id, tr_) = self.iterm_tr(tail, tr);
+                            let mut head = None;
+                            while let Some((lid, pat, vars)) = stages.pop() {
+                                vars.iter()
+                                    .rev()
+                                    .for_each(|v| self.locals.vars.pop(&Bind::Var(v)));
+                                let compiled_pat = pat.map(|p| self.pattern(p));
+                                let node = Term::Pipe(lid, compiled_pat, right_id);
+                                if stages.is_empty() {
+                                    head = Some(node);
+                                } else {
+                                    right_id = self.lut.insert_term(node);
+                                }
+                            }
+                            return (head.unwrap(), tr_);
+                        }
+                    }
+                }
+            }
+            BinOp(l, parse::BinaryOp::Comma, r) => {
+                // 迭代展开左结合的 Comma 链，避免长列表（如上百项 `a, b, ...`）在窄线程栈上溢出。
+                let mut rights = Vec::from([*r]);
+                let mut cur = *l;
+                while let BinOp(nl, parse::BinaryOp::Comma, nr) = cur {
+                    rights.push(*nr);
+                    cur = *nl;
+                }
+                let (mut acc_id, mut acc_tr) = self.iterm_tr(cur, tr);
+                let last_r = rights.remove(0);
+                while let Some(next_r) = rights.pop() {
+                    let (rid, rtr) = self.iterm_tr(next_r, tr);
+                    acc_id = self.lut.insert_term(Term::Comma(acc_id, rid));
+                    acc_tr.extend(rtr);
+                }
+                let (rid, rtr) = self.iterm_tr(last_r, tr);
+                acc_tr.extend(rtr);
+                return (Term::Comma(acc_id, rid), acc_tr);
+            }
+            BinOp(l, op @ (parse::BinaryOp::Or | parse::BinaryOp::And), r) => {
+                let is_or = matches!(op, parse::BinaryOp::Or);
+                let mut rights = Vec::from([*r]);
+                let mut cur = *l;
+                while let BinOp(nl, nop, nr) = cur {
+                    if matches!(nop, parse::BinaryOp::Or) == is_or
+                        && matches!(nop, parse::BinaryOp::Or | parse::BinaryOp::And)
+                    {
+                        rights.push(*nr);
+                        cur = *nl;
+                    } else {
+                        cur = BinOp(nl, nop, nr);
+                        break;
+                    }
+                }
+                let mut acc_id = self.iterm(cur);
+                let last_r = rights.remove(0);
+                while let Some(next_r) = rights.pop() {
+                    let rid = self.iterm(next_r);
+                    acc_id = self.lut.insert_term(Term::Logic(acc_id, is_or, rid));
+                }
+                let rid = self.iterm(last_r);
+                return (Term::Logic(acc_id, is_or, rid), Tr::new());
+            }
             BinOp(l, op, r) => {
                 use parse::BinaryOp::*;
                 let (l, (r, tr_)) = match op {
-                    Comma => {
-                        let (l, trl) = self.iterm_tr(*l, tr);
-                        let (r, trr) = self.iterm_tr(*r, tr);
-                        (l, (r, trl.union(&trr).copied().collect()))
-                    }
                     Alt => (self.iterm(*l), self.iterm_tr(*r, tr)),
-                    Pipe(ref pat) => {
-                        let l = self.iterm(*l);
-                        let vars: Vec<_> = pat.iter().flat_map(|p| p.vars()).copied().collect();
-                        (l, self.with_vars(&vars, |c| c.iterm_tr(*r, tr)))
-                    }
                     _ => (self.iterm(*l), (self.iterm(*r), Tr::new())),
                 };
                 let t = match op {
-                    Pipe(pat) => Term::Pipe(l, pat.map(|pat| self.pattern(pat)), r),
-                    Comma => Term::Comma(l, r),
+                    Pipe(_) | Comma | Or | And => unreachable!(),
                     Math(op) => Term::Math(l, op, r),
                     Assign => Term::Assign(l, r),
                     Update => Term::Update(l, r),
                     UpdateMath(op) => Term::UpdateMath(l, op, r),
                     Cmp(op) => Term::Cmp(l, op, r),
-                    Or => Term::Logic(l, true, r),
-                    And => Term::Logic(l, false, r),
                     Alt => Term::Alt(l, r),
                     UpdateAlt => Term::UpdateAlt(l, r),
                 };

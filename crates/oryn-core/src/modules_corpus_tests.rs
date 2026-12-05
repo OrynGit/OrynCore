@@ -65,7 +65,7 @@ fn audit(
     root: &Path,
     e: &Entry,
     evaluate: bool,
-    resources: &[Resource],
+    resources: &std::collections::HashMap<&str, &Resource>,
     refs: &mut Vec<Value>,
     out: &mut Value,
 ) -> Result<(), String> {
@@ -139,8 +139,8 @@ fn audit(
         refs.push(json!({"id":e.id, "path":path, "url":url}));
         if evaluate {
             let data = resources
-                .iter()
-                .find(|r| r.url == url && r.status.is_some_and(|s| (200..300).contains(&s)))
+                .get(url.as_str())
+                .filter(|r| r.status.is_some_and(|s| (200..300).contains(&s)))
                 .and_then(|r| r.path.as_deref())
                 .and_then(|p| local(root, p).ok())
                 .and_then(|p| std::fs::read(p).ok());
@@ -395,6 +395,10 @@ fn corpus_modules() {
     } else {
         vec![]
     };
+    let resource_map: std::collections::HashMap<&str, &Resource> = resources
+        .iter()
+        .map(|r| (r.url.as_str(), r))
+        .collect();
     oryn_script::set_bytecode_cache_dir(Some(root.join("bytecode")));
     let mut refs = vec![];
     let mut reports = vec![];
@@ -405,7 +409,7 @@ fn corpus_modules() {
         let start = Instant::now();
         let mut out = json!({"id":e.id,"enabled":e.enabled});
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            audit(&root, &e, evaluate, &resources, &mut refs, &mut out)
+            audit(&root, &e, evaluate, &resource_map, &mut refs, &mut out)
         })) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {

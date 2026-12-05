@@ -1481,19 +1481,44 @@ fn egern_script(kind: &str, v: &Yaml, line: usize, module_name: &str) -> Option<
     if let Some(timeout) = str_of(v, "timeout") {
         opts.push(format!("timeout={timeout}"));
     }
+    if let Some(interval) = str_of(v, "update_interval") {
+        opts.push(format!("script-update-interval={interval}"));
+    }
     if is_disabled(v) {
         opts.push("enable=false".into());
     }
     if let Some(arg) = extract_compat_argument(v) {
         opts.push(format!("argument={}", double_quote(&arg)));
     }
+    let env = extract_script_env(v);
     Some(ScriptDecl {
         text: format!("{script_name} = {}", opts.join(", ")),
         source: ModuleSource {
             name: module_name.into(),
             line,
         },
+        env,
     })
+}
+
+fn extract_script_env(v: &Yaml) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for container in ["arguments", "env"] {
+        if let Some(Yaml::Hash(map)) = get(v, container) {
+            for (k, val) in map {
+                let Some(key) = scalar_str(k) else {
+                    continue;
+                };
+                if key == "_compat.$argument" {
+                    continue;
+                }
+                if let Some(s) = scalar_str(val) {
+                    out.insert(key, s);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn extract_compat_argument(v: &Yaml) -> Option<String> {
@@ -1668,5 +1693,34 @@ scriptings:
         assert!(ir.rewrites.iter().any(|r| r.text == r"^https://ad\.example\.com/splash - reject-200"));
         assert!(ir.rewrites.iter().any(|r| r.text == r"^https://ad\.example\.com/banner - reject-dict"));
         assert!(ir.warnings.iter().any(|w| w.contains("script_text")), "{:?}", ir.warnings);
+    }
+
+    #[test]
+    fn preserves_egern_per_script_env_and_update_interval() {
+        let yaml = r#"
+name: Per Script Env
+env_schema:
+  REGION:
+    name: Region
+    default_value: CN
+scriptings:
+  - http_response:
+      name: CleanFeed
+      match: '^https://api\.example\.test/feed'
+      script_url: https://example.test/clean.js
+      body_required: true
+      update_interval: 3600
+      env:
+        MODE: strip_ads
+        FORCE: true
+        _compat.$argument: "a=1"
+"#;
+        let ir = crate::parse_named(yaml, Some(ModuleFormat::Egern), "env.yaml").unwrap();
+        assert_eq!(ir.scripts.len(), 1);
+        assert_eq!(ir.scripts[0].env.get("MODE").map(String::as_str), Some("strip_ads"));
+        assert_eq!(ir.scripts[0].env.get("FORCE").map(String::as_str), Some("true"));
+        assert!(!ir.scripts[0].env.contains_key("_compat.$argument"));
+        assert!(ir.scripts[0].text.contains("argument=\"a=1\""));
+        assert!(ir.scripts[0].text.contains("script-update-interval=3600"));
     }
 }

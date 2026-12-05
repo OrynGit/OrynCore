@@ -427,4 +427,53 @@ mod recursion_tests {
         let p = Program::compile("reduce range(0;100) as $i (2; . * .)").unwrap();
         assert!(p.run(&serde_json::Value::Null).is_err());
     }
+    #[test]
+    fn long_pipe_comma_and_logic_chains_compile_and_run_on_narrow_stack() {
+        // 200 段长管道（含变量绑定）、250 项逗号列表与 200 段 or 链在 512 KiB 窄线程栈上编译不应栈溢出；
+        // 同时验证迭代展开后的管道绑定/逗号/逻辑语义与原递归编译完全等价。
+        let long_pipe = (0..200)
+            .map(|i| if i % 20 == 0 { ". as $v | $v + 1" } else { ". + 1" })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let long_comma = format!(
+            "[{}]",
+            (0..250).map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
+        );
+        let long_or = (0..200)
+            .map(|i| format!(". == {i}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let exec_pipe = (0..40)
+            .map(|i| if i % 10 == 0 { ". as $v | $v + 1" } else { ". + 1" })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let exec_comma = format!(
+            "[{}]",
+            (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(", ")
+        );
+        let exec_or = (0..40)
+            .map(|i| format!(". == {i}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                Program::compile(&long_pipe).unwrap();
+                Program::compile(&long_comma).unwrap();
+                Program::compile(&long_or).unwrap();
+
+                let p1 = Program::compile(&exec_pipe).unwrap();
+                assert_eq!(p1.run(&serde_json::json!(0)).unwrap(), serde_json::json!(40));
+                let p2 = Program::compile(&exec_comma).unwrap();
+                assert_eq!(
+                    p2.run(&serde_json::Value::Null).unwrap().as_array().unwrap().len(),
+                    40
+                );
+                let p3 = Program::compile(&exec_or).unwrap();
+                assert_eq!(p3.run(&serde_json::json!(39)).unwrap(), serde_json::json!(true));
+                assert_eq!(p3.run(&serde_json::json!(99)).unwrap(), serde_json::json!(false));
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
 }

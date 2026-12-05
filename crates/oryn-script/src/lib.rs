@@ -386,6 +386,20 @@ pub fn run(
                     .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
+        ctx.globals()
+            .set(
+                "__inflate",
+                rquickjs::Function::new(ctx.clone(), move |ctx, data| inflate_bytes(ctx, data, max_body))
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        ctx.globals()
+            .set(
+                "__deflate",
+                rquickjs::Function::new(ctx.clone(), move |ctx, data| deflate_bytes(ctx, data, max_body))
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
         let max_b64 = max_body.saturating_mul(2);
         ctx.globals()
             .set(
@@ -401,6 +415,15 @@ pub fn run(
                 "__b64_bytes",
                 rquickjs::Function::new(ctx.clone(), move |data| base64_bytes(data, max_body))
                     .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        ctx.globals()
+            .set(
+                "__b64_decode_bytes",
+                rquickjs::Function::new(ctx.clone(), move |ctx, text| {
+                    base64_decode_bytes(ctx, text, max_b64, max_body)
+                })
+                .map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
         ctx.globals()
@@ -435,14 +458,15 @@ pub fn run(
         // 加载模块时已为大脚本缓存字节码，执行时不再解析源码。
         // 字节码读不进来（损坏或版本不符）时删掉缓存并回退源码执行。
         match bytecode::cached(code).map(|bytes| bytecode::eval(&ctx, &bytes)) {
-            Some(bytecode::Eval::Ran(result)) => result,
+            Some(bytecode::Eval::Ran(result)) => {
+                result.map_err(|e| format_js_error(&ctx, "script execution", e))
+            }
             Some(bytecode::Eval::Unreadable) => {
                 bytecode::discard(code);
-                ctx.eval::<(), _>(code)
+                bytecode::eval_source(&ctx, code)
             }
-            None => ctx.eval::<(), _>(code),
+            None => bytecode::eval_source(&ctx, code),
         }
-        .map_err(|e| format!("script execution: {e}; {:?}", ctx.catch()))
     });
     setup_and_eval?;
 
@@ -456,9 +480,10 @@ pub fn run(
             return Err("script execution timed out".into());
         }
         while runtime.is_job_pending() {
-            runtime
-                .execute_pending_job()
-                .map_err(|_| "script promise failed")?;
+            if let Err(err_ctx) = runtime.execute_pending_job() {
+                let detail = err_ctx.0.with(|ctx| format_js_error(&ctx, "script promise", rquickjs::Error::Exception));
+                return Err(detail);
+            }
             if Instant::now() >= end {
                 return Err("script execution timed out".into());
             }
@@ -470,6 +495,9 @@ pub fn run(
             })
             .map_err(|e| e.to_string())?;
         let state: Value = serde_json::from_str(&poll_json).map_err(|e| e.to_string())?;
+        if let Some(err_msg) = state["error"].as_str() {
+            return Err(format!("script execution: {err_msg}"));
+        }
         if state["done"].as_bool() == Some(true) {
             let logs_json = context
                 .with(|ctx| -> rquickjs::Result<String> {
@@ -514,13 +542,17 @@ pub fn run(
                 ),
                 Err(e) => (serde_json::json!({"error": e}).to_string(), BodyData::None),
             };
-            context
-                .with(|ctx| -> rquickjs::Result<()> {
-                    let deliver: rquickjs::Function = ctx.globals().get("__deliver")?;
-                    let js_body = body_to_js(&ctx, reply_body)?;
-                    deliver.call::<_, ()>((id, meta_json, js_body))
-                })
-                .map_err(|e| format!("script HTTP callback: {e}"))?;
+            context.with(|ctx| -> Result<(), String> {
+                let deliver: rquickjs::Function = ctx
+                    .globals()
+                    .get("__deliver")
+                    .map_err(|e| format_js_error(&ctx, "script HTTP callback", e))?;
+                let js_body = body_to_js(&ctx, reply_body)
+                    .map_err(|e| format_js_error(&ctx, "script HTTP callback", e))?;
+                deliver
+                    .call::<_, ()>((id, meta_json, js_body))
+                    .map_err(|e| format_js_error(&ctx, "script HTTP callback", e))
+            })?;
         } else {
             let pending_job = runtime.is_job_pending();
             match state["next"].as_u64() {
@@ -537,12 +569,15 @@ pub fn run(
                     }
                 }
             }
-            context
-                .with(|ctx| -> rquickjs::Result<()> {
-                    let timers: rquickjs::Function = ctx.globals().get("__timers")?;
-                    timers.call(())
-                })
-                .map_err(|e| e.to_string())?;
+            context.with(|ctx| -> Result<(), String> {
+                let timers: rquickjs::Function = ctx
+                    .globals()
+                    .get("__timers")
+                    .map_err(|e| format_js_error(&ctx, "script timer", e))?;
+                timers
+                    .call::<_, ()>(())
+                    .map_err(|e| format_js_error(&ctx, "script timer", e))
+            })?;
         }
     }
 }
@@ -561,53 +596,31 @@ pub fn validate(code: &str) -> std::io::Result<()> {
         return Ok(());
     }
     match parse(code) {
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            if bytecode::ensure(code)? {
-                Ok(())
-            } else {
-                Err(e)
+        Ok(()) => Ok(()),
+        // 大脚本在 8 MiB 解析堆内耗尽内存时，QuickJS 除 "out of memory" 外也可能抛出
+        // 空消息或中间解析错误（如 switch 跳转表分配失败）；统一交由 24 MiB 编译堆权威裁定并缓存字节码。
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported || bytecode::is_cacheable(code) => {
+            match bytecode::ensure(code) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(e),
+                Err(compile_err) => Err(compile_err),
             }
         }
-        other => other,
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn format_js_error(ctx: &rquickjs::Ctx<'_>, prefix: &str, err: rquickjs::Error) -> String {
+    let caught = ctx.catch();
+    if caught.is_undefined() || caught.is_null() {
+        format!("{prefix}: {err}")
+    } else {
+        format!("{prefix}: {err}; {caught:?}")
     }
 }
 
 fn parse(code: &str) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    let budget = |what: &str| Error::new(ErrorKind::Unsupported, format!("script exceeds {what}"));
-    let rt = Runtime::new().map_err(Error::other)?;
-    rt.set_memory_limit(PARSE_HEAP_LIMIT);
-    rt.set_max_stack_size(512 * 1024);
-    let ctx = Context::full(&rt).map_err(Error::other)?;
-    ctx.with(|ctx| {
-        unsafe {
-            rquickjs::qjs::JS_UpdateStackTop(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()));
-        }
-        ctx.globals().set("source", code).map_err(Error::other)?;
-        match ctx.eval::<rquickjs::Function, _>("new Function(source)") {
-            Ok(_) => Ok(()),
-            Err(rquickjs::Error::Exception) => {
-                // 内存耗尽时 QuickJS 可能连异常对象都分配不了，取到的是 null。
-                let caught = ctx.catch();
-                let message = caught
-                    .as_exception()
-                    .and_then(|e| e.message())
-                    .unwrap_or_else(|| "out of memory".into());
-                if message.contains("out of memory") || message.contains("stack overflow") {
-                    Err(budget("the 8 MiB script heap"))
-                } else {
-                    Err(Error::new(
-                        ErrorKind::InvalidData,
-                        format!("JavaScript syntax: {message}"),
-                    ))
-                }
-            }
-            Err(e) => Err(Error::new(
-                ErrorKind::InvalidData,
-                format!("JavaScript syntax: {e}"),
-            )),
-        }
-    })
+    bytecode::check_syntax(code, PARSE_HEAP_LIMIT, "the 8 MiB script heap")
 }
 
 fn conversion_error() -> rquickjs::Error {
@@ -679,6 +692,51 @@ fn gzip_bytes<'js>(
     rquickjs::TypedArray::new(ctx, out)
 }
 
+fn inflate_bytes<'js>(
+    ctx: rquickjs::Ctx<'js>,
+    data: rquickjs::TypedArray<'js, u8>,
+    max_body: usize,
+) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
+    use std::io::Read;
+    let bytes = unsafe { data.as_bytes() }.ok_or_else(conversion_error)?;
+    // 同时兼容 zlib 封装与原始 deflate 流（部分脚本传入 raw deflate）。
+    let mut out = Vec::new();
+    let zlib_ok = flate2::read::ZlibDecoder::new(bytes)
+        .take(max_body as u64 + 1)
+        .read_to_end(&mut out)
+        .is_ok();
+    if !zlib_ok {
+        out.clear();
+        flate2::read::DeflateDecoder::new(bytes)
+            .take(max_body as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| conversion_error())?;
+    }
+    if out.len() > max_body {
+        return Err(conversion_error());
+    }
+    rquickjs::TypedArray::new(ctx, out)
+}
+
+fn deflate_bytes<'js>(
+    ctx: rquickjs::Ctx<'js>,
+    data: rquickjs::TypedArray<'js, u8>,
+    max_body: usize,
+) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
+    use std::io::Write;
+    let bytes = unsafe { data.as_bytes() }.ok_or_else(conversion_error)?;
+    if bytes.len() > max_body {
+        return Err(conversion_error());
+    }
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(bytes).map_err(|_| conversion_error())?;
+    let out = enc.finish().map_err(|_| conversion_error())?;
+    if out.len() > max_body {
+        return Err(conversion_error());
+    }
+    rquickjs::TypedArray::new(ctx, out)
+}
+
 fn random_bytes<'js>(
     ctx: rquickjs::Ctx<'js>,
     len: usize,
@@ -729,6 +787,27 @@ fn base64_bytes(data: rquickjs::TypedArray<'_, u8>, max_body: usize) -> rquickjs
         return Err(conversion_error());
     }
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn base64_decode_bytes<'js>(
+    ctx: rquickjs::Ctx<'js>,
+    text: String,
+    max_chars: usize,
+    max_body: usize,
+) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
+    use base64::Engine as _;
+    if text.len() > max_chars {
+        return Err(conversion_error());
+    }
+    let raw: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent);
+    let decoder = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
+    let bytes = decoder.decode(raw).map_err(|_| conversion_error())?;
+    if bytes.len() > max_body {
+        return Err(conversion_error());
+    }
+    rquickjs::TypedArray::new(ctx, bytes)
 }
 
 fn base64_text(text: String, encode: bool, max_chars: usize) -> rquickjs::Result<String> {
@@ -1109,6 +1188,184 @@ mod tests {
         .unwrap();
         assert_eq!(out.body, BodyData::Binary(vec![7, 6, 5]));
         assert!(out.result.get("bodyBytes").is_none());
+    }
+
+    #[test]
+    fn sloppy_mode_top_level_return_and_regexp_static_captures() {
+        // 1. 默认非严格模式：未声明全局赋值、非绑定函数的 this === globalThis、self === globalThis
+        let out = run(
+            r#"
+            implicitGlobal = 42;
+            const unboundThis = (function() { return this === globalThis && this.atob('aGk=') === 'hi'; })();
+            if (!unboundThis || self !== globalThis) throw Error('bad sloppy this/self');
+            if (implicitGlobal !== 42) throw Error('bad implicitGlobal');
+            // RegExp.$1..$9 与静态属性（覆盖 Env().time() 等经典格式函数）
+            let fmt = 'yyyy-MM-dd';
+            if (/(y+)/.test(fmt)) fmt = fmt.replace(RegExp.$1, '2026'.slice(4 - RegExp.$1.length));
+            const m = 'ab-12-cd'.match(/([a-z]+)-(\d+)/);
+            if (!m || RegExp.$1 !== 'ab' || RegExp.$2 !== '12' || RegExp.lastMatch !== 'ab-12' || RegExp.rightContext !== '-cd') {
+                throw Error('bad RegExp statics: ' + RegExp.$1 + ',' + RegExp.$2 + ',' + RegExp.lastMatch + ',' + RegExp.rightContext);
+            }
+            $done({body: fmt});
+            "#,
+            input(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(out.body, BodyData::Text("2026-MM-dd".into()));
+
+        // 2. 脚本自身声明 "use strict" 仍按规范触发严格模式
+        assert!(run(r#""use strict"; undeclaredStrictVar = 1; $done({});"#, input(), |_| unreachable!()).is_err());
+
+        // 3. 顶层 return：校验与执行同时支持
+        let top_ret = r#"
+            const x = 1;
+            if (x === 1) {
+                $done({body: 'early-return'});
+                return;
+            }
+            throw Error('unreachable');
+        "#;
+        validate(top_ret).unwrap();
+        let out = run(top_ret, input(), |_| unreachable!()).unwrap();
+        assert_eq!(out.body, BodyData::Text("early-return".into()));
+    }
+
+    #[test]
+    fn egern_native_esm_ctx_lifecycle_and_http() {
+        let mut i = input();
+        i.kind = "http-response".into();
+        i.request = serde_json::json!({"url": "https://api.example.test/v1", "method": "POST", "headers": {"User-Agent": "TestApp/1.0"}});
+        i.response = serde_json::json!({"status": 200, "headers": {"Content-Type": "application/json"}});
+        i.request_body = BodyData::Text(r#"{"req":1}"#.into());
+        i.response_body = BodyData::Text(r#"{"ok":false}"#.into());
+        let mut env = BTreeMap::new();
+        env.insert("MODE".into(), "clean".into());
+        i.env = Arc::new(env);
+
+        let code = r#"
+            export default async function(ctx) {
+                if (ctx.env.MODE !== 'clean') throw Error('bad ctx.env');
+                if (ctx.request.headers.get('user-agent') !== 'TestApp/1.0') throw Error('bad req header');
+                const reqObj = await ctx.request.json();
+                const resObj = await ctx.response.json();
+                ctx.storage.setJSON('cfg', { req: reqObj.req, ok: resObj.ok });
+                if (ctx.storage.getJSON('cfg').req !== 1) throw Error('bad storage');
+                ctx.notify({ title: 'T', subtitle: 'S', body: 'B' });
+                const gz = ctx.compress.gzip(new TextEncoder().encode('egern'));
+                if (new TextDecoder().decode(ctx.compress.gunzip(gz)) !== 'egern') throw Error('bad compress');
+                const r = await ctx.http.get('https://fixture.test/info', { timeout: 5000, redirect: 'manual' });
+                if (!r.ok || r.status !== 200 || r.headers.get('x-echo') !== 'yes') throw Error('bad ctx.http');
+                const remote = await r.json();
+                ctx.response.headers.set('X-Patched', '1');
+                return {
+                    headers: ctx.response.headers,
+                    body: JSON.stringify({ ok: true, remote: remote.v })
+                };
+            }
+        "#;
+        validate(code).unwrap();
+        let out = run(code, i, |opts| {
+            assert_eq!(opts["auto-redirect"], false);
+            assert_eq!(opts["timeout"], 5.0);
+            assert_eq!(opts["binary-mode"], true);
+            Ok(HostReply::Http(HttpReply {
+                status: 200,
+                headers: BTreeMap::from([("X-Echo".into(), "yes".into())]),
+                body: BodyData::Binary(br#"{"v":7}"#.to_vec()),
+                binary: true,
+            }))
+        })
+        .unwrap();
+        assert_eq!(out.body, BodyData::Text(r#"{"ok":true,"remote":7}"#.into()));
+        assert_eq!(out.result["headers"]["X-Patched"], "1");
+        assert_eq!(out.store_delta.get("cfg"), Some(&Some(r#"{"req":1,"ok":false}"#.into())));
+        assert_eq!(out.notifications.len(), 1);
+        assert_eq!(out.notifications[0]["title"], "T");
+
+        // ctx.respond & ctx.abort & 返回 undefined（放行不中断）
+        let mut req_in = input();
+        req_in.kind = "http-request".into();
+        req_in.response = Value::Null;
+        req_in.response_body = BodyData::None;
+        let respond_out = run(
+            r#"export default async function(ctx) { return ctx.respond({ status: 201, headers: new Headers({'X-A': 'b'}), body: { ok: 1 } }); }"#,
+            req_in,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(respond_out.result["response"]["status"], 201);
+        assert_eq!(respond_out.result["response"]["headers"]["X-A"], "b");
+        assert_eq!(respond_out.response_body, BodyData::Text(r#"{"ok":1}"#.into()));
+
+        let abort_out = run(
+            r#"export default async function(ctx) { return ctx.abort(); }"#,
+            input(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(abort_out.result["abort"], true);
+
+        let pass_out = run(
+            r#"export default async function(ctx) { /* pass through */ }"#,
+            input(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(pass_out.result, serde_json::json!({}));
+
+        // 异步抛错必须立刻暴露真实异常信息
+        let err = run(
+            r#"export default async function(ctx) { throw new Error('boom-esm'); }"#,
+            input(),
+            |_| unreachable!(),
+        )
+        .err()
+        .expect("expected esm error");
+        assert!(err.contains("boom-esm"), "{err}");
+
+        // 仅具名导出的 ES Module（顶层直接调用 $done）
+        let named_esm = r#"export const helper = () => 9; $done({ body: String(helper()) });"#;
+        validate(named_esm).unwrap();
+        let named_out = run(named_esm, input(), |_| unreachable!()).unwrap();
+        assert_eq!(named_out.body, BodyData::Text("9".into()));
+    }
+
+    #[test]
+    fn compat_web_apis_utils_headers_and_safe_console() {
+        let mut i = input();
+        i.request["headers"] = serde_json::json!({"Content-Type": "application/json"});
+        let out = run(
+            r#"
+            if (!('content-type' in $request.headers)) throw Error('missing has trap');
+            if (typeof $network.wifi !== 'object' || $network.wifi.ssid !== null) throw Error('bad $network');
+            if (typeof $environment.params !== 'object') throw Error('bad $environment.params');
+            if (!URL.canParse('https://example.test/a') || URL.canParse('not a url')) throw Error('bad URL.canParse');
+            const uuid = crypto.randomUUID();
+            if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid)) throw Error('bad uuid: ' + uuid);
+            const raw = new TextEncoder().encode('hello-deflate');
+            const inf = $utils.inflate($utils.deflate(raw));
+            if (new TextDecoder().decode(inf) !== 'hello-deflate') throw Error('bad deflate/inflate');
+            const b64 = $utils.base64Encode('oryn');
+            if (new TextDecoder('iso-8859-1').decode($utils.base64Decode(b64)) !== 'oryn') throw Error('bad b64/latin1');
+            // DataView 与 subarray 解码
+            const buf = new Uint8Array([0, 65, 66, 67, 0]);
+            if (new TextDecoder().decode(new DataView(buf.buffer, 1, 3)) !== 'ABC') throw Error('bad DataView decode');
+            // console.log 遇到循环引用与 BigInt 不应崩溃
+            const cyc = {}; cyc.self = cyc;
+            console.log(cyc, 123n, new Error('logged-err'));
+            let micro = false;
+            queueMicrotask(() => {
+                micro = true;
+                $done({ body: String(micro && performance.now() >= 0) });
+            });
+            "#,
+            i,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(out.body, BodyData::Text("true".into()));
+        assert_eq!(out.logs.len(), 1);
     }
 }
 

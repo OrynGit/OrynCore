@@ -309,6 +309,7 @@ impl ScriptHost {
                 let max_redirects = if options["auto-redirect"]
                     .as_bool()
                     .or_else(|| options["redirection"].as_bool())
+                    .or_else(|| options["followRedirect"].as_bool())
                     == Some(false)
                 {
                     0
@@ -421,7 +422,7 @@ impl ScriptHost {
                 "script aborted HTTP request",
             ));
         }
-        let local = result.get("response").is_some();
+        let local = result.get("response").is_some_and(Value::is_object);
         let returned_body = if local {
             output.response_body
         } else {

@@ -624,7 +624,15 @@ impl EngineCtx {
                                 plan.request.extend(p.request);
                                 plan.response.extend(p.response);
                                 plan.scripts.extend(p.scripts.into_iter().map(|mut s| {
-                                    s.env = Arc::clone(&env);
+                                    if s.env.is_empty() {
+                                        s.env = Arc::clone(&env);
+                                    } else if !spec.env.is_empty() {
+                                        let mut merged = (*s.env).clone();
+                                        for (k, v) in &spec.env {
+                                            merged.insert(k.clone(), v.clone());
+                                        }
+                                        s.env = Arc::new(merged);
+                                    }
                                     s
                                 }));
                                 module_compile_warnings.extend(p.warnings.iter().cloned());

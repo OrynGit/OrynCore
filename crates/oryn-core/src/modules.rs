@@ -81,7 +81,11 @@ fn ir_bytes(ir: &oryn_module::ModuleIR) -> usize {
             .sum::<usize>()
         + ir.scripts
             .iter()
-            .map(|s| s.text.len() + s.source.name.len())
+            .map(|s| {
+                s.text.len()
+                    + s.source.name.len()
+                    + s.env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+            })
             .sum::<usize>()
         + slice_len(&ir.mitm)
         + ir.raw_sections
