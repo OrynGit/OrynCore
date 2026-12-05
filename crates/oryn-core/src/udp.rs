@@ -358,21 +358,33 @@ async fn run_session_io(
     let mitm_quic_block = ctx.block_quic() != "never"
         && state.config.mitm.enabled
         && state.config.mitm.auto_quic_block
-        && destination.port() == 443;
-    if !fake_ip
-        && (sniff::quic_applies(&state.config.sniffer, &flow)
-            || global_quic_block
-            || mitm_quic_block)
-    {
+        && state.config.mitm.has_port(destination.port());
+    let sniffer_quic = !fake_ip && sniff::quic_applies(&state.config.sniffer, &flow);
+    if !fake_ip && (sniffer_quic || global_quic_block || mitm_quic_block) {
         let mut probe = QuicProbe::new();
         let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(payload)) => {
-                    if let Some(result) = probe.push(&state.config.sniffer, payload) {
-                        if let Some(s) = result {
-                            flow.set_domain(s.domain, DomainSource::Sniffed);
-                            override_destination = s.override_destination;
+                    if let Some(result) = probe.push_any(payload) {
+                        if let Some(domain) = result {
+                            if sniffer_quic {
+                                if let Some(s) =
+                                    sniff::accept_quic(&state.config.sniffer, domain.clone())
+                                {
+                                    flow.set_domain(s.domain, DomainSource::Sniffed);
+                                    override_destination = s.override_destination;
+                                } else if mitm_quic_block
+                                    && state.config.mitm.matches(&domain, destination.port())
+                                {
+                                    // `sniffer.skip_domain` 不应绕过 MITM 自动阻断 QUIC。
+                                    flow.set_domain(domain, DomainSource::Sniffed);
+                                }
+                            } else if mitm_quic_block
+                                && state.config.mitm.matches(&domain, destination.port())
+                            {
+                                flow.set_domain(domain, DomainSource::Sniffed);
+                            }
                         }
                         break;
                     }
@@ -546,11 +558,9 @@ async fn run_session_io(
     drop(conn); // SessionQueue 退账并按 generation 移除会话。
 }
 
-/// QUIC v1 / v2 的长包头（Initial 等）。
+/// QUIC 握手首包（IETF v1 / v2 / draft-29..34 或常见 gQUIC）。
 fn is_quic_initial(d: &[u8]) -> bool {
-    d.len() >= 5
-        && d[0] & 0xc0 == 0xc0
-        && matches!(&d[1..5], [0, 0, 0, 1] | [0x6b, 0x33, 0x43, 0xcf])
+    oryn_sniff::is_quic_initial(d)
 }
 
 #[cfg(test)]

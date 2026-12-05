@@ -250,7 +250,11 @@ fn trim_cache(dir: &Path, keep: &Path) -> Result<(), String> {
             break;
         }
         if path != keep {
-            std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
             total = total.saturating_sub(n);
         }
     }
@@ -259,15 +263,31 @@ fn trim_cache(dir: &Path, keep: &Path) -> Result<(), String> {
 
 /// 仅当前 prepare→apply 拥有；不进入 RuntimeConfig，也不跨线程缓存。
 pub(crate) struct PreparedConfig {
-    config: RuntimeConfig,
-    plans: Vec<(usize, oryn_http_inspect::Plan)>,
+    pub(crate) config: RuntimeConfig,
+    pub(crate) plans: Vec<(usize, oryn_http_inspect::Plan)>,
+    /// 在线准备时有远程模块或其依赖资源下载失败：保存离线禁用前的轻量模块规格，供有界退避重试。
+    pub(crate) retry_modules: Option<Vec<oryn_config::ModuleSpec>>,
     /// 离线准备时有远程资源过期或尚无缓存，需要联网补一次。
-    deferred: bool,
+    pub(crate) deferred: bool,
 }
-impl PreparedConfig {
-    pub(crate) fn into_parts(self) -> (RuntimeConfig, Vec<(usize, oryn_http_inspect::Plan)>) {
-        (self.config, self.plans)
-    }
+
+/// 单个模块内并发拉取外部资源的最大路数（控制移动扩展并发连接与内存峰值）。
+const MAX_CONCURRENT_RESOURCE_FETCHES: usize = 4;
+/// 远程模块或依赖资源短暂下载失败时的退避重试间隔（秒），最多 3 次。
+const MODULE_RETRY_BACKOFF_SECS: [u64; 3] = [15, 45, 120];
+
+fn lightweight_retry_specs(modules: &[oryn_config::ModuleSpec]) -> Vec<oryn_config::ModuleSpec> {
+    modules
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            if copy.url.is_some() {
+                copy.inline = None;
+                copy.resources = Default::default();
+            }
+            copy
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -311,14 +331,20 @@ pub(crate) fn refresh_deferred(ctx: &Rc<EngineCtx>, modules: Vec<oryn_config::Mo
         if Rc::ptr_eq(&state, &c.state()) {
             c.apply_prepared(prepared);
         } else {
-            let (ready_cfg, plans) = prepared.into_parts();
+            let PreparedConfig {
+                config: ready_cfg,
+                plans,
+                retry_modules,
+                deferred,
+            } = prepared;
             let mut merged = c.state().base_config.clone();
             merged.modules = ready_cfg.modules;
             merged.warnings.extend(ready_cfg.warnings);
             c.apply_prepared_partial(PreparedConfig {
                 config: merged,
                 plans,
-                deferred: false,
+                retry_modules,
+                deferred,
             });
         }
         log::info!("modules refreshed after startup");
@@ -349,6 +375,8 @@ async fn prepare_inner_with(
     mode: &Fetch,
 ) -> PreparedConfig {
     let mut plans = Vec::new();
+    let retry_specs = (!mode.offline).then(|| lightweight_retry_specs(&config.modules));
+    let mut needs_retry = false;
     #[cfg(test)]
     let _lifecycle_probe = crate::reload_lifecycle_tests::PrepareProbe::new(&config);
     let limits = ctx.resource_limits();
@@ -373,9 +401,42 @@ async fn prepare_inner_with(
         let result =
             load_candidate(ctx, &mut candidate, mode, max_resources, inspect_limits).await;
         match result {
-            Ok(plan) => {
+            Ok((plan, missing_resources)) => {
                 // Extension 保持原瞬时生命周期，save_validated 再验证前先释放。
-                let plan = if retain { Some(plan) } else { drop(plan); None };
+                let mut plan = if retain { Some(plan) } else { drop(plan); None };
+                if missing_resources > 0 && !mode.offline {
+                    needs_retry = true;
+                    // 若本次更新有部分外部脚本/资源下载失败，优先保留本地已有的更完整已验证快照，
+                    // 且绝不把缺资源的残缺版本写入 `.validated` 缓存污染后续启动。
+                    let mut fallback = spec.clone();
+                    let restored_complete = snapshots.as_ref().is_some_and(|dir| {
+                        spec.url.is_some()
+                            && restore_validated_with(dir, &mut fallback, max_resources, inspect_limits)
+                                .is_ok()
+                            && fallback.resources.len() > candidate.resources.len()
+                    });
+                    if restored_complete {
+                        candidate = fallback;
+                        plan = None;
+                        config.warnings.push(format!(
+                            "module {}: {missing_resources} resource(s) unavailable; previous complete module retained (retry scheduled)",
+                            spec.url.as_deref().unwrap_or("inline")
+                        ));
+                    } else if let Some(old) = previous.config.modules.iter().find(|old| {
+                        old.url.is_some()
+                            && snapshot_key(old) == snapshot_key(spec)
+                            && old.resources.len() > candidate.resources.len()
+                            && validate_with(old, max_resources, inspect_limits).is_ok()
+                    }) {
+                        candidate.inline = old.inline.clone();
+                        candidate.resources = old.resources.clone();
+                        plan = None;
+                        config.warnings.push(format!(
+                            "module {}: {missing_resources} resource(s) unavailable; previous complete module retained (retry scheduled)",
+                            spec.url.as_deref().unwrap_or("inline")
+                        ));
+                    }
+                }
                 let delta = incremental_module_size(&candidate, &shared_resources);
                 if total + delta > max_resources {
                     spec.enabled = false;
@@ -387,8 +448,8 @@ async fn prepare_inner_with(
                     ));
                     continue;
                 }
-                // 离线启动读的就是缓存，没有新内容可存
-                if spec.url.is_some() && !mode.offline {
+                // 离线启动读的就是缓存，且缺资源的不完整构建不写入 `.validated` 缓存。
+                if spec.url.is_some() && !mode.offline && missing_resources == 0 {
                     if let Some(dir) = &snapshots {
                         if let Err(e) =
                             save_validated_with(dir, &candidate, max_resources, inspect_limits)
@@ -403,6 +464,9 @@ async fn prepare_inner_with(
                 }
             }
             Err(e) => {
+                if e != DEFERRED && spec.url.is_some() && !mode.offline {
+                    needs_retry = true;
+                }
                 let restored = snapshots.as_ref().is_some_and(|dir| {
                     spec.url.is_some()
                         && restore_validated_with(dir, spec, max_resources, inspect_limits).is_ok()
@@ -452,7 +516,12 @@ async fn prepare_inner_with(
             spec.inline = None;
         }
     }
-    PreparedConfig { config, plans, deferred: mode.deferred.get() }
+    PreparedConfig {
+        config,
+        plans,
+        retry_modules: if needs_retry { retry_specs } else { None },
+        deferred: mode.deferred.get(),
+    }
 }
 async fn load_candidate(
     ctx: &Rc<EngineCtx>,
@@ -460,7 +529,7 @@ async fn load_candidate(
     mode: &Fetch,
     max_resources: usize,
     inspect_limits: oryn_http_inspect::InspectLimits,
-) -> Result<oryn_http_inspect::Plan, String> {
+) -> Result<(oryn_http_inspect::Plan, usize), String> {
     if let Some(source) = &spec.url {
         let bytes = resource(ctx, source, spec.update_interval, MAX_MODULE_BYTES, mode).await?;
         let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
@@ -491,45 +560,117 @@ async fn load_candidate(
     let ir = spec.inline.as_ref().ok_or("module source unavailable")?;
     let refs = resource_references(ir);
     spec.resources = Default::default();
+    let mut resolved_refs = Vec::with_capacity(refs.len());
+    let source_base = spec.url.as_deref().unwrap_or("");
     for path in refs {
-        let source = spec.url.as_deref().unwrap_or("");
         let url = if path.starts_with("https://") {
             path.clone()
-        } else if source.starts_with("https://") {
-            url::Url::parse(source)
+        } else if source_base.starts_with("https://") {
+            url::Url::parse(source_base)
                 .and_then(|u| u.join(&path))
                 .map_err(|e| e.to_string())?
                 .to_string()
         } else {
-            Path::new(source)
+            Path::new(source_base)
                 .parent()
                 .unwrap_or(Path::new(""))
                 .join(&path)
                 .to_string_lossy()
                 .into_owned()
         };
-        // 单个资源取不到只让引用它的那一行在编译时被跳过（带告警），模块其余部分照常生效。
-        let data = match resource(ctx, &url, spec.update_interval, MAX_MODULE_BYTES, mode).await {
-            Ok(data) => data,
-            // 离线时缺资源：整个模块改用已验证快照，而不是带缺口启用
-            Err(e) if e == DEFERRED => return Err(e),
-            Err(e) => {
-                log::warn!(
-                    "module {}: resource {path} unavailable: {e}",
-                    spec.url.as_deref().unwrap_or("inline")
-                );
-                continue;
-            }
+        resolved_refs.push((path, url));
+    }
+    let mut missing_resources = 0usize;
+    if !mode.offline && resolved_refs.len() > 1 {
+        let data_dir = ctx.data_dir().map(Path::to_path_buf);
+        let routing = ctx.state().routing.clone();
+        let dns = ctx.dns.clone();
+        let interval = spec.update_interval;
+        let mut iter = resolved_refs.into_iter();
+        let mut set = tokio::task::JoinSet::new();
+        let spawn_one = |set: &mut tokio::task::JoinSet<_>, path: String, url: String| {
+            let data_dir = data_dir.clone();
+            let routing = routing.clone();
+            let dns = dns.clone();
+            set.spawn(async move {
+                let (res, _) = fetch_resource_with(
+                    data_dir,
+                    routing,
+                    dns,
+                    url,
+                    interval,
+                    MAX_MODULE_BYTES,
+                    false,
+                )
+                .await;
+                (path, res)
+            });
         };
-        std::sync::Arc::make_mut(&mut spec.resources).insert(path, data.into());
-        if module_size(spec) > max_resources {
-            return Err(format!(
-                "module resource total exceeds {} MiB",
-                max_resources / (1024 * 1024)
-            ));
+        for _ in 0..MAX_CONCURRENT_RESOURCE_FETCHES {
+            if let Some((path, url)) = iter.next() {
+                spawn_one(&mut set, path, url);
+            }
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Some((path, url)) = iter.next() {
+                spawn_one(&mut set, path, url);
+            }
+            let (path, res) = match joined {
+                Ok(pair) => pair,
+                Err(e) => {
+                    missing_resources += 1;
+                    log::warn!("module {}: resource task failed: {e}", spec.url.as_deref().unwrap_or("inline"));
+                    continue;
+                }
+            };
+            match res {
+                Ok(data) => {
+                    std::sync::Arc::make_mut(&mut spec.resources).insert(path, data.into());
+                    if module_size(spec) > max_resources {
+                        set.abort_all();
+                        return Err(format!(
+                            "module resource total exceeds {} MiB",
+                            max_resources / (1024 * 1024)
+                        ));
+                    }
+                }
+                Err(e) => {
+                    missing_resources += 1;
+                    log::warn!(
+                        "module {}: resource {path} unavailable: {e}",
+                        spec.url.as_deref().unwrap_or("inline")
+                    );
+                }
+            }
+        }
+    } else {
+        for (path, url) in resolved_refs {
+            // 单个资源取不到只让引用它的那一行在编译时被跳过（带告警），模块其余部分照常生效。
+            let data = match resource(ctx, &url, spec.update_interval, MAX_MODULE_BYTES, mode).await
+            {
+                Ok(data) => data,
+                // 离线时缺资源：整个模块改用已验证快照，而不是带缺口启用
+                Err(e) if e == DEFERRED => return Err(e),
+                Err(e) => {
+                    missing_resources += 1;
+                    log::warn!(
+                        "module {}: resource {path} unavailable: {e}",
+                        spec.url.as_deref().unwrap_or("inline")
+                    );
+                    continue;
+                }
+            };
+            std::sync::Arc::make_mut(&mut spec.resources).insert(path, data.into());
+            if module_size(spec) > max_resources {
+                return Err(format!(
+                    "module resource total exceeds {} MiB",
+                    max_resources / (1024 * 1024)
+                ));
+            }
         }
     }
-    validate_with(spec, max_resources, inspect_limits)
+    let plan = validate_with(spec, max_resources, inspect_limits)?;
+    Ok((plan, missing_resources))
 }
 /// `key=` 之后的值：以 `"` 或 `'` 开头时取到配对引号（可含逗号），否则取到逗号或空白。
 fn option_value<'a>(s: &'a str, key: &str) -> Option<&'a str> {
@@ -612,30 +753,65 @@ async fn resource(
     max: usize,
     mode: &Fetch,
 ) -> Result<Vec<u8>, String> {
-    let dir = ctx
-        .data_dir()
-        .ok_or("module cache directory unavailable")?
-        .join("modules");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let data_dir = ctx.data_dir().map(Path::to_path_buf);
+    let routing = ctx.state().routing.clone();
+    let dns = ctx.dns.clone();
+    let (res, deferred) = fetch_resource_with(
+        data_dir,
+        routing,
+        dns,
+        source.to_owned(),
+        interval,
+        max,
+        mode.offline,
+    )
+    .await;
+    if deferred {
+        mode.deferred.set(true);
+    }
+    res
+}
+
+async fn fetch_resource_with(
+    data_dir: Option<std::path::PathBuf>,
+    routing: Arc<oryn_dns::Routing>,
+    dns: Arc<oryn_dns::DnsEngine>,
+    source: String,
+    interval: u64,
+    max: usize,
+    offline: bool,
+) -> (Result<Vec<u8>, String>, bool) {
+    let Some(base_dir) = data_dir else {
+        return (Err("module cache directory unavailable".into()), false);
+    };
+    let dir = base_dir.join("modules");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return (Err(e.to_string()), false);
+    }
     let remote = source.starts_with("https://");
     #[cfg(test)]
-    let remote = remote || crate::reload_lifecycle_tests::local_resource(source);
+    let remote = remote || crate::reload_lifecycle_tests::local_resource(&source);
     if !remote {
         if source.contains("://") {
-            return Err("module resources require HTTPS".into());
+            return (Err("module resources require HTTPS".into()), false);
         }
-        let root = dir.canonicalize().map_err(|e| e.to_string())?;
-        let p = root
-            .join(source)
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
+        let root = match dir.canonicalize() {
+            Ok(p) => p,
+            Err(e) => return (Err(e.to_string()), false),
+        };
+        let p = match root.join(&source).canonicalize() {
+            Ok(p) => p,
+            Err(e) => return (Err(e.to_string()), false),
+        };
         if !p.starts_with(root) {
-            return Err("module file escapes resource directory".into());
+            return (Err("module file escapes resource directory".into()), false);
         }
-        return read_bounded(&p, max);
+        return (read_bounded(&p, max), false);
     }
     let dir = dir.join(".downloads");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return (Err(e.to_string()), false);
+    }
     let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
     let file = dir.join(digest);
     let cached = read_bounded(&file, max).ok();
@@ -646,43 +822,44 @@ async fn resource(
         .is_some_and(|d| d.as_secs() < interval);
     if fresh {
         if let Some(data) = cached {
-            return Ok(data);
+            return (Ok(data), false);
         }
     }
-    if mode.offline {
-        mode.deferred.set(true);
-        return cached.ok_or_else(|| DEFERRED.into());
+    if offline {
+        return (cached.ok_or_else(|| DEFERRED.into()), true);
     }
-    let _ = url::Url::parse(source).map_err(|e| e.to_string())?;
-    let state = ctx.state();
-    let connector = ModuleConnector {
-        routing: state.routing.clone(),
-        dns: ctx.dns.clone(),
-    };
+    if let Err(e) = url::Url::parse(&source) {
+        return (Err(e.to_string()), false);
+    }
+    let connector = ModuleConnector { routing, dns };
     let options = Options {
         max_body: max,
-        timeout: Duration::from_secs(15),
+        timeout: Duration::from_secs(20),
         max_redirects: 8,
         ..Default::default()
     };
     let request = Request {
         method: "GET",
-        url: source,
+        url: &source,
         headers: &[("User-Agent", MODULE_USER_AGENT)],
         body: &[],
     };
-    match fetch(&connector, request, &options).await {
+    let out = match fetch(&connector, request, &options).await {
         Ok(r) if r.is_success() => {
             let tmp = file.with_extension("tmp");
-            std::fs::write(&tmp, &r.body)
-                .and_then(|_| std::fs::rename(tmp, &file))
-                .map_err(|e| e.to_string())?;
-            trim_cache(&dir, &file)?;
-            Ok(r.body)
+            if let Err(e) = std::fs::write(&tmp, &r.body).and_then(|_| std::fs::rename(tmp, &file))
+            {
+                Err(e.to_string())
+            } else if let Err(e) = trim_cache(&dir, &file) {
+                Err(e)
+            } else {
+                Ok(r.body)
+            }
         }
         Ok(r) => cached.ok_or_else(|| format!("resource HTTP status {}", r.status)),
         Err(e) => cached.ok_or_else(|| e.to_string()),
-    }
+    };
+    (out, false)
 }
 
 /// 模块与依赖资源下载连接器：每一跳（含 GitHub Releases 等跨主机重定向）按当前规则路由，
@@ -757,7 +934,34 @@ fn read_bounded(p: &Path, max: usize) -> Result<Vec<u8>, String> {
 }
 
 /// 定时更新使用 Weak 引用；旧 flow 仍持有配置时，由执行路径检查代际。
+/// 若上次在线拉取有远程模块或依赖资源失败，优先按退避窗口（15s / 45s / 120s，最多 3 次）自动重试。
 pub fn schedule(ctx: &Rc<EngineCtx>, state: &Rc<crate::context::RuntimeState>) {
+    let attempt = ctx.module_retry_attempt.get() as usize;
+    if attempt < MODULE_RETRY_BACKOFF_SECS.len() {
+        if let Some(retry_specs) = ctx.module_retry_specs.borrow().clone() {
+            let delay = MODULE_RETRY_BACKOFF_SECS[attempt];
+            let weak = Rc::downgrade(ctx);
+            let state_weak = Rc::downgrade(state);
+            state.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let (Some(ctx), Some(state)) = (weak.upgrade(), state_weak.upgrade()) else {
+                    return;
+                };
+                if !Rc::ptr_eq(&state, &ctx.state()) {
+                    return;
+                }
+                ctx.module_retry_attempt
+                    .set(ctx.module_retry_attempt.get().saturating_add(1));
+                log::info!(
+                    "retrying failed/incomplete module download (attempt {}/{})",
+                    ctx.module_retry_attempt.get(),
+                    MODULE_RETRY_BACKOFF_SECS.len()
+                );
+                refresh_deferred(&ctx, retry_specs);
+            });
+            return;
+        }
+    }
     let Some(interval) = state
         .config
         .modules
@@ -808,14 +1012,20 @@ pub(crate) fn refresh(ctx: &Rc<EngineCtx>, state: Rc<crate::context::RuntimeStat
         if Rc::ptr_eq(&state, &c.state()) {
             c.apply_prepared(prepared);
         } else {
-            let (ready_cfg, plans) = prepared.into_parts();
+            let PreparedConfig {
+                config: ready_cfg,
+                plans,
+                retry_modules,
+                deferred,
+            } = prepared;
             let mut merged = c.state().base_config.clone();
             merged.modules = ready_cfg.modules;
             merged.warnings.extend(ready_cfg.warnings);
             c.apply_prepared_partial(PreparedConfig {
                 config: merged,
                 plans,
-                deferred: false,
+                retry_modules,
+                deferred,
             });
         }
     }));
@@ -960,5 +1170,83 @@ mod tests {
         // Surge 6 CORE_VERSION>=6008000 / 6012000 需求应放行
         let surge6 = oryn_module::parse("#!requirement = CORE_VERSION>=6012000\n", Some(ModuleFormat::Surge)).unwrap();
         assert_eq!(allowed(&surge6, "17.0").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn partial_resource_failure_preserves_complete_cache_and_marks_retry() {
+        let _lock = crate::udp::performance_survey::STACK_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("oryn-module-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let validated_dir = dir.join("modules/.validated");
+        std::fs::create_dir_all(&validated_dir).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+                let mut config = oryn_config::parse_config(
+                    "rules: ['MATCH,REJECT']\nmodules:\n  - url: https://127.0.0.1:1/mod.sgmodule\n",
+                )
+                .unwrap();
+                let mut complete = config.modules[0].clone();
+                complete.inline = Some(Arc::new(
+                    oryn_module::parse(
+                        "[Script]\ns1 = type=http-response, pattern=^https://a\\.test/, script-path=https://127.0.0.1:1/a.js, requires-body=1\n\
+                         s2 = type=http-response, pattern=^https://b\\.test/, script-path=https://127.0.0.1:1/b.js, requires-body=1\n",
+                        Some(ModuleFormat::Surge),
+                    )
+                    .unwrap(),
+                ));
+                {
+                    let res = Arc::make_mut(&mut complete.resources);
+                    res.insert("https://127.0.0.1:1/a.js".into(), b"$done({});".as_slice().into());
+                    res.insert("https://127.0.0.1:1/b.js".into(), b"$done({});".as_slice().into());
+                }
+                save_validated(&validated_dir, &complete).unwrap();
+
+                // 把模块正文和其中一个资源写入新鲜下载缓存，但第二个资源故意缺失（走 REJECT 立即失败）
+                let dl = dir.join("modules/.downloads");
+                std::fs::create_dir_all(&dl).unwrap();
+                let write_dl = |url: &str, body: &[u8]| {
+                    let digest = format!("{:x}", Sha256::digest(url.as_bytes()));
+                    std::fs::write(dl.join(digest), body).unwrap();
+                };
+                write_dl(
+                    "https://127.0.0.1:1/mod.sgmodule",
+                    b"[Script]\ns1 = type=http-response, pattern=^https://a\\.test/, script-path=https://127.0.0.1:1/a.js, requires-body=1\n\
+                      s2 = type=http-response, pattern=^https://b\\.test/, script-path=https://127.0.0.1:1/b.js, requires-body=1\n",
+                );
+                write_dl("https://127.0.0.1:1/a.js", b"$done({});");
+
+                let opts = crate::options::EngineOptions {
+                    data_dir: Some(dir.clone()),
+                    ..Default::default()
+                };
+                config.dns.public_ip_url = None;
+                config.geoip.auto_update = false;
+                config.geoip.asn_url = None;
+                let ctx = EngineCtx::new(
+                    oryn_netstack::LwipStack::new(1500).unwrap(),
+                    config.clone(),
+                    opts,
+                    Arc::new(crate::stats::Stats::default()),
+                );
+
+                let prepared = prepare_for_apply(&ctx, config).await;
+                assert!(
+                    prepared.retry_modules.is_some(),
+                    "missing resource must schedule bounded retry"
+                );
+                // 之前完整的 2 个资源版本必须被保留，不被缺资源的 1 资源残缺构建覆盖
+                assert_eq!(prepared.config.modules[0].resources.len(), 2);
+                let mut restored = prepared.config.modules[0].clone();
+                restored.inline = None;
+                restored.resources = Default::default();
+                restore_validated(&validated_dir, &mut restored).unwrap();
+                assert_eq!(restored.resources.len(), 2);
+            }));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -39,7 +39,7 @@ pub struct ConnInfo {
     pub network: Network,
     pub source: SocketAddr,
     pub destination: SocketAddr,
-    pub domain: Option<String>,
+    pub domain: RefCell<Option<String>>,
     pub domain_source: &'static str,
     pub rule: String,
     /// 策略链路，最后一项为实际出站。
@@ -144,6 +144,14 @@ impl ConnGuard {
         self.info.modified.set(true);
     }
 
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
+    pub fn set_domain_if_none(&self, domain: &str) {
+        let mut slot = self.info.domain.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(domain.to_owned());
+        }
+    }
+
     /// 连接被要求结束时完成；中继、连接与 UDP 循环据此提前退出。
     pub fn cancelled(&self) -> impl std::future::Future<Output = ()> {
         let mut rx = self.info.cancel.subscribe();
@@ -195,7 +203,7 @@ impl ConnRegistry {
             network: ctx.network,
             source: ctx.source,
             destination: ctx.destination,
-            domain: ctx.domain.clone(),
+            domain: RefCell::new(ctx.domain.clone()),
             domain_source: ctx.domain_source.as_str(),
             rule,
             chain: RefCell::new(chain),
@@ -245,6 +253,19 @@ impl ConnRegistry {
             .count()
     }
 
+    /// 要求结束满足条件的活动连接，返回数量。
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
+    pub fn close_matching<F>(&self, mut pred: F) -> usize
+    where
+        F: FnMut(&ConnInfo) -> bool,
+    {
+        let map = self.map.borrow();
+        map.values()
+            .filter(|c| pred(c))
+            .filter(|c| !c.cancel.send_replace(true))
+            .count()
+    }
+
     /// 登记后立即以失败状态结束的连接（被阻止或拒绝），只进入历史。
     pub fn record_failed(
         self: &Rc<Self>,
@@ -290,7 +311,7 @@ fn view(c: &ConnInfo) -> ConnView {
         network: c.network.as_str(),
         source: c.source.to_string(),
         destination: c.destination.to_string(),
-        domain: c.domain.clone(),
+        domain: c.domain.borrow().clone(),
         domain_source: c.domain_source,
         rule: c.rule.clone(),
         outbound: c.chain.borrow().last().cloned().unwrap_or_default(),
@@ -400,5 +421,39 @@ mod tests {
         assert_eq!(all[0].state, "failed");
         assert_eq!(all[0].protocol, "quic");
         assert!(registry.snapshot(10, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_matching_and_domain_update_evict_only_stale_mitm_passthrough() {
+        let registry = Rc::new(ConnRegistry::default());
+        let mut f_mitm = flow(1);
+        f_mitm.set_domain("api.example.test".into(), oryn_router::DomainSource::FakeIp);
+        let mut f_other = flow(2);
+        f_other.set_domain("keep.example.test".into(), oryn_router::DomainSource::FakeIp);
+        let f_sni = flow(3); // HTTPDNS 纯 IP，靠 TLS SNI 补齐域名
+
+        let mitm_conn = registry.register(&f_mitm, vec!["DIRECT".into()], "MATCH".into());
+        let other_conn = registry.register(&f_other, vec!["DIRECT".into()], "MATCH".into());
+        let sni_conn = registry.register(&f_sni, vec!["DIRECT".into()], "MATCH".into());
+        sni_conn.set_domain_if_none("api.example.test");
+
+        let (c1, c2, c3) = (mitm_conn.cancelled(), other_conn.cancelled(), sni_conn.cancelled());
+        tokio::pin!(c1, c2, c3);
+
+        let closed = registry.close_matching(|c| {
+            !c.modified.get() && c.domain.borrow().as_deref() == Some("api.example.test")
+        });
+        assert_eq!(closed, 2);
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut c1)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut c3)
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut c2)
+                .await
+                .is_err()
+        );
     }
 }

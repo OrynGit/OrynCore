@@ -203,10 +203,23 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                 || force_http);
         if inspect && first.is_empty() {
             let mut buf = [0u8; 4096];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await
-            {
-                first.extend_from_slice(&buf[..n]);
+            // 已知命中 MITM 的主机多等一会儿，避免预建连接或冷启动慢发 ClientHello 在 500ms 后
+            // 静默退化为原始 TCP 直通；未确认域名但处于 MITM 端口的连接等待 1.5s 读取 SNI。
+            let wait = if mitm {
+                Duration::from_secs(5)
+            } else if state.config.mitm.has_port(destination.port()) {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_millis(500)
+            };
+            match tokio::time::timeout(wait, stream.read(&mut buf)).await {
+                Ok(Ok(0)) => {
+                    // 客户端未发送任何字节即关闭，不必再拨上游。
+                    return;
+                }
+                Ok(Ok(n)) => first.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => return,
+                Err(_) => {}
             }
         }
         if inspect && first.first() == Some(&22) {
@@ -228,6 +241,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                                 .config
                                 .mitm
                                 .matches_with_force_http(&host, destination.port(), sni_force_http);
+                        conn.set_domain_if_none(&host);
                         tls_host = Some(host);
                         break;
                     }
@@ -324,7 +338,13 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                 if let Some(config) = mitm_config {
                     let timeout_ctx = ctx.clone();
                     let timeout_host = host.clone();
-                    phase.on_timeout(move || timeout_ctx.bypass_mitm(&timeout_host, destination.port()));
+                    phase.on_timeout(move || {
+                        timeout_ctx.record_mitm_handshake_failure(
+                            &timeout_host,
+                            destination.port(),
+                            false,
+                        );
+                    });
                     let handshake = tokio::time::timeout(
                         Duration::from_secs(10),
                         tokio_rustls::TlsAcceptor::from(config).accept(io),
@@ -333,6 +353,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                     phase.clear_timeout();
                     let failure = match handshake {
                         Ok(Ok(tls)) => {
+                            ctx.record_mitm_handshake_success(&host, destination.port());
                             let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                             phase.complete();
                             return inspector.serve(tls, h2).await;
@@ -340,13 +361,22 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                         Ok(Err(e)) => e,
                         Err(_) => io::Error::new(io::ErrorKind::TimedOut, "MITM TLS handshake timeout"),
                     };
-                    // ServerHello 已发出，这条连接无法再直通；之后到该主机的连接直通（与 Surge 一致，
-                    // 证书固定的 App 重试即可恢复）。
-                    ctx.bypass_mitm(&host, destination.port());
-                    Err(io::Error::new(
-                        failure.kind(),
-                        format!("{failure}; {host} passes through without MITM for 10 minutes"),
-                    ))
+                    let cert_rejected = is_mitm_cert_rejection(&failure);
+                    let bypassed = ctx.record_mitm_handshake_failure(
+                        &host,
+                        destination.port(),
+                        cert_rejected,
+                    );
+                    if bypassed {
+                        // 客户端拒绝证书或连续多次握手失败：之后 10 分钟内对该主机直通，
+                        // 使证书固定的 App 重试即可恢复。
+                        Err(io::Error::new(
+                            failure.kind(),
+                            format!("{failure}; {host} passes through without MITM for 10 minutes"),
+                        ))
+                    } else {
+                        Err(failure)
+                    }
                 } else {
                     phase.complete();
                     inspector.serve(io, false).await
@@ -501,4 +531,101 @@ async fn synthetic_endpoint(
         conn.set_error(&end.reason);
     }
     debug!("TCP #{id} {source} → {destination} (synthetic) ended: {}", end.reason);
+}
+
+/// 区分客户端显式拒绝 MITM 证书（证书固定 / CA 未信任）与普通连接取消（EOF / RST / 超时）。
+#[cfg(feature = "inspection")]
+fn is_mitm_cert_rejection(err: &io::Error) -> bool {
+    let Some(tls_err) = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    else {
+        return false;
+    };
+    matches!(
+        tls_err,
+        rustls::Error::AlertReceived(
+            rustls::AlertDescription::BadCertificate
+                | rustls::AlertDescription::UnknownCA
+                | rustls::AlertDescription::CertificateUnknown
+                | rustls::AlertDescription::UnsupportedCertificate
+                | rustls::AlertDescription::CertificateRevoked
+                | rustls::AlertDescription::CertificateExpired
+                | rustls::AlertDescription::AccessDenied
+                | rustls::AlertDescription::BadCertificateStatusResponse
+                | rustls::AlertDescription::InternalError
+        )
+    )
+}
+
+#[cfg(all(test, feature = "inspection"))]
+mod mitm_bypass_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cert_rejection_alert_is_detected_while_eof_is_not() {
+        let mut ca = oryn_mitm::CertificateAuthority::generate("Untrusted Test CA").unwrap();
+        let server_cfg = ca.server_config("pin.example.test", true).unwrap();
+
+        // 1. 客户端校验系统信任链拒绝自签 CA → 发出 UnknownCA / BadCertificate 告警。
+        let (client_io, server_io) = tokio::io::duplex(16384);
+        let server = tokio::spawn(async move {
+            tokio_rustls::TlsAcceptor::from(server_cfg.clone())
+                .accept(server_io)
+                .await
+        });
+        let client_res = oryn_tls::connect(client_io, "pin.example.test", &[b"h2"], false).await;
+        assert!(client_res.is_err(), "untrusted CA should fail client verify");
+        let server_err = server.await.unwrap().unwrap_err();
+        assert!(
+            is_mitm_cert_rejection(&server_err),
+            "expected TLS certificate rejection alert, got: {server_err:?}"
+        );
+
+        // 2. 客户端在握手完成前主动断开（Happy Eyeballs / 预建连接取消）→ EOF，不判为证书拒绝。
+        let server_cfg2 = ca.server_config("race.example.test", true).unwrap();
+        let (client_io2, server_io2) = tokio::io::duplex(16384);
+        let server2 = tokio::spawn(async move {
+            tokio_rustls::TlsAcceptor::from(server_cfg2)
+                .accept(server_io2)
+                .await
+        });
+        drop(client_io2);
+        let server_err2 = server2.await.unwrap().unwrap_err();
+        assert!(
+            !is_mitm_cert_rejection(&server_err2),
+            "EOF must not be treated as cert rejection: {server_err2:?}"
+        );
+    }
+
+    #[test]
+    fn non_alert_failures_require_consecutive_threshold_and_reset_on_success() {
+        let _lock = crate::udp::performance_survey::STACK_LOCK.lock().unwrap();
+        let config = crate::proxy_providers::compile("rules: ['MATCH,DIRECT']", None, None).unwrap();
+        let ctx = EngineCtx::new(
+            oryn_netstack::LwipStack::new(1500).unwrap(),
+            config,
+            Default::default(),
+            std::sync::Arc::new(crate::stats::Stats::default()),
+        );
+        // 1~2 次 EOF/取消不会拉黑主机
+        assert!(!ctx.record_mitm_handshake_failure("app.example.com", 443, false));
+        assert!(!ctx.mitm_bypassed("app.example.com", 443));
+        assert!(!ctx.record_mitm_handshake_failure("app.example.com", 443, false));
+        assert!(!ctx.mitm_bypassed("app.example.com", 443));
+        // 只要中间有一次成功握手，计数立即归零
+        ctx.record_mitm_handshake_success("app.example.com", 443);
+        assert!(!ctx.record_mitm_handshake_failure("app.example.com", 443, false));
+        assert!(!ctx.record_mitm_handshake_failure("app.example.com", 443, false));
+        assert!(!ctx.mitm_bypassed("app.example.com", 443));
+        // 连续 3 次失败后才进入直通保护
+        assert!(ctx.record_mitm_handshake_failure("app.example.com", 443, false));
+        assert!(ctx.mitm_bypassed("app.example.com", 443));
+        // 重载/更新证书后清空
+        ctx.clear_mitm_bypass();
+        assert!(!ctx.mitm_bypassed("app.example.com", 443));
+        // 显式证书告警立即直通
+        assert!(ctx.record_mitm_handshake_failure("pinned.example.com", 443, true));
+        assert!(ctx.mitm_bypassed("pinned.example.com", 443));
+    }
 }

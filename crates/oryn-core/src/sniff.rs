@@ -205,11 +205,15 @@ pub fn quic_applies(spec: &SnifferSpec, flow: &FlowContext) -> bool {
     spec.quic.applies(flow.destination.port()) && eligible(spec, flow)
 }
 
+/// 嗅探结果套用 `sniffer.skip_domain` 与 QUIC `override-destination`。
+pub fn accept_quic(spec: &SnifferSpec, domain: String) -> Option<Sniffed> {
+    accept(spec, domain, spec.quic.override_destination)
+}
+
 /// UDP：输入会话的首批数据报，直到解析出 SNI、确定不是 QUIC 或达到上限。
 pub struct QuicProbe {
     sniffer: QuicSniffer,
     pub datagrams: Vec<Vec<u8>>,
-    done: bool,
 }
 
 impl QuicProbe {
@@ -217,7 +221,6 @@ impl QuicProbe {
         QuicProbe {
             sniffer: QuicSniffer::new(),
             datagrams: Vec::new(),
-            done: false,
         }
     }
 
@@ -226,41 +229,17 @@ impl QuicProbe {
         let result = self.sniffer.push(&payload);
         self.datagrams.push(payload);
         match result {
-            Sniff::Found(domain) => {
-                self.done = true;
-                Some(Some(domain))
-            }
-            Sniff::NotMatch => {
-                self.done = true;
-                Some(None)
-            }
-            Sniff::NeedMore if self.datagrams.len() >= SNIFF_MAX_DATAGRAMS => {
-                self.done = true;
-                Some(None)
-            }
+            Sniff::Found(domain) => Some(Some(domain)),
+            Sniff::NotMatch => Some(None),
+            Sniff::NeedMore if self.datagrams.len() >= SNIFF_MAX_DATAGRAMS => Some(None),
             Sniff::NeedMore => None,
         }
     }
 
-    /// 返回 `Some` 表示嗅探结束（`Some(None)` 为未得到域名）。
+    #[cfg(test)]
     pub fn push(&mut self, spec: &SnifferSpec, payload: Vec<u8>) -> Option<Option<Sniffed>> {
-        let r = self.sniffer.push(&payload);
-        self.datagrams.push(payload);
-        match r {
-            Sniff::Found(d) => {
-                self.done = true;
-                Some(accept(spec, d, spec.quic.override_destination))
-            }
-            Sniff::NotMatch => {
-                self.done = true;
-                Some(None)
-            }
-            Sniff::NeedMore if self.datagrams.len() >= SNIFF_MAX_DATAGRAMS => {
-                self.done = true;
-                Some(None)
-            }
-            Sniff::NeedMore => None,
-        }
+        self.push_any(payload)
+            .map(|domain| domain.and_then(|d| accept_quic(spec, d)))
     }
 }
 

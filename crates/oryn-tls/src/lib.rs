@@ -33,6 +33,13 @@ pub fn provider() -> Arc<CryptoProvider> {
         .clone()
 }
 
+/// 支持后量子混合密钥交换（X25519MLKEM768）的 aws-lc-rs provider，供 MITM 服务端避免 iOS / Cronet HRR 额外往返。
+pub fn aws_lc_provider() -> Arc<CryptoProvider> {
+    static P: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    P.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .clone()
+}
+
 /// 不校验证书（仍校验握手签名，防止被动篡改之外的明显错误）。
 #[derive(Debug)]
 struct NoVerify(Arc<CryptoProvider>);

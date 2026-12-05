@@ -1605,6 +1605,8 @@ fn finish_reload(ctx: &Rc<EngineCtx>, req: &Value, result: Result<RuntimeConfig,
                     }
                     logging::set_level(&config.log_level);
                     let warnings = config.warnings.clone();
+                    ctx.module_retry_attempt.set(0);
+                    *ctx.module_retry_specs.borrow_mut() = None;
                     let c = ctx.clone();
                     if let Some(previous) = ctx.pending_reload.borrow_mut().take() {
                         previous.abort();

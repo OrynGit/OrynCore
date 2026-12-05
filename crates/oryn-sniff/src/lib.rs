@@ -9,7 +9,7 @@
 
 mod quic;
 
-pub use quic::QuicSniffer;
+pub use quic::{is_quic_initial, QuicSniffer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sniff {

@@ -1,4 +1,4 @@
-//! QUIC Initial 包解密与 ClientHello 重组（RFC 9001 §5、RFC 9369）。
+//! QUIC Initial 包解密与 ClientHello 重组（RFC 9001 §5、RFC 9369 及 draft-29..34）。
 
 use std::collections::BTreeMap;
 
@@ -10,6 +10,13 @@ use crate::{client_hello_sni, Sniff};
 
 const V1: u32 = 0x0000_0001;
 const V2: u32 = 0x6b33_43cf;
+/// draft-29..32 共用 draft-29 盐（Tengine / 阿里云 / Cronet 等仍在广泛协商）。
+const DRAFT_29: u32 = 0xff00_001d;
+const DRAFT_32: u32 = 0xff00_0020;
+/// draft-33..34 与 RFC 9001 v1 共用最终盐。
+const DRAFT_33: u32 = 0xff00_0021;
+const DRAFT_34: u32 = 0xff00_0022;
+
 const SALT_V1: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
@@ -18,8 +25,35 @@ const SALT_V2: [u8; 20] = [
     0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb,
     0xf9, 0xbd, 0x2e, 0xd9,
 ];
+const SALT_DRAFT_29: [u8; 20] = [
+    0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0,
+    0x43, 0x90, 0xa8, 0x99,
+];
 /// CRYPTO 流重组的上限。
 const MAX_CRYPTO: usize = 64 * 1024;
+
+fn is_supported_ietf_version(version: u32) -> bool {
+    matches!(version, V1 | V2 | DRAFT_29..=DRAFT_32 | DRAFT_33..=DRAFT_34)
+}
+
+/// 判断 UDP 数据报是否为 QUIC 握手首包（IETF QUIC v1 / v2 / draft-29..34 或常见 gQUIC）。
+pub fn is_quic_initial(d: &[u8]) -> bool {
+    if d.len() >= 5 && d[0] & 0xc0 == 0xc0 {
+        let version = u32::from_be_bytes([d[1], d[2], d[3], d[4]]);
+        if is_supported_ietf_version(version) {
+            return true;
+        }
+    }
+    // gQUIC Q046 / Q050 / T050 / T051（IETF 风格长包头，版本为 4 字节 ASCII）
+    if d.len() >= 5
+        && d[0] & 0x80 == 0x80
+        && matches!(&d[1..5], b"Q046" | b"Q050" | b"T050" | b"T051")
+    {
+        return true;
+    }
+    // gQUIC Q043（旧公有头：bit 0 = version flag，bit 3 = 8-byte CID，版本紧跟 8 字节 CID 后）
+    d.len() >= 13 && (d[0] & 0x89) == 0x09 && &d[9..13] == b"Q043"
+}
 
 struct Keys {
     key: LessSafeKey,
@@ -49,8 +83,9 @@ fn expand_label(prk: &hkdf::Prk, label: &[u8], len: usize) -> Vec<u8> {
 
 fn initial_keys(version: u32, dcid: &[u8]) -> Option<Keys> {
     let (salt, prefix): (&[u8], &[u8]) = match version {
-        V1 => (&SALT_V1, b"quic "),
+        V1 | DRAFT_33..=DRAFT_34 => (&SALT_V1, b"quic "),
         V2 => (&SALT_V2, b"quicv2 "),
+        DRAFT_29..=DRAFT_32 => (&SALT_DRAFT_29, b"quic "),
         _ => return None,
     };
     let initial = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(dcid);
@@ -112,7 +147,8 @@ impl QuicSniffer {
             }
             let version = u32::from_be_bytes(pkt.get(1..5)?.try_into().ok()?);
             let ty = (b0 >> 4) & 0x03;
-            let is_initial = (version == V1 && ty == 0) || (version == V2 && ty == 1);
+            let is_initial = (version == V2 && ty == 1)
+                || (matches!(version, V1 | DRAFT_29..=DRAFT_34) && ty == 0);
             let mut pos = 5;
             let dcid_len = *pkt.get(pos)? as usize;
             if dcid_len > 20 {
@@ -125,7 +161,7 @@ impl QuicSniffer {
             if is_initial {
                 let token = varint(pkt, &mut pos)? as usize;
                 pos += token;
-            } else if version != V1 && version != V2 {
+            } else if !is_supported_ietf_version(version) {
                 return if any { Some(()) } else { None };
             }
             let length = varint(pkt, &mut pos)? as usize;
@@ -334,10 +370,11 @@ mod tests {
     }
 
     #[test]
-    fn single_packet_v1_and_v2() {
-        for version in [V1, V2] {
+    fn single_packet_v1_v2_and_drafts() {
+        for version in [V1, V2, DRAFT_29, 0xff00_001e, 0xff00_001f, DRAFT_32, DRAFT_33, DRAFT_34] {
             let hs = handshake_bytes("quic.example");
             let pkt = seal_initial(version, &[1, 2, 3, 4, 5, 6, 7, 8], 0, &crypto_frame(0, &hs));
+            assert!(is_quic_initial(&pkt), "version {version:x}");
             let mut s = QuicSniffer::new();
             assert_eq!(
                 s.push(&pkt),
@@ -345,6 +382,24 @@ mod tests {
                 "version {version:x}"
             );
         }
+    }
+
+    #[test]
+    fn is_quic_initial_detects_ietf_and_gquic() {
+        // gQUIC Q046 / Q050 / T051
+        for tag in [b"Q046", b"Q050", b"T050", b"T051"] {
+            let mut pkt = vec![0xc0];
+            pkt.extend_from_slice(tag);
+            pkt.extend_from_slice(&[0; 16]);
+            assert!(is_quic_initial(&pkt), "tag {tag:?}");
+        }
+        // gQUIC Q043
+        let mut q43 = vec![0x09, 1, 2, 3, 4, 5, 6, 7, 8];
+        q43.extend_from_slice(b"Q043");
+        assert!(is_quic_initial(&q43));
+        // 普通 DNS / STUN / 随机负载不误判
+        assert!(!is_quic_initial(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"));
+        assert!(!is_quic_initial(&[0xc0, 0x00, 0x00, 0x00, 0x00, 0x08]));
     }
 
     #[test]

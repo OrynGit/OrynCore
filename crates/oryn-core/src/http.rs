@@ -529,6 +529,10 @@ impl Inspector {
             passthrough_body.expect("unbuffered response must have passthrough body")
         };
         let mut response = response_from_message(msg, body, false, Some(&parts.headers))?;
+        if original.scheme_str() == Some("https") {
+            // MITM HTTPS 响应移除 Alt-Svc，避免源站引导客户端升级 HTTP/3 / QUIC 绕过解密。
+            response.headers_mut().remove("alt-svc");
+        }
         if !downstream_h2 {
             if let Some(names) = response_trailer_names {
                 response.headers_mut().insert("trailer", names);
@@ -666,11 +670,38 @@ pub(crate) fn sanitize_accept_encoding(h: &mut http::HeaderMap) {
 fn error_response(code: u16) -> Response<BoxBody> {
     Response::builder().status(code).body(full(vec![])).unwrap()
 }
+/// 带 trailers 的缓冲正文不暴露精确 `size_hint`，避免 hyper 在 HTTP/2 初始头里
+/// 重新注入已删除的 `Content-Length`（gRPC 等协议要求初始头不带 `Content-Length`）。
+struct TrailerBody {
+    inner: BoxBody,
+}
+impl Body for TrailerBody {
+    type Data = Bytes;
+    type Error = io::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
 fn full_trailers(data: Vec<u8>, trailers: Option<http::HeaderMap>) -> BoxBody {
-    Full::new(Bytes::from(data))
+    let has_trailers = trailers.as_ref().is_some_and(|t| !t.is_empty());
+    let inner = Full::new(Bytes::from(data))
         .map_err(|e: Infallible| match e {})
         .with_trailers(std::future::ready(trailers.map(Ok)))
-        .boxed_unsync()
+        .boxed_unsync();
+    if has_trailers {
+        TrailerBody { inner }.boxed_unsync()
+    } else {
+        inner
+    }
 }
 fn trailer_names(trailers: Option<&http::HeaderMap>) -> Option<http::HeaderValue> {
     let names = trailers?
@@ -2024,6 +2055,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                 .unwrap();
             assert_eq!(r1.status(), 200);
             assert!(r1.headers().get("grpc-status").is_none());
+            assert!(r1.headers().get("content-length").is_none());
             let c1 = r1.into_body().collect().await.unwrap();
             assert_eq!(
                 c1.trailers().and_then(|t| t.get("grpc-status")).and_then(|v| v.to_str().ok()),
@@ -2066,6 +2098,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                 .unwrap();
             assert_eq!(r3.status(), 200);
             assert!(r3.headers().get("grpc-status").is_none());
+            assert!(r3.headers().get("content-length").is_none());
             let c3 = r3.into_body().collect().await.unwrap();
             assert_eq!(
                 c3.trailers().and_then(|t| t.get("grpc-status")).and_then(|v| v.to_str().ok()),
@@ -2078,5 +2111,83 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
             serving.abort();
             peer.abort();
         }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn https_mitm_strips_alt_svc_header() {
+        tokio::task::LocalSet::new().run_until(async {
+            let mut ca = oryn_mitm::CertificateAuthority::generate("AltSvc Test CA").unwrap();
+            let upstream_cfg = ca.server_config("alt.example.test", true).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = tokio::task::spawn_local(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let tls = tokio_rustls::TlsAcceptor::from(upstream_cfg)
+                    .accept(socket)
+                    .await
+                    .unwrap();
+                let service = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("alt-svc", "h3=\":443\"; ma=86400, h3-29=\":443\"; ma=86400")
+                            .body(full(b"ok".to_vec()))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http2::Builder::new(LocalExecutor)
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+
+            let server_cfg = ca.server_config("alt.example.test", true).unwrap();
+            let inspector = Inspector {
+                scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                plan: Rc::new(Plan::default()),
+                outbound: Arc::new(Peer(addr)),
+                origin: "https://alt.example.test".into(),
+                skip_verify: true,
+                transactions: Some(Arc::new(Semaphore::new(8))),
+                upstream_establish: Arc::new(Semaphore::new(8)),
+                bodies: Arc::new(Semaphore::new(body_budget_pages(1024 * 1024))),
+                max_body: oryn_http_inspect::MAX_BODY,
+            };
+            let (app, server) = tokio::io::duplex(65536);
+            let serving = tokio::task::spawn_local(async move {
+                let tls = tokio_rustls::TlsAcceptor::from(server_cfg)
+                    .accept(server)
+                    .await
+                    .unwrap();
+                let _ = inspector.serve(tls, true).await;
+            });
+            let client_tls = oryn_tls::connect(app, "alt.example.test", &[b"h2"], true)
+                .await
+                .unwrap();
+            let (mut client, driver) =
+                hyper::client::conn::http2::handshake(LocalExecutor, TokioIo::new(client_tls))
+                    .await
+                    .unwrap();
+            let driving = tokio::task::spawn_local(driver);
+            let resp = client
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri("https://alt.example.test/")
+                        .body(full(vec![]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert!(
+                resp.headers().get("alt-svc").is_none(),
+                "MITM HTTPS response must strip Alt-Svc: {:?}",
+                resp.headers()
+            );
+            drop(client);
+            driving.abort();
+            serving.abort();
+            peer.abort();
+        })
+        .await;
     }
 }

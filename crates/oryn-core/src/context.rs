@@ -105,6 +105,11 @@ pub struct EngineCtx {
     pub reload_compiling: Cell<bool>,
     pub reload_provider_dirty: Cell<bool>,
     pub reload_modules_dirty: Cell<bool>,
+    /// 模块下载失败或资源缺失时的有界自动重试状态（重试次数与待重试的原始模块规格）。
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
+    pub module_retry_attempt: Cell<u8>,
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
+    pub module_retry_specs: RefCell<Option<Vec<oryn_config::ModuleSpec>>>,
     pub selection_revision: Cell<u64>,
     pub mode_revision: Cell<u64>,
     pub initialized: Cell<bool>,
@@ -122,9 +127,13 @@ pub struct EngineCtx {
     /// 已建立下游可派生多个上游，独立限制其 TCP/TLS/HTTP 建立阶段。
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub http_upstream_establish: Arc<tokio::sync::Semaphore>,
-    /// 客户端拒绝 MITM 证书（证书固定）或握手超时的主机：一段时间内直通不解密。
+    /// 客户端拒绝 MITM 证书（证书固定）的主机：一段时间内直通不解密。
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub mitm_bypass: RefCell<HashMap<(String, u16), std::time::Instant>>,
+    /// 非证书告警类的连续 MITM 握手失败计数（如 Happy Eyeballs 取消连接导致 EOF/Reset）：
+    /// 单次取消不拉黑，短时间内连续多次失败且期间无成功握手才回退直通。
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
+    pub mitm_handshake_failures: RefCell<HashMap<(String, u16), (u8, std::time::Instant)>>,
     pub stack: LwipStack,
     pub dns: Arc<DnsEngine>,
     pub geoip: Arc<GeoIp>,
@@ -169,6 +178,11 @@ fn block_quic_mode(value: &str) -> Option<&'static str> {
 const MITM_BYPASS_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 #[cfg(feature = "inspection")]
 const MAX_MITM_BYPASS: usize = 256;
+/// 非证书告警握手失败（EOF/Reset/超时）的连续计数窗口与触发直通的阈值。
+#[cfg(feature = "inspection")]
+const MITM_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(feature = "inspection")]
+const MITM_FAILURE_THRESHOLD: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApplyMode {
@@ -191,7 +205,7 @@ impl EngineCtx {
     #[cfg(feature = "inspection")]
     pub fn mitm_bypassed(&self, host: &str, port: u16) -> bool {
         let mut map = self.mitm_bypass.borrow_mut();
-        let key = (host.to_owned(), port);
+        let key = (host.to_ascii_lowercase(), port);
         match map.get(&key) {
             Some(at) if at.elapsed() < MITM_BYPASS_TTL => true,
             Some(_) => {
@@ -204,6 +218,8 @@ impl EngineCtx {
 
     #[cfg(feature = "inspection")]
     pub fn bypass_mitm(&self, host: &str, port: u16) {
+        let key = (host.to_ascii_lowercase(), port);
+        self.mitm_handshake_failures.borrow_mut().remove(&key);
         let mut map = self.mitm_bypass.borrow_mut();
         if map.len() >= MAX_MITM_BYPASS {
             map.retain(|_, at| at.elapsed() < MITM_BYPASS_TTL);
@@ -217,7 +233,61 @@ impl EngineCtx {
                 }
             }
         }
-        map.insert((host.to_owned(), port), std::time::Instant::now());
+        map.insert(key, std::time::Instant::now());
+    }
+
+    /// 一次 MITM TLS 握手成功：清零该主机的连续失败计数。
+    #[cfg(feature = "inspection")]
+    pub fn record_mitm_handshake_success(&self, host: &str, port: u16) {
+        let key = (host.to_ascii_lowercase(), port);
+        self.mitm_handshake_failures.borrow_mut().remove(&key);
+    }
+
+    /// 记录一次 MITM TLS 握手失败；返回该主机是否已进入 10 分钟直通列表。
+    /// - 客户端显式发出证书拒绝 TLS alert（证书固定 / CA 未信任）时立即直通；
+    /// - 仅发生 EOF / RST / 超时（如 Happy Eyeballs 并发竞速或预建连接取消）时累计计数，
+    ///   窗口内连续达到阈值且期间无成功握手才进入直通，避免单次竞速取消误杀整站 MITM。
+    #[cfg(feature = "inspection")]
+    pub fn record_mitm_handshake_failure(&self, host: &str, port: u16, cert_rejected: bool) -> bool {
+        if cert_rejected {
+            self.bypass_mitm(host, port);
+            return true;
+        }
+        let key = (host.to_ascii_lowercase(), port);
+        let now = std::time::Instant::now();
+        let reached = {
+            let mut fails = self.mitm_handshake_failures.borrow_mut();
+            if fails.len() >= MAX_MITM_BYPASS && !fails.contains_key(&key) {
+                fails.retain(|_, (_, at)| at.elapsed() < MITM_FAILURE_WINDOW);
+                if fails.len() >= MAX_MITM_BYPASS {
+                    if let Some(oldest) = fails
+                        .iter()
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        fails.remove(&oldest);
+                    }
+                }
+            }
+            let entry = fails.entry(key.clone()).or_insert((0, now));
+            if entry.1.elapsed() >= MITM_FAILURE_WINDOW {
+                *entry = (1, now);
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = now;
+            }
+            entry.0 >= MITM_FAILURE_THRESHOLD
+        };
+        if reached {
+            self.bypass_mitm(host, port);
+        }
+        reached
+    }
+
+    #[cfg(feature = "inspection")]
+    pub fn clear_mitm_bypass(&self) {
+        self.mitm_bypass.borrow_mut().clear();
+        self.mitm_handshake_failures.borrow_mut().clear();
     }
     pub fn new(
         stack: LwipStack,
@@ -261,6 +331,8 @@ impl EngineCtx {
             reload_compiling: Cell::new(false),
             reload_provider_dirty: Cell::new(false),
             reload_modules_dirty: Cell::new(false),
+            module_retry_attempt: Cell::new(0),
+            module_retry_specs: RefCell::new(None),
             selection_revision: Cell::new(0),
             mode_revision: Cell::new(0),
             initialized: Cell::new(false),
@@ -294,6 +366,7 @@ impl EngineCtx {
                 limits.http_upstream_establish,
             )),
             mitm_bypass: RefCell::new(HashMap::new()),
+            mitm_handshake_failures: RefCell::new(HashMap::new()),
             stack,
             dns,
             geoip: Arc::new(GeoIp::default()),
@@ -434,7 +507,18 @@ impl EngineCtx {
     pub(crate) fn apply_prepared(self: &Rc<Self>, prepared: crate::modules::PreparedConfig) {
         #[cfg(feature = "inspection")]
         {
-            let (config, plans) = prepared.into_parts();
+            let crate::modules::PreparedConfig {
+                config,
+                plans,
+                retry_modules,
+                deferred,
+            } = prepared;
+            if let Some(specs) = retry_modules {
+                *self.module_retry_specs.borrow_mut() = Some(specs);
+            } else if !deferred {
+                self.module_retry_attempt.set(0);
+                *self.module_retry_specs.borrow_mut() = None;
+            }
             self.apply_config_inner(ApplyMode::FullReload, config, plans);
         }
         #[cfg(not(feature = "inspection"))]
@@ -454,7 +538,18 @@ impl EngineCtx {
     ) {
         #[cfg(feature = "inspection")]
         {
-            let (config, plans) = prepared.into_parts();
+            let crate::modules::PreparedConfig {
+                config,
+                plans,
+                retry_modules,
+                deferred,
+            } = prepared;
+            if let Some(specs) = retry_modules {
+                *self.module_retry_specs.borrow_mut() = Some(specs);
+            } else if !deferred {
+                self.module_retry_attempt.set(0);
+                *self.module_retry_specs.borrow_mut() = None;
+            }
             self.apply_config_inner(ApplyMode::PartialUpdate, config, plans);
         }
         #[cfg(not(feature = "inspection"))]
@@ -496,6 +591,8 @@ impl EngineCtx {
             Ok(c) => {
                 let ca = Rc::new(RefCell::new(c));
                 *self.mitm_ca_cache.borrow_mut() = Some((path, meta, ca.clone()));
+                // 新加载或更换了 CA 证书时清空旧的直通黑名单，使新信任的证书立刻生效。
+                self.clear_mitm_bypass();
                 Some(ca)
             }
             Err(e) => {
@@ -523,6 +620,8 @@ impl EngineCtx {
             self.network_test.cancel("configuration reloaded");
             self.selftest.cancel("configuration reloaded");
             self.script_host.clear_runtime_warnings();
+            #[cfg(feature = "inspection")]
+            self.clear_mitm_bypass();
         }
         let base_config = config.clone();
         let mut config = config;
@@ -839,6 +938,46 @@ impl EngineCtx {
         }
         // 只取消旧代维护任务，不关闭仍持旧路由的正常Flow，也不取消当前提交者pending_reload。
         old.cancel_tasks();
+        // 模块延迟加载完成或 MITM 主机/规则更新后，关闭命中 MITM 主机的旧直通连接（以及计划变化时的
+        // 旧计划 MITM 连接与应被阻断的 QUIC 会话），避免客户端继续复用未解密的 HTTP/2 或 QUIC 长连接。
+        #[cfg(feature = "inspection")]
+        if is_reload && state.config.mitm.enabled {
+            let mitm_expanded = !old.config.mitm.enabled
+                || state.config.mitm.hostnames != old.config.mitm.hostnames
+                || state.config.force_http_hosts != old.config.force_http_hosts
+                || (state.config.mitm.auto_quic_block && !old.config.mitm.auto_quic_block);
+            if plan_changed || mitm_expanded {
+                let block_quic = state.config.mitm.auto_quic_block && self.block_quic() != "never";
+                let closed = self.conns.close_matching(|c| {
+                    let domain = c.domain.borrow();
+                    let host = domain
+                        .as_deref()
+                        .map(std::borrow::Cow::Borrowed)
+                        .unwrap_or_else(|| std::borrow::Cow::Owned(c.destination.ip().to_string()));
+                    let port = c.destination.port();
+                    let force_http = state.config.force_http_hosts.iter().any(|s| {
+                        oryn_config::listed_host_matches(
+                            s,
+                            domain.as_deref(),
+                            port,
+                            oryn_config::ListedPort::Connection,
+                        )
+                    });
+                    if !state.config.mitm.matches_with_force_http(&host, port, force_http) {
+                        return false;
+                    }
+                    match c.network {
+                        oryn_router::Network::Tcp => plan_changed || !c.modified.get(),
+                        oryn_router::Network::Udp => {
+                            block_quic && (c.protocol.get() == "quic" || state.config.mitm.has_port(port))
+                        }
+                    }
+                });
+                if closed > 0 {
+                    log::info!("closed {closed} stale connection(s) for updated MITM/module rules");
+                }
+            }
+        }
         if cancel_country {
             geo::cancel_in_flight(self, geo::Kind::Country);
         }

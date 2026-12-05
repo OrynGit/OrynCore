@@ -168,7 +168,7 @@ impl CertificateAuthority {
         }
         let leaf = &self.leaves[i].material;
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.private_key_der.clone()));
-        let mut config = ServerConfig::builder_with_provider(oryn_tls::provider())
+        let mut config = ServerConfig::builder_with_provider(oryn_tls::aws_lc_provider())
             .with_safe_default_protocol_versions()
             .map_err(error)?
             .with_no_client_auth()
