@@ -214,6 +214,11 @@ impl Inspector {
                 .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
                 || requested.scheme_str() != Some("https"))
         {
+            log::debug!(
+                "HTTP misdirected request: requested {:?} on TLS origin {:?}",
+                requested.host(),
+                original.host()
+            );
             return Ok(error_response(421));
         }
         let need = self.plan.needs_body_after_rewrite(&message, None);
@@ -240,10 +245,11 @@ impl Inspector {
         if let Some(data) = buffer {
             message.body = data;
         }
+        let is_head = message.method.eq_ignore_ascii_case("HEAD");
         // 完整Rewrite只执行一次；请求脚本按改写后的URL/headers选择。
         let (mock, body_rewritten) = self.plan.apply_request_with_effects(&mut message)?;
         if let Some(mock) = mock {
-            return self.local_response(mock, downstream_h2, _transaction, permit);
+            return self.local_response(mock, is_head, downstream_h2, _transaction, permit);
         }
         let scripts = self
             .plan
@@ -266,7 +272,13 @@ impl Inspector {
                 .await
             {
                 Ok(done) if done.message.as_ref().is_some_and(|m| m.status.is_some()) => {
-                    return self.local_response(done.message.unwrap(), downstream_h2, _transaction, permit)
+                    return self.local_response(
+                        done.message.unwrap(),
+                        is_head,
+                        downstream_h2,
+                        _transaction,
+                        permit,
+                    )
                 }
                 Ok(done) => {
                     if let Some(mut updated) = done.message {
@@ -508,7 +520,21 @@ impl Inspector {
             }
         }
         let mut response_trailers = response_trailers;
-        if buffered && downstream_h2 && is_grpc_content_type(&msg.headers) && !msg.body.is_empty() {
+        let response_bodyless = request_meta.method.eq_ignore_ascii_case("HEAD")
+            || matches!(msg.status, Some(204 | 304));
+        if buffered && response_bodyless {
+            msg.body.clear();
+            response_trailers = None;
+            if msg.status == Some(204) {
+                msg.delete_header("Content-Length");
+            }
+        }
+        if buffered
+            && !response_bodyless
+            && downstream_h2
+            && is_grpc_content_type(&msg.headers)
+            && !msg.body.is_empty()
+        {
             // gRPC 响应带有正文时，grpc-status / grpc-message 等必须作为 HTTP/2 trailers 发送；
             // 脚本（如 Fix Headers）补写进 headers 的 grpc-* 合并到 trailers，不在初始头重复出现。
             if let Some(extra) = extract_grpc_trailers(&mut msg.headers) {
@@ -558,10 +584,21 @@ impl Inspector {
     fn local_response(
         &self,
         mut message: Message,
+        is_head: bool,
         downstream_h2: bool,
         transaction: Option<OwnedSemaphorePermit>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> io::Result<Response<BoxBody>> {
+        let status = message.status.unwrap_or(200);
+        let bodyless = is_head || matches!(status, 204 | 304);
+        if bodyless {
+            // RFC 9110 §9.3.2 / §15.3.5 / §15.4.5：HEAD / 204 / 304 不得发送正文帧；
+            // HEAD 保留原有 Content-Length 与业务响应头，204 移除 Content-Length。
+            message.body.clear();
+            if status == 204 {
+                message.delete_header("Content-Length");
+            }
+        }
         let need_pages = u32::try_from(body_budget_pages(message.body.len())).unwrap_or(u32::MAX);
         let permit = match permit {
             Some(mut p) => {
@@ -579,12 +616,15 @@ impl Inspector {
                 Err(_) => return Ok(error_response(503)),
             },
         };
-        let grpc_trailers =
-            if downstream_h2 && is_grpc_content_type(&message.headers) && !message.body.is_empty() {
-                extract_grpc_trailers(&mut message.headers)
-            } else {
-                None
-            };
+        let grpc_trailers = if !bodyless
+            && downstream_h2
+            && is_grpc_content_type(&message.headers)
+            && !message.body.is_empty()
+        {
+            extract_grpc_trailers(&mut message.headers)
+        } else {
+            None
+        };
         let mut response = if let Some(trailers) = grpc_trailers {
             // 带正文的本地 gRPC 响应（Map Local 或请求脚本 $done({response})）在 HTTP/2 下须将
             // grpc-status 等放到 trailing HEADERS，避免客户端判定缺少 gRPC 状态尾帧。
@@ -2183,6 +2223,246 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                 "MITM HTTPS response must strip Alt-Svc: {:?}",
                 resp.headers()
             );
+            drop(client);
+            driving.abort();
+            serving.abort();
+            peer.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn head_local_response_omits_body_over_h2_and_h1() {
+        tokio::task::LocalSet::new().run_until(async {
+            let module_text = concat!(
+                "[Map Local]\n",
+                r#"^https://head\.example\.test/api/meta$ data-type=file data="meta.json" status-code=200 header="Content-Type:application/json; charset=utf-8|X-App-Version:1.2.3""#,
+                "\n[Script]\n",
+                r#"head-script = type=http-request, pattern=^https://head\.example\.test/api/script$, script-path=mock.js"#,
+                "\n",
+            );
+            let ir = oryn_module::parse(module_text, Some(oryn_module::ModuleFormat::Surge)).unwrap();
+            let mut resources = oryn_http_inspect::Resources::new();
+            let payload = br#"{"name":"demo","enabled":true}"#;
+            resources.insert("meta.json".into(), Arc::from(payload.as_slice()));
+            resources.insert(
+                "mock.js".into(),
+                Arc::from(&br#"$done({response:{status:200,headers:{"Content-Type":"application/json","X-From-Script":"yes"},body:'{"ok":true}'}});"#[..]),
+            );
+            let plan = oryn_http_inspect::compile_module(&ir, &Default::default(), &resources).unwrap();
+            let dummy_addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+            for use_h2 in [true, false] {
+                let inspector = Inspector {
+                    scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                    plan: Rc::new(plan.clone()),
+                    outbound: Arc::new(Peer(dummy_addr)),
+                    origin: "https://head.example.test".into(),
+                    skip_verify: true,
+                    transactions: Some(Arc::new(Semaphore::new(8))),
+                    upstream_establish: Arc::new(Semaphore::new(8)),
+                    bodies: Arc::new(Semaphore::new(body_budget_pages(1024 * 1024))),
+                    max_body: oryn_http_inspect::MAX_BODY,
+                };
+                let (app, server) = tokio::io::duplex(65536);
+                let serving = tokio::task::spawn_local(inspector.serve(server, use_h2));
+                if use_h2 {
+                    let (mut client, driver) =
+                        hyper::client::conn::http2::handshake(LocalExecutor, TokioIo::new(app))
+                            .await
+                            .unwrap();
+                    let driving = tokio::task::spawn_local(driver);
+
+                    let r1 = client
+                        .send_request(
+                            Request::builder()
+                                .method("HEAD")
+                                .uri("https://head.example.test/api/meta")
+                                .body(full(vec![]))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(r1.status(), 200);
+                    assert_eq!(
+                        r1.headers().get("x-app-version").and_then(|v| v.to_str().ok()),
+                        Some("1.2.3")
+                    );
+                    assert_eq!(
+                        r1.headers().get("content-length").and_then(|v| v.to_str().ok()),
+                        Some(payload.len().to_string().as_str())
+                    );
+                    let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+                    assert!(b1.is_empty(), "H2 HEAD Map Local must send empty body");
+
+                    let r2 = client
+                        .send_request(
+                            Request::builder()
+                                .method("HEAD")
+                                .uri("https://head.example.test/api/script")
+                                .body(full(vec![]))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(r2.status(), 200);
+                    assert_eq!(
+                        r2.headers().get("x-from-script").and_then(|v| v.to_str().ok()),
+                        Some("yes")
+                    );
+                    let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+                    assert!(b2.is_empty(), "H2 HEAD local script response must send empty body");
+
+                    // GET 仍正常返回完整正文
+                    let r3 = client
+                        .send_request(
+                            Request::builder()
+                                .method("GET")
+                                .uri("https://head.example.test/api/meta")
+                                .body(full(vec![]))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(r3.status(), 200);
+                    let b3 = r3.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(b3.as_ref(), payload);
+
+                    drop(client);
+                    driving.abort();
+                } else {
+                    let (mut client, driver) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(app))
+                            .await
+                            .unwrap();
+                    let driving = tokio::task::spawn_local(driver);
+
+                    let r1 = client
+                        .send_request(
+                            Request::builder()
+                                .method("HEAD")
+                                .uri("/api/meta")
+                                .header("host", "head.example.test")
+                                .body(full(vec![]))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(r1.status(), 200);
+                    assert_eq!(
+                        r1.headers().get("x-app-version").and_then(|v| v.to_str().ok()),
+                        Some("1.2.3")
+                    );
+                    assert_eq!(
+                        r1.headers().get("content-length").and_then(|v| v.to_str().ok()),
+                        Some(payload.len().to_string().as_str())
+                    );
+                    let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+                    assert!(b1.is_empty(), "H1 HEAD Map Local must send empty body");
+
+                    drop(client);
+                    driving.abort();
+                }
+                serving.abort();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_script_body_change_strips_stale_etag_and_md5() {
+        tokio::task::LocalSet::new().run_until(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = tokio::task::spawn_local(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::task::spawn_local(async move {
+                        let service = service_fn(|_req: Request<Incoming>| async move {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header("content-type", "application/json")
+                                    .header("etag", "\"upstream-v1\"")
+                                    .header("content-md5", "deadbeef==")
+                                    .body(full(br#"{"v":1}"#.to_vec()))
+                                    .unwrap(),
+                            )
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(socket), service)
+                            .await;
+                    });
+                }
+            });
+
+            let module_text = concat!(
+                "[Script]\n",
+                r#"strip-etag = type=http-response, pattern=^http://etag\.test/strip$, requires-body=1, script-path=strip.js"#,
+                "\n",
+                r#"custom-etag = type=http-response, pattern=^http://etag\.test/custom$, requires-body=1, script-path=custom.js"#,
+                "\n",
+            );
+            let ir = oryn_module::parse(module_text, Some(oryn_module::ModuleFormat::Surge)).unwrap();
+            let mut resources = oryn_http_inspect::Resources::new();
+            resources.insert(
+                "strip.js".into(),
+                Arc::from(&br#"$done({headers:$response.headers,body:'{"v":2}'});"#[..]),
+            );
+            resources.insert(
+                "custom.js".into(),
+                Arc::from(&br#"const h = Object.assign({}, $response.headers, {ETag:'"script-v2"'}); $done({headers:h,body:'{"v":2}'});"#[..]),
+            );
+            let plan = oryn_http_inspect::compile_module(&ir, &Default::default(), &resources).unwrap();
+            let inspector = Inspector {
+                scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                plan: Rc::new(plan),
+                outbound: Arc::new(Peer(addr)),
+                origin: "http://etag.test".into(),
+                skip_verify: true,
+                transactions: Some(Arc::new(Semaphore::new(8))),
+                upstream_establish: Arc::new(Semaphore::new(8)),
+                bodies: Arc::new(Semaphore::new(body_budget_pages(1024 * 1024))),
+                max_body: oryn_http_inspect::MAX_BODY,
+            };
+            let (app, server) = tokio::io::duplex(65536);
+            let serving = tokio::task::spawn_local(inspector.serve(server, true));
+            let (mut client, driver) =
+                hyper::client::conn::http2::handshake(LocalExecutor, TokioIo::new(app))
+                    .await
+                    .unwrap();
+            let driving = tokio::task::spawn_local(driver);
+
+            let r1 = client
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri("http://etag.test/strip")
+                        .body(full(vec![]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), 200);
+            assert!(r1.headers().get("etag").is_none());
+            assert!(r1.headers().get("content-md5").is_none());
+            assert_eq!(r1.into_body().collect().await.unwrap().to_bytes(), Bytes::from_static(br#"{"v":2}"#));
+
+            let r2 = client
+                .send_request(
+                    Request::builder()
+                        .method("GET")
+                        .uri("http://etag.test/custom")
+                        .body(full(vec![]))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), 200);
+            assert_eq!(
+                r2.headers().get("etag").and_then(|v| v.to_str().ok()),
+                Some("\"script-v2\"")
+            );
+            assert!(r2.headers().get("content-md5").is_none());
+
             drop(client);
             driving.abort();
             serving.abort();

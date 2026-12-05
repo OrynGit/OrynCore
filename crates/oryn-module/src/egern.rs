@@ -272,11 +272,10 @@ pub fn bind_yaml(text: &str, args: &[(String, String)]) -> Result<Bound, ParseEr
         .arguments
         .iter()
         .map(|a| {
-            let v = args
-                .iter()
-                .find(|(k, _)| k == &a.name)
-                .map(|(_, v)| v.clone())
-                .or_else(|| a.default.clone());
+            let v = match args.iter().find(|(k, _)| k == &a.name) {
+                Some((_, v)) => (Some(v.clone()), true),
+                None => (a.default.clone(), false),
+            };
             (a.name.clone(), v)
         })
         .collect();
@@ -320,7 +319,7 @@ pub fn bind_yaml(text: &str, args: &[(String, String)]) -> Result<Bound, ParseEr
                 return Err(ParseError("unterminated module argument".into()));
             };
             let name = &rest[..end];
-            let Some(value) = values.get(name) else {
+            let Some((value, is_override)) = values.get(name) else {
                 return Err(ParseError(format!("undeclared argument {name}")));
             };
             let value = match value {
@@ -334,11 +333,13 @@ pub fn bind_yaml(text: &str, args: &[(String, String)]) -> Result<Bound, ParseEr
                     ""
                 }
             };
-            if value.contains(['\r', '\n']) {
+            let after = &rest[end + 3..];
+            let substituted = crate::substitute_placeholder_value(&out, after, value, *is_override);
+            if substituted.contains(['\r', '\n']) {
                 return Err(ParseError("argument must not contain line breaks".into()));
             }
-            out.push_str(value);
-            rest = &rest[end + 3..];
+            out.push_str(&substituted);
+            rest = after;
         }
         out.push_str(rest);
         out.push_str(suffix);
@@ -910,13 +911,16 @@ fn build_egern_map_local(pattern: &str, item: &Yaml, source: ModuleSource) -> Op
         parts.push("data-type=base64".into());
         parts.push(format!("data={}", double_quote(&b64)));
     } else if let Some(body) = str_of(item, "body") {
-        if bool_of(item, "base64") == Some(true) {
+        if bool_of(item, "base64") == Some(true) || bool_of(item, "binary") == Some(true) {
             parts.push("data-type=base64".into());
         } else {
             parts.push("data-type=text".into());
         }
         parts.push(format!("data={}", double_quote(&body)));
-    } else if let Some(file) = str_of(item, "file").or_else(|| str_of(item, "source_file")) {
+    } else if let Some(file) = str_of(item, "to")
+        .or_else(|| str_of(item, "file"))
+        .or_else(|| str_of(item, "source_file"))
+    {
         parts.push("data-type=file".into());
         parts.push(format!("data={}", double_quote(&file)));
     } else {
@@ -1722,5 +1726,61 @@ scriptings:
         assert!(!ir.scripts[0].env.contains_key("_compat.$argument"));
         assert!(ir.scripts[0].text.contains("argument=\"a=1\""));
         assert!(ir.scripts[0].text.contains("script-update-interval=3600"));
+    }
+
+    #[test]
+    fn parses_egern_map_locals_to_url_binary_body_and_quoted_args() {
+        let yaml = r#"
+name: MapLocal To & Binary
+compat_arguments:
+  Tabs: 1,2,3
+map_locals:
+  - match: ^https://app\.example\.test/settings/$
+    to: https://assets.example.test/home.html
+    status_code: 200
+    headers:
+      Content-Type: text/html
+      Cache-Control: no-store
+  - match: ^https://grpc\.example\.test/svc/Empty$
+    status_code: 200
+    headers:
+      Content-Type: application/grpc
+      grpc-status: '0'
+    body: 'AAAAAAA='
+    binary: true
+scriptings:
+  - http_response:
+      name: Tabs
+      match: ^https://app\.example\.test/tab$
+      script_url: https://assets.example.test/tab.js
+      body_required: true
+      env:
+        _compat.$argument: Tabs="{{{Tabs}}}"
+"#;
+        let bound = crate::bind(yaml, ModuleFormat::Egern, &[("Tabs".into(), "\"1,2,4\"".into())]).unwrap();
+        let ir = crate::parse_named(&bound.text, Some(ModuleFormat::Egern), "ml.yaml").unwrap();
+        assert_eq!(ir.rewrites.len(), 2);
+        assert_eq!(ir.rewrites[0].section, "map local");
+        assert!(
+            ir.rewrites[0]
+                .text
+                .contains("data-type=file data=\"https://assets.example.test/home.html\""),
+            "{}",
+            ir.rewrites[0].text
+        );
+        assert_eq!(ir.rewrites[1].section, "map local");
+        assert!(
+            ir.rewrites[1]
+                .text
+                .contains("data-type=base64 data=\"AAAAAAA=\""),
+            "{}",
+            ir.rewrites[1].text
+        );
+        assert_eq!(ir.scripts.len(), 1);
+        assert!(
+            ir.scripts[0].text.contains(r#"argument="Tabs=\"1,2,4\"""#),
+            "{}",
+            ir.scripts[0].text
+        );
     }
 }

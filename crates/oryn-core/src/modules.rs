@@ -1126,6 +1126,17 @@ mod reference_tests {
         let refs = super::resource_references(&ir);
         assert!(refs.iter().any(|r| r == "https://a.test/a.jq"), "{refs:?}");
         assert!(refs.iter().any(|r| r == "https://b.test/mock.json"), "{refs:?}");
+
+        let egern = oryn_module::parse(
+            "name: EgernMapLocal\nmap_locals:\n  - match: ^https://c\\.test/$\n    to: https://c.test/home.html\n    status_code: 200\n",
+            Some(oryn_module::ModuleFormat::Egern),
+        )
+        .unwrap();
+        let egern_refs = super::resource_references(&egern);
+        assert!(
+            egern_refs.iter().any(|r| r == "https://c.test/home.html"),
+            "{egern_refs:?}"
+        );
     }
 }
 #[cfg(test)]

@@ -533,6 +533,17 @@ impl ScriptHost {
             }
             m.delete_header("Content-Encoding");
             m.delete_header("Transfer-Encoding");
+            if !local {
+                if let Some(original) = response.as_deref() {
+                    // 响应脚本改写正文后移除上游遗留校验头，避免客户端按旧 ETag 缓存或命中 304；
+                    // 若脚本显式写出了新值则保留。
+                    for key in ["ETag", "Content-MD5"] {
+                        if m.header(key) == original.header(key) {
+                            m.delete_header(key);
+                        }
+                    }
+                }
+            }
             m.set_header("Content-Length", m.body.len().to_string());
         }
         let policy = if response.is_none() && !local {

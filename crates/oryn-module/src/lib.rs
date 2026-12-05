@@ -713,6 +713,71 @@ pub fn unquote(text: &str) -> Result<String, ParseError> {
     }
     Ok(text.to_owned())
 }
+/// 当占位符本身已被成对引号包围（`"{{{name}}}"` 或 `'{{{name}}}'`）且调用方传入的覆盖值
+/// 自身也由同一种引号完整包裹（例如从 Surge `[Module]` `argument=K="a,b"` 导入时未去引号），
+/// 剥除这一层多余的外层引号，避免展开为 `""a,b""` 破坏后续选项切分与 `$argument` 解析。
+pub(crate) fn unwrap_redundant_quotes(value: &str, delim: char) -> Option<String> {
+    if value.len() < 2 || !value.starts_with(delim) || !value.ends_with(delim) {
+        return None;
+    }
+    let inner = &value[1..value.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if delim == '\'' {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return None;
+                }
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
+        if c == '\\' {
+            let n = chars.next()?;
+            match n {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                x if x == delim => out.push(x),
+                x => {
+                    out.push('\\');
+                    out.push(x);
+                }
+            }
+            continue;
+        }
+        if c == delim {
+            return None;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+pub(crate) fn substitute_placeholder_value<'a>(
+    out: &str,
+    after: &str,
+    value: &'a str,
+    is_override: bool,
+) -> std::borrow::Cow<'a, str> {
+    if is_override {
+        for delim in ['"', '\''] {
+            if out.ends_with(delim) && after.starts_with(delim) {
+                if let Some(unwrapped) = unwrap_redundant_quotes(value, delim) {
+                    return std::borrow::Cow::Owned(unwrapped);
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(value)
+}
+
 /// 参数替换结果；`warnings` 是不影响加载、但用户应当知道的问题。
 #[derive(Debug, Clone)]
 pub struct Bound {
@@ -747,11 +812,10 @@ pub fn bind(
         .arguments
         .iter()
         .map(|a| {
-            let v = args
-                .iter()
-                .find(|(k, _)| k == &a.name)
-                .map(|(_, v)| v.clone())
-                .or_else(|| a.default.clone());
+            let v = match args.iter().find(|(k, _)| k == &a.name) {
+                Some((_, v)) => (Some(v.clone()), true),
+                None => (a.default.clone(), false),
+            };
             (a.name.clone(), v)
         })
         .collect();
@@ -774,8 +838,8 @@ pub fn bind(
                 return Err(ParseError("unterminated module argument".into()));
             };
             let name = &rest[..end];
-            let value = match values.get(name) {
-                Some(v) => v,
+            let (value, is_override) = match values.get(name) {
+                Some((v, is_override)) => (v, *is_override),
                 None if format == ModuleFormat::Loon => {
                     warnings.push(format!("placeholder {{{{{{{name}}}}}}} has no [Argument]; left as is"));
                     out.push_str("{{{");
@@ -795,11 +859,13 @@ pub fn bind(
                     ""
                 }
             };
-            if value.contains(['\r', '\n']) {
+            let after = &rest[end + 3..];
+            let substituted = substitute_placeholder_value(&out, after, value, is_override);
+            if substituted.contains(['\r', '\n']) {
                 return Err(ParseError("argument must not contain line breaks".into()));
             }
-            out.push_str(value);
-            rest = &rest[end + 3..];
+            out.push_str(&substituted);
+            rest = after;
         }
         out.push_str(rest);
         out.push_str(suffix);
@@ -1053,5 +1119,38 @@ http-request ^https://api\\.test/ max-size=0,script-path=a.js
         assert_eq!(ir.arguments[0].default.as_deref(), Some("V1"));
         assert_eq!(ir.arguments[1].name, "K2");
         assert_eq!(ir.arguments[1].default.as_deref(), Some("V2"));
+    }
+
+    #[test]
+    fn bind_unwraps_redundant_quotes_inside_quoted_placeholders() {
+        let src = concat!(
+            "#!arguments = Tabs:\"1,2,3\",Raw:x,Flag:true\n",
+            "[Script]\n",
+            "s = type=http-response, pattern=^https://a\\.test/, script-path=s.js, ",
+            "argument=Tabs=\"{{{Tabs}}}\"&Raw={{{Raw}}}&Flag=\"{{{Flag}}}\"\n",
+        );
+        let bound = bind(
+            src,
+            ModuleFormat::Surge,
+            &[
+                ("Tabs".into(), "\"1,2,3,4\"".into()),
+                ("Raw".into(), "\"keep,quotes\"".into()),
+                ("Flag".into(), "\"false\"".into()),
+            ],
+        )
+        .unwrap();
+        assert!(
+            bound
+                .text
+                .contains("argument=Tabs=\"1,2,3,4\"&Raw=\"keep,quotes\"&Flag=\"false\""),
+            "{}",
+            bound.text
+        );
+        // 含内部未转义引号的复合串不应被错误剥离
+        assert_eq!(unwrap_redundant_quotes("\"a\"&\"b\"", '"'), None);
+        assert_eq!(
+            unwrap_redundant_quotes("\"a,b\"", '"').as_deref(),
+            Some("a,b")
+        );
     }
 }
