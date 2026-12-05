@@ -52,6 +52,9 @@ pub struct Inspector {
     pub plan: Rc<Plan>,
     pub outbound: Arc<dyn Outbound>,
     pub origin: String,
+    /// 客户端实际连接的原始目标（非 Fake-IP 时为真实 IP:端口，Fake-IP 时为域名:端口）。
+    /// 请求未被改写到其他主机/端口/协议时直拨该目标，保留 HTTPDNS / 直连 IP 语义。
+    pub original_target: Option<TargetAddr>,
     pub skip_verify: bool,
     pub transactions: Option<Arc<Semaphore>>,
     pub upstream_establish: Arc<Semaphore>,
@@ -79,7 +82,7 @@ impl Inspector {
                         Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => error_response(503),
                         Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => error_response(504),
                         Ok(Err(e)) => {
-                            log::warn!("HTTP inspection failed: {e}");
+                            log::warn!("HTTP inspection on {} failed: {e}", this.origin);
                             error_response(502)
                         }
                         Err(_) => error_response(504),
@@ -88,9 +91,21 @@ impl Inspector {
             }
         });
         // hyper 的 Upgrade 要求 I/O 为 Send；lwIP 仍留在原线程，通过有界内存流接入。
-        let (http_io, mut bridge) = tokio::io::duplex(8192);
-        let mut stream = stream;
-        let pump = tokio::io::copy_bidirectional(&mut stream, &mut bridge);
+        let (http_io, bridge) = tokio::io::duplex(8192);
+        let (mut s_read, mut s_write) = tokio::io::split(stream);
+        let (mut b_read, mut b_write) = tokio::io::split(bridge);
+        let up = async {
+            use tokio::io::AsyncWriteExt as _;
+            let r = tokio::io::copy(&mut s_read, &mut b_write).await;
+            let _ = b_write.shutdown().await;
+            r
+        };
+        let down = async {
+            use tokio::io::AsyncWriteExt as _;
+            let r = tokio::io::copy(&mut b_read, &mut s_write).await;
+            let _ = s_write.shutdown().await;
+            r
+        };
         let serving = async {
             let io = TokioIo::new(http_io);
             if http2 {
@@ -106,6 +121,7 @@ impl Inspector {
             } else {
                 match hyper::server::conn::http1::Builder::new()
                     .keep_alive(true)
+                    .half_close(true)
                     .max_buf_size(32768)
                     .timer(TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(30))
@@ -128,10 +144,29 @@ impl Inspector {
                 }
             }
         };
-        tokio::pin!(pump, serving);
+        let serve_with_up = async {
+            tokio::pin!(up, serving);
+            tokio::select! {
+                biased;
+                res = &mut serving => res,
+                up_res = &mut up => match up_res {
+                    Ok(_) => serving.await,
+                    Err(e) => Err(e),
+                },
+            }
+        };
+        tokio::pin!(serve_with_up, down);
         tokio::select! {
-            result=&mut serving=>{result?;pump.await.map(|_|())},
-            result=&mut pump=>{result?;serving.await}
+            res = &mut serve_with_up => {
+                res?;
+                // serving 已正常结束并释放 http_io；冲刷残余响应字节并向客户端发送 FIN，
+                // 不再等待客户端先关闭读端，避免 Connection: close 场景下连接任务滞留。
+                down.await.map(|_| ())
+            }
+            down_res = &mut down => {
+                down_res?;
+                serve_with_up.await
+            }
         }
     }
     async fn exchange(&self, mut req: Request<Incoming>) -> io::Result<Response<BoxBody>> {
@@ -191,12 +226,14 @@ impl Inspector {
                     .unwrap_or("/"),
             )
         };
-        let authority = strip_default_port(scheme, raw_authority);
+        let preserve_origin_port = parts.uri.scheme_str().is_none()
+            || (downstream_h2 && base.scheme_str() == Some(scheme));
+        let authority = authority_with_origin_port(scheme, raw_authority, &base, preserve_origin_port);
         let url = format!("{scheme}://{authority}{path_and_query}");
         let mut headers = header_pairs(&parts.headers);
         // HTTP/2 下主机名位于 `:authority`，补齐 `Host` 供规则与脚本读取。
         if !authority.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
-            headers.push(("Host".into(), authority.to_owned()));
+            headers.push(("Host".into(), authority.into_owned()));
         }
         let mut message = Message {
             url,
@@ -324,6 +361,20 @@ impl Inspector {
         let host = target.host().ok_or_else(|| err("HTTP URL missing host"))?;
         let https = target.scheme_str() == Some("https");
         let port = target.port_u16().unwrap_or(if https { 443 } else { 80 });
+        let requested_https = requested.scheme_str() == Some("https");
+        let requested_port = requested
+            .port_u16()
+            .unwrap_or(if requested_https { 443 } else { 80 });
+        let unchanged_endpoint = requested_https == https
+            && requested_port == port
+            && requested
+                .host()
+                .is_some_and(|h| h.eq_ignore_ascii_case(host));
+        let explicit_proxy_uri = parts.uri.scheme_str().is_some() && !downstream_h2;
+        let dial_target = match &self.original_target {
+            Some(orig) if unchanged_endpoint && !explicit_proxy_uri => orig.clone(),
+            _ => TargetAddr::from_host(host, port),
+        };
         // 跨主机重写不再匹配 Router。请求脚本点名的策略组或节点只影响这一次上游连接。
         let outbound = if let Some(name) = script_policy.as_deref() {
             match self.scripts.policy_outbound(name, host, port) {
@@ -347,8 +398,7 @@ impl Inspector {
         .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "HTTP upstream establish limit"))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let timed_out = |_| io::Error::new(io::ErrorKind::TimedOut, "HTTP upstream establish timeout");
-        let tcp = tokio::time::timeout_at(deadline, outbound
-            .connect_tcp(&TargetAddr::from_host(host, port)))
+        let tcp = tokio::time::timeout_at(deadline, outbound.connect_tcp(&dial_target))
             .await.map_err(timed_out)??;
         let (stream, h2): (oryn_outbound::BoxStream, bool) = if https {
             let alpn: Vec<&[u8]> = if upgrading {
@@ -436,10 +486,16 @@ impl Inspector {
             }));
             (tx.send_request(outgoing).await.map_err(err)?, driver)
         } else {
-            let (mut tx, connection) = tokio::time::timeout_at(deadline,
-                hyper::client::conn::http1::handshake(TokioIo::new(stream)))
-                .await.map_err(timed_out)?
-                .map_err(err)?;
+            let (mut tx, connection) = tokio::time::timeout_at(
+                deadline,
+                hyper::client::conn::http1::Builder::new()
+                    .ignore_invalid_headers_in_responses(true)
+                    .allow_spaces_after_header_name_in_responses(true)
+                    .handshake(TokioIo::new(stream)),
+            )
+            .await
+            .map_err(timed_out)?
+            .map_err(err)?;
             drop(establish);
             let driver = Driver(tokio::task::spawn_local(async move {
                 let _ = connection.with_upgrades().await;
@@ -673,6 +729,38 @@ fn strip_default_port<'a>(scheme: &str, authority: &'a str) -> &'a str {
         _ => return authority,
     };
     authority.strip_suffix(default).unwrap_or(authority)
+}
+/// 透明拦截的非默认端口连接（如 `force-http-engine-hosts` 的 `:8000` / `:4480` / `:4483`）下，
+/// 部分客户端会在 `Host` / `:authority` 中省略端口号；构造消息 URL 时补回实际连接端口，
+/// 避免脚本匹配丢端口或回源误拨默认 80/443。
+fn authority_with_origin_port<'a>(
+    scheme: &str,
+    raw: &'a str,
+    base: &Uri,
+    preserve_origin_port: bool,
+) -> std::borrow::Cow<'a, str> {
+    let stripped = strip_default_port(scheme, raw.trim());
+    if !preserve_origin_port || stripped.is_empty() {
+        return std::borrow::Cow::Borrowed(stripped);
+    }
+    let has_port = stripped
+        .parse::<http::uri::Authority>()
+        .ok()
+        .and_then(|a| a.port_u16())
+        .is_some();
+    if !has_port {
+        if let Some(port) = base.port_u16() {
+            let default = match scheme {
+                "https" => Some(443),
+                "http" => Some(80),
+                _ => None,
+            };
+            if default != Some(port) {
+                return std::borrow::Cow::Owned(format!("{stripped}:{port}"));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(stripped)
 }
 pub(crate) fn sanitize_accept_encoding(h: &mut http::HeaderMap) {
     let Some(raw) = h
@@ -1247,7 +1335,7 @@ mod tests {
                     scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
                     plan: Rc::new(oryn_http_inspect::compile_module(&ir, &Default::default(), &Default::default()).unwrap()),
                     outbound: Arc::new(SlowTls(counts.clone())),
-                    origin: "https://fixture.test".into(), skip_verify: true,
+                    origin: "https://fixture.test".into(), original_target: None, skip_verify: true,
                     transactions: Some(transactions.clone()),
                     bodies: Arc::new(Semaphore::new(body_budget_pages(6 * 1024 * 1024))),
                     upstream_establish: upstream_establish.clone(),
@@ -1353,7 +1441,7 @@ mod tests {
                 let inspector = Inspector {
                     scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
                     plan: Rc::new(oryn_http_inspect::compile_module(&ir, &Default::default(), &Default::default()).unwrap()),
-                    outbound: Arc::new(Peer(addr)), origin: "http://fixture.test".into(), skip_verify: false,
+                    outbound: Arc::new(Peer(addr)), origin: "http://fixture.test".into(), original_target: None, skip_verify: false,
                     transactions: Some(transactions.clone()), upstream_establish: upstream_establish.clone(),
                     bodies: Arc::new(Semaphore::new(body_budget_pages(6 * 1024 * 1024))),
                     max_body: oryn_http_inspect::MAX_BODY,
@@ -1411,7 +1499,7 @@ request if ${request.header['X-Select']} == "new" then script("new.js") with req
             let inspector = Inspector {
                 scripts: Arc::new(crate::scripts::ScriptHost::new(None)), plan: Rc::new(plan),
                 outbound: Arc::new(Peer("127.0.0.1:1".parse().unwrap())),
-                origin:"http://fixture.test".into(), skip_verify:false,
+                origin:"http://fixture.test".into(), original_target: None, skip_verify:false,
                 transactions:Some(Arc::new(Semaphore::new(32))),
                 bodies:Arc::new(Semaphore::new(body_budget_pages(6 * 1024 * 1024))),
                 upstream_establish: Arc::new(Semaphore::new(8)),
@@ -1455,7 +1543,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
             let resources=[("old.js".into(),b"$done({body:$response.body+'|'+$response.headers['X-State']});".as_slice().into()),
                 ("new.js".into(),b"$done({body:'wrong'});".as_slice().into())].into();
             let plan=oryn_http_inspect::compile_module(&ir,&Default::default(),&resources).unwrap();
-            let inspector=Inspector { scripts:Arc::new(crate::scripts::ScriptHost::new(None)),plan:Rc::new(plan),outbound:Arc::new(Peer(addr)),origin:"http://fixture.test".into(),skip_verify:false,transactions:Some(Arc::new(Semaphore::new(32))),bodies:Arc::new(Semaphore::new(body_budget_pages(6*1024*1024))),upstream_establish:Arc::new(Semaphore::new(8)),max_body:oryn_http_inspect::MAX_BODY };
+            let inspector=Inspector { scripts:Arc::new(crate::scripts::ScriptHost::new(None)),plan:Rc::new(plan),outbound:Arc::new(Peer(addr)),origin:"http://fixture.test".into(),original_target:None,skip_verify:false,transactions:Some(Arc::new(Semaphore::new(32))),bodies:Arc::new(Semaphore::new(body_budget_pages(6*1024*1024))),upstream_establish:Arc::new(Semaphore::new(8)),max_body:oryn_http_inspect::MAX_BODY };
             let (app,server)=tokio::io::duplex(65536);
             let serving=tokio::task::spawn_local(inspector.serve(server,false));
             let (mut client,driver)=hyper::client::conn::http1::handshake(TokioIo::new(app)).await.unwrap();
@@ -1534,6 +1622,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
             } else {
                 "http://fixture.test".into()
             },
+            original_target: None,
             skip_verify: upstream_h2, // 测试上游是独立自签 CA；产品默认严格验证。
             transactions: Some(Arc::new(Semaphore::new(32))),
             upstream_establish: Arc::new(Semaphore::new(8)),
@@ -1764,6 +1853,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                         plan: Rc::new(plan),
                         outbound: Arc::new(Marked { tag: "DIRECT", addr: None, hits: direct_hits.clone() }),
                         origin: "http://example.test".into(),
+                        original_target: None,
                         skip_verify: false,
                         transactions: Some(Arc::new(Semaphore::new(4))),
                         upstream_establish: Arc::new(Semaphore::new(4)),
@@ -1840,6 +1930,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                     plan: Rc::new(plan),
                     outbound: Arc::new(Peer(addr)),
                     origin: "http://fixture.test".into(),
+                    original_target: None,
                     skip_verify: false,
                     transactions: Some(Arc::new(Semaphore::new(32))),
                     upstream_establish: Arc::new(Semaphore::new(8)),
@@ -1906,6 +1997,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                     plan: plan.clone(),
                     outbound: Arc::new(Peer(addr)),
                     origin: "http://fixture.test".into(),
+                    original_target: None,
                     skip_verify: false,
                     transactions: Some(Arc::new(Semaphore::new(32))),
                     upstream_establish: Arc::new(Semaphore::new(32)),
@@ -1981,6 +2073,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                 plan: Rc::new(plan),
                 outbound: Arc::new(Peer(addr)),
                 origin: "http://fixture.test:80".into(),
+                original_target: None,
                 skip_verify: false,
                 transactions: Some(Arc::new(Semaphore::new(8))),
                 upstream_establish: Arc::new(Semaphore::new(8)),
@@ -2067,6 +2160,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                 plan: Rc::new(plan),
                 outbound: Arc::new(Peer(addr)),
                 origin: "http://grpc.test".into(),
+                original_target: None,
                 skip_verify: false,
                 transactions: Some(Arc::new(Semaphore::new(16))),
                 upstream_establish: Arc::new(Semaphore::new(8)),
@@ -2185,6 +2279,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                 plan: Rc::new(Plan::default()),
                 outbound: Arc::new(Peer(addr)),
                 origin: "https://alt.example.test".into(),
+                original_target: None,
                 skip_verify: true,
                 transactions: Some(Arc::new(Semaphore::new(8))),
                 upstream_establish: Arc::new(Semaphore::new(8)),
@@ -2258,6 +2353,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                     plan: Rc::new(plan.clone()),
                     outbound: Arc::new(Peer(dummy_addr)),
                     origin: "https://head.example.test".into(),
+                    original_target: None,
                     skip_verify: true,
                     transactions: Some(Arc::new(Semaphore::new(8))),
                     upstream_establish: Arc::new(Semaphore::new(8)),
@@ -2417,6 +2513,7 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
                 plan: Rc::new(plan),
                 outbound: Arc::new(Peer(addr)),
                 origin: "http://etag.test".into(),
+                original_target: None,
                 skip_verify: true,
                 transactions: Some(Arc::new(Semaphore::new(8))),
                 upstream_establish: Arc::new(Semaphore::new(8)),
@@ -2466,6 +2563,197 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
             drop(client);
             driving.abort();
             serving.abort();
+            peer.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preserves_non_default_origin_port_and_original_target_unless_rewritten() {
+        struct RecordingPeer {
+            addr: std::net::SocketAddr,
+            dialed: Arc<std::sync::Mutex<Vec<TargetAddr>>>,
+        }
+        #[async_trait::async_trait]
+        impl Outbound for RecordingPeer {
+            fn tag(&self) -> &str { "record" }
+            fn kind(&self) -> &'static str { "test" }
+            async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<oryn_outbound::BoxStream> {
+                self.dialed.lock().unwrap().push(target.clone());
+                Ok(Box::new(tokio::net::TcpStream::connect(self.addr).await?))
+            }
+            async fn bind_udp(&self, _: &TargetAddr) -> io::Result<Box<dyn oryn_outbound::PacketConn>> {
+                Err(err("no UDP"))
+            }
+        }
+        tokio::task::LocalSet::new().run_until(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+            let seen_peer = Arc::clone(&seen);
+            let peer = tokio::task::spawn_local(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let seen = Arc::clone(&seen_peer);
+                    tokio::task::spawn_local(async move {
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                let host = req
+                                    .headers()
+                                    .get("host")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let uri = req.uri().to_string();
+                                seen.lock().unwrap().push((host, uri));
+                                Ok::<_, Infallible>(
+                                    Response::builder().status(200).body(full(b"ok".to_vec())).unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(socket), service)
+                            .await;
+                    });
+                }
+            });
+
+            let dialed = Arc::new(std::sync::Mutex::new(Vec::<TargetAddr>::new()));
+            let outbound = Arc::new(RecordingPeer {
+                addr,
+                dialed: Arc::clone(&dialed),
+            });
+
+            // 1) 未命中改写：直连 IP:8000 且 Host 省略端口，回源应保持原始 IP:8000 与原始 Host。
+            let empty_plan = Rc::new(Plan::default());
+            let orig_8000: std::net::SocketAddr = "198.51.100.7:8000".parse().unwrap();
+            let inspector_pass = Inspector {
+                scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                plan: empty_plan,
+                outbound: outbound.clone(),
+                origin: "http://198.51.100.7:8000".into(),
+                original_target: Some(TargetAddr::Ip(orig_8000)),
+                skip_verify: false,
+                transactions: Some(Arc::new(Semaphore::new(8))),
+                upstream_establish: Arc::new(Semaphore::new(8)),
+                bodies: Arc::new(Semaphore::new(body_budget_pages(1024 * 1024))),
+                max_body: oryn_http_inspect::MAX_BODY,
+            };
+            let (mut c1, s1) = tokio::io::duplex(8192);
+            let serve1 = tokio::task::spawn_local(inspector_pass.serve(s1, false));
+            c1.write_all(b"GET /chunk HTTP/1.1\r\nHost: edge.example.test\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp1 = Vec::new();
+            c1.read_to_end(&mut resp1).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp1).contains("200 OK"));
+            let _ = serve1.await;
+
+            // 2) 命中跨主机脚本：Host 省略 :4480 时 URL 仍补齐 :4480 以匹配脚本；
+            //    脚本改写目标主机并设置 `:authority` 伪首部，回源应拨新主机:80 且不因伪首部 502。
+            let ir = oryn_module::parse(
+                "[Script]\nredir = type=http-request, pattern=^http://(.+):4480/media/, script-path=r.js\n",
+                Some(oryn_module::ModuleFormat::Surge),
+            )
+            .unwrap();
+            let mut resources = oryn_http_inspect::Resources::new();
+            resources.insert(
+                "r.js".into(),
+                Arc::from(&b"const h = Object.assign({}, $request.headers, {Host:'cdn.example.test', ':authority':'cdn.example.test'}); $done({url:'http://cdn.example.test/media/ok', headers:h});"[..]),
+            );
+            let plan_redir = Rc::new(oryn_http_inspect::compile_module(&ir, &Default::default(), &resources).unwrap());
+            let orig_4480: std::net::SocketAddr = "198.51.100.7:4480".parse().unwrap();
+            let inspector_redir = Inspector {
+                scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                plan: plan_redir,
+                outbound: outbound.clone(),
+                origin: "http://198.51.100.7:4480".into(),
+                original_target: Some(TargetAddr::Ip(orig_4480)),
+                skip_verify: false,
+                transactions: Some(Arc::new(Semaphore::new(8))),
+                upstream_establish: Arc::new(Semaphore::new(8)),
+                bodies: Arc::new(Semaphore::new(body_budget_pages(1024 * 1024))),
+                max_body: oryn_http_inspect::MAX_BODY,
+            };
+            let (mut c2, s2) = tokio::io::duplex(8192);
+            let serve2 = tokio::task::spawn_local(inspector_redir.serve(s2, false));
+            c2.write_all(b"GET /media/1.m4s HTTP/1.1\r\nHost: 198.51.100.7\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp2 = Vec::new();
+            c2.read_to_end(&mut resp2).await.unwrap();
+            assert!(String::from_utf8_lossy(&resp2).contains("200 OK"));
+            let _ = serve2.await;
+
+            let dialed_targets = dialed.lock().unwrap().clone();
+            assert_eq!(
+                dialed_targets,
+                vec![
+                    TargetAddr::Ip(orig_8000),
+                    TargetAddr::Domain("cdn.example.test".into(), 80),
+                ]
+            );
+            let seen_reqs = seen.lock().unwrap().clone();
+            assert_eq!(
+                seen_reqs,
+                vec![
+                    ("edge.example.test".into(), "/chunk".into()),
+                    ("cdn.example.test".into(), "/media/ok".into()),
+                ]
+            );
+            peer.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serves_http1_response_after_client_half_close() {
+        tokio::task::LocalSet::new().run_until(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = tokio::task::spawn_local(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(|_req: Request<Incoming>| async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .body(full(b"streamed-after-half-close".to_vec()))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await;
+            });
+
+            let inspector = Inspector {
+                scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                plan: Rc::new(Plan::default()),
+                outbound: Arc::new(Peer(addr)),
+                origin: "http://halfclose.test:8000".into(),
+                original_target: None,
+                skip_verify: false,
+                transactions: Some(Arc::new(Semaphore::new(8))),
+                upstream_establish: Arc::new(Semaphore::new(8)),
+                bodies: Arc::new(Semaphore::new(body_budget_pages(1024 * 1024))),
+                max_body: oryn_http_inspect::MAX_BODY,
+            };
+            let (mut client, server) = tokio::io::duplex(8192);
+            let serving = tokio::task::spawn_local(inspector.serve(server, false));
+            client
+                .write_all(b"GET /video.m4s HTTP/1.1\r\nHost: halfclose.test:8000\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            // 客户端发完请求后立即半关闭写端（SHUT_WR），仍继续读取完整响应。
+            client.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp);
+            assert!(text.contains("200 OK"), "{text}");
+            assert!(text.contains("streamed-after-half-close"), "{text}");
+            let serve_res = serving.await.unwrap();
+            assert!(serve_res.is_ok(), "unexpected serve error: {serve_res:?}");
             peer.abort();
         })
         .await;

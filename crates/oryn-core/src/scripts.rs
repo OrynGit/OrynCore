@@ -457,6 +457,7 @@ impl ScriptHost {
         if let Some(headers) = result["headers"].as_object() {
             m.headers = headers
                 .iter()
+                .filter(|(k, _)| !k.starts_with(':'))
                 .filter_map(|(k, v)| match v {
                     Value::String(s) => Some((k.clone(), s.clone())),
                     Value::Number(n) => Some((k.clone(), n.to_string())),
@@ -479,6 +480,9 @@ impl ScriptHost {
                             .ok_or_else(|| io::Error::other("invalid full header value"))?
                             .into(),
                     ))
+                })
+                .filter(|item: &io::Result<(String, String)>| {
+                    item.as_ref().map_or(true, |(k, _)| !k.starts_with(':'))
                 })
                 .collect::<io::Result<Vec<_>>>()?;
         }

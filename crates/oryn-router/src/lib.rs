@@ -136,6 +136,7 @@ struct CompiledRule {
 pub struct Router {
     outbound_count: usize,
     mitm: oryn_config::MitmSpec,
+    force_http_hosts: Vec<String>,
     reject: usize,
     rules: Vec<CompiledRule>,
     /// 规则本身（非规则集）是否要看首包（`PROTOCOL,HTTP` 等）。
@@ -187,6 +188,7 @@ impl Router {
             static_package_rules,
             referenced_rule_sets,
             mitm: config.mitm.clone(),
+            force_http_hosts: config.force_http_hosts.clone(),
             reject: config
                 .outbound_index("REJECT")
                 .unwrap_or(config.direct_index()),
@@ -265,10 +267,18 @@ impl Router {
         }
         if self.mitm.auto_quic_block
             && ctx.is_quic
-            && ctx
-                .domain
-                .as_deref()
-                .is_some_and(|d| self.mitm.matches(d, ctx.destination.port()))
+            && ctx.domain.as_deref().is_some_and(|d| {
+                let port = ctx.destination.port();
+                let force_http = self.force_http_hosts.iter().any(|s| {
+                    oryn_config::listed_host_matches(
+                        s,
+                        Some(d),
+                        port,
+                        oryn_config::ListedPort::Connection,
+                    )
+                });
+                self.mitm.matches_with_force_http(d, port, force_http)
+            })
         {
             return RouteDecision {
                 outbound: self.reject,
@@ -823,5 +833,30 @@ rules:
         assert!(!r_with.needs_package(&other));
         r_with.set_mode(Mode::Global);
         assert!(!r_with.needs_package(&other));
+    }
+
+    #[test]
+    fn mitm_auto_quic_block_respects_force_http_engine_hosts() {
+        let mut cfg = parse_config(
+            "mitm:\n  enabled: true\n  hostnames:\n    - '*.edge.test'\nrules:\n  - MATCH,DIRECT\n",
+        )
+        .unwrap();
+        cfg.force_http_hosts = vec!["*:4483".into()];
+        let store = Arc::new(RuleSetStore::new(&cfg.providers));
+        let r = Router::new(&cfg, store, Arc::new(GeoIp::default()));
+
+        let mut hit = ctx("1.2.3.4:4483", Some("a.edge.test"), Network::Udp);
+        hit.is_quic = true;
+        let decision = r.route(&hit);
+        assert_eq!(cfg.outbounds[decision.outbound].name, "REJECT");
+        assert_eq!(r.rule_text(decision.rule), "MITM,QUIC,REJECT");
+
+        let mut other_port = ctx("1.2.3.4:9999", Some("a.edge.test"), Network::Udp);
+        other_port.is_quic = true;
+        assert_eq!(tag(&r, &cfg, &other_port), "DIRECT");
+
+        let mut other_host = ctx("1.2.3.4:4483", Some("other.test"), Network::Udp);
+        other_host.is_quic = true;
+        assert_eq!(tag(&r, &cfg, &other_host), "DIRECT");
     }
 }

@@ -355,10 +355,27 @@ async fn run_session_io(
     // QUIC 嗅探：路由前先收集首批数据报
     let mut override_destination = false;
     let global_quic_block = ctx.block_quic() == "always" && destination.port() == 443;
+    let force_http_udp = state.config.force_http_hosts.iter().any(|s| {
+        if oryn_config::listed_host_matches(
+            s,
+            flow.domain.as_deref(),
+            destination.port(),
+            oryn_config::ListedPort::Connection,
+        ) {
+            return true;
+        }
+        // 直连 IP 尚未嗅探 SNI 时，只对显式列出目标端口的 `host:port`（如 `*:4483`）嗅探 QUIC，
+        // 避免无端口项误触其他无关 UDP 端口。
+        flow.domain.is_none()
+            && s.trim()
+                .rsplit_once(':')
+                .and_then(|(h, p)| p.parse::<u16>().ok().filter(|_| !h.is_empty()))
+                == Some(destination.port())
+    });
     let mitm_quic_block = ctx.block_quic() != "never"
         && state.config.mitm.enabled
         && state.config.mitm.auto_quic_block
-        && state.config.mitm.has_port(destination.port());
+        && (state.config.mitm.has_port(destination.port()) || force_http_udp);
     let sniffer_quic = !fake_ip && sniff::quic_applies(&state.config.sniffer, &flow);
     if !fake_ip && (sniffer_quic || global_quic_block || mitm_quic_block) {
         let mut probe = QuicProbe::new();
@@ -368,6 +385,14 @@ async fn run_session_io(
                 Ok(Some(payload)) => {
                     if let Some(result) = probe.push_any(payload) {
                         if let Some(domain) = result {
+                            let sni_force_http = state.config.force_http_hosts.iter().any(|s| {
+                                oryn_config::listed_host_matches(
+                                    s,
+                                    Some(domain.as_str()),
+                                    destination.port(),
+                                    oryn_config::ListedPort::Connection,
+                                )
+                            });
                             if sniffer_quic {
                                 if let Some(s) =
                                     sniff::accept_quic(&state.config.sniffer, domain.clone())
@@ -375,13 +400,21 @@ async fn run_session_io(
                                     flow.set_domain(s.domain, DomainSource::Sniffed);
                                     override_destination = s.override_destination;
                                 } else if mitm_quic_block
-                                    && state.config.mitm.matches(&domain, destination.port())
+                                    && state.config.mitm.matches_with_force_http(
+                                        &domain,
+                                        destination.port(),
+                                        sni_force_http,
+                                    )
                                 {
                                     // `sniffer.skip_domain` 不应绕过 MITM 自动阻断 QUIC。
                                     flow.set_domain(domain, DomainSource::Sniffed);
                                 }
                             } else if mitm_quic_block
-                                && state.config.mitm.matches(&domain, destination.port())
+                                && state.config.mitm.matches_with_force_http(
+                                    &domain,
+                                    destination.port(),
+                                    sni_force_http,
+                                )
                             {
                                 flow.set_domain(domain, DomainSource::Sniffed);
                             }

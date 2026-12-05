@@ -969,7 +969,10 @@ impl EngineCtx {
                     match c.network {
                         oryn_router::Network::Tcp => plan_changed || !c.modified.get(),
                         oryn_router::Network::Udp => {
-                            block_quic && (c.protocol.get() == "quic" || state.config.mitm.has_port(port))
+                            block_quic
+                                && (c.protocol.get() == "quic"
+                                    || state.config.mitm.has_port(port)
+                                    || force_http)
                         }
                     }
                 });

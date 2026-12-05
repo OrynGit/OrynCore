@@ -227,6 +227,15 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             loop {
                 match oryn_sniff::sniff_tls(&first) {
                     oryn_sniff::Sniff::Found(host) => {
+                        let sni_raw = raw
+                            || state.config.raw_tcp_hosts.iter().any(|s| {
+                                oryn_config::listed_host_matches(
+                                    s,
+                                    Some(host.as_str()),
+                                    destination.port(),
+                                    oryn_config::ListedPort::Connection,
+                                )
+                            });
                         let sni_force_http = force_http
                             || state.config.force_http_hosts.iter().any(|s| {
                                 oryn_config::listed_host_matches(
@@ -236,7 +245,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                                     oryn_config::ListedPort::Connection,
                                 )
                             });
-                        mitm = !raw
+                        mitm = !sni_raw
                             && state
                                 .config
                                 .mitm
@@ -327,6 +336,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                 plan: state.http_plan.clone(),
                 outbound: resolved.leaf.clone(),
                 origin,
+                original_target: Some(target),
                 skip_verify: state.config.mitm.skip_server_cert_verify,
                 transactions: state.http_transactions.clone(),
                 upstream_establish: ctx.http_upstream_establish.clone(),
