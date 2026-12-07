@@ -13,7 +13,7 @@ use ts_keys::{MachinePublicKey, NodeState};
 /// 单个 MapResponse 上限：须容下 256 个对端的完整 netmap（见 snapshot::MAX_PEERS）。
 pub const MAX_MAP: usize = 1024 * 1024;
 const MAX_HTTP: usize = 64 * 1024;
-const CAP: ts_capabilityversion::CapabilityVersion =
+pub const CAP: ts_capabilityversion::CapabilityVersion =
     ts_capabilityversion::CapabilityVersion::CURRENT;
 
 /// Hostinfo.OS：与 tailscale `version.OS()` 一致（GOOS，Apple 平台写作 iOS / macOS）。
@@ -24,6 +24,19 @@ pub fn host_os() -> &'static str {
         "macos" => "macOS",
         os => os,
     }
+}
+
+/// Hostinfo；`region` 为本机 home DERP（map 请求时上报）。
+pub fn hostinfo(spec: &TailscaleSpec, region: Option<u16>) -> Value {
+    let mut info = json!({
+        "Hostname": spec.hostname.as_deref().unwrap_or("oryn"),
+        "OS": host_os(),
+        "IPNVersion": "Oryn/0.0.1",
+    });
+    if let Some(region) = region {
+        info["NetInfo"] = json!({ "PreferredDERP": region });
+    }
+    info
 }
 
 pub async fn transport(dialer: &dyn Dialer, url: &url::Url) -> io::Result<BoxStream> {
@@ -41,8 +54,9 @@ pub async fn transport_with(
 }
 
 /// 连接 DERP 节点：`insecure` 对应 DERPMap 里的 `InsecureForTests`（非 127.0.0.1 走 HTTPS
-/// 时跳过证书链校验，仅校验握手签名）；`fallback_ips` 用于 `HostName` 仅作 SNI/无 DNS 解析时
-/// 回退直连 DERPMap 给出的 `IPv4` / `IPv6`（OrynCore#43）。
+/// 时跳过证书链校验，仅校验握手签名）；`fallback_ips` 是 DERPMap 给出的 `IPv4` / `IPv6`，
+/// 当 `HostName` 是域名（常见于内网自建节点仅作 SNI/证书名、无公网 DNS）时优先直连显式 IP，
+/// 全部失败再回退按 `HostName` 拨号（与官方 derphttp_client 一致，OrynCore#43）。
 pub async fn transport_derp(
     dialer: &dyn Dialer,
     url: &url::Url,
@@ -64,21 +78,46 @@ pub async fn transport_derp(
         .parse()
         .map(|ip| TargetAddr::Ip(std::net::SocketAddr::new(ip, port)))
         .unwrap_or_else(|_| TargetAddr::Domain(host_unbracketed.into(), port));
-    let stream = match dialer.dial_tcp(&target).await {
-        Ok(stream) => stream,
-        Err(first_err) => {
+    let stream = match &target {
+        TargetAddr::Domain(_, _) if !fallback_ips.is_empty() => {
             let mut connected = None;
+            let mut last_err = None;
             for ip in fallback_ips {
-                if let Ok(stream) = dialer
+                match dialer
                     .dial_tcp(&TargetAddr::Ip(std::net::SocketAddr::new(*ip, port)))
                     .await
                 {
-                    connected = Some(stream);
-                    break;
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
                 }
             }
-            connected.ok_or(first_err)?
+            match connected {
+                Some(stream) => stream,
+                None => match dialer.dial_tcp(&target).await {
+                    Ok(stream) => stream,
+                    Err(e) => return Err(last_err.unwrap_or(e)),
+                },
+            }
         }
+        _ => match dialer.dial_tcp(&target).await {
+            Ok(stream) => stream,
+            Err(first_err) => {
+                let mut connected = None;
+                for ip in fallback_ips {
+                    if let Ok(stream) = dialer
+                        .dial_tcp(&TargetAddr::Ip(std::net::SocketAddr::new(*ip, port)))
+                        .await
+                    {
+                        connected = Some(stream);
+                        break;
+                    }
+                }
+                connected.ok_or(first_err)?
+            }
+        },
     };
     if url.scheme() == "http" && host_unbracketed == "127.0.0.1" {
         return Ok(stream);
@@ -285,54 +324,27 @@ impl Control {
         let driver = Task(tokio::spawn(async move {
             let _ = driver.await;
         }));
-        let mut ctl = Self {
+        // 注册另行进行（login.rs）：交互登录要长轮询，且可能换 node key
+        Ok(Self {
             sender,
             _driver: driver,
             url,
-        };
-        let register = json!({"Version":u16::from(CAP),"NodeKey":keys.node_keys.public.to_string(),
-            "Hostinfo":{"Hostname":spec.hostname.as_deref().unwrap_or("oryn"),"OS":host_os(),"IPNVersion":"Oryn/0.0.1"},
-            "Auth":spec.auth_key.as_ref().map(|key| json!({"AuthKey":key})),"Ephemeral":spec.ephemeral});
-        let mut response = ctl.post("/machine/register", register).await?;
-        let result: Value =
-            serde_json::from_slice(&response.all(MAX_HTTP).await?).map_err(io::Error::other)?;
-        if result["MachineAuthorized"].as_bool() != Some(true)
-            || result["NodeKeyExpired"].as_bool() == Some(true)
-            || result["Error"].as_str().is_some_and(|s| !s.is_empty())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Tailscale registration denied; supply a valid auth-key or approve the device",
-            ));
-        }
-        Ok(ctl)
+        })
+    }
+    /// 一次 RegisterRequest，返回控制面的 RegisterResponse。
+    pub async fn register(&mut self, body: Value) -> io::Result<Value> {
+        let mut response = self.post("/machine/register", body).await?;
+        serde_json::from_slice(&response.all(MAX_HTTP).await?).map_err(io::Error::other)
     }
     async fn post(&mut self, path: &str, body: Value) -> io::Result<Body> {
-        let bytes = Bytes::from(serde_json::to_vec(&body).map_err(io::Error::other)?);
-        let uri = self.url.join(path).map_err(io::Error::other)?.to_string();
-        let req = http::Request::post(uri)
-            .header("content-type", "application/json")
-            .body(())
-            .map_err(io::Error::other)?;
-        self.sender = self
-            .sender
-            .clone()
-            .ready()
-            .await
-            .map_err(io::Error::other)?;
-        let (response, mut tx) = self
-            .sender
-            .send_request(req, false)
-            .map_err(io::Error::other)?;
-        tx.send_data(bytes, true).map_err(io::Error::other)?;
-        let response = response.await.map_err(io::Error::other)?;
-        if !response.status().is_success() {
-            return Err(err("Tailscale control HTTP request failed"));
+        post(&mut self.sender, &self.url, path, body).await
+    }
+    /// 共用同一条 h2 连接、可在另一个任务里发请求（端点更新不能打断 map 流的读取）。
+    pub fn poster(&self) -> Poster {
+        Poster {
+            sender: self.sender.clone(),
+            url: self.url.clone(),
         }
-        Ok(Body {
-            stream: response.into_body(),
-            pending: Bytes::new(),
-        })
     }
     pub async fn map(
         &mut self,
@@ -340,11 +352,76 @@ impl Control {
         keys: &NodeState,
         region: Option<u16>,
         stream: bool,
+        endpoints: &[(std::net::SocketAddr, u8)],
     ) -> io::Result<Body> {
-        self.post("/machine/map",json!({"Version":u16::from(CAP), "NodeKey": keys.node_keys.public.to_string(),
-            "DiscoKey":keys.disco_keys.public.to_string(),"Stream":stream,"KeepAlive":true,"OmitPeers":!stream,
-            "Hostinfo":{"Hostname":spec.hostname.as_deref().unwrap_or("oryn"),"OS":host_os(),"IPNVersion":"Oryn/0.0.1",
-                "NetInfo":{"PreferredDERP":region.unwrap_or(0)}},"Endpoints":[]})).await
+        self.post("/machine/map", map_body(spec, keys, region, stream, endpoints))
+            .await
+    }
+}
+
+/// MapRequest。`Endpoints` 与 `EndpointTypes` 是平行数组（tailcfg.MapRequest，类型为整数）。
+pub fn map_body(
+    spec: &TailscaleSpec,
+    keys: &NodeState,
+    region: Option<u16>,
+    stream: bool,
+    endpoints: &[(std::net::SocketAddr, u8)],
+) -> Value {
+    json!({"Version":u16::from(CAP), "NodeKey": keys.node_keys.public.to_string(),
+        "DiscoKey":keys.disco_keys.public.to_string(),"Stream":stream,"KeepAlive":true,"OmitPeers":!stream,
+        "Hostinfo":hostinfo(spec, Some(region.unwrap_or(0))),
+        "Endpoints": endpoints.iter().map(|(a, _)| a.to_string()).collect::<Vec<_>>(),
+        "EndpointTypes": endpoints.iter().map(|(_, t)| *t).collect::<Vec<_>>()})
+}
+
+async fn post(
+    sender: &mut h2::client::SendRequest<Bytes>,
+    url: &url::Url,
+    path: &str,
+    body: Value,
+) -> io::Result<Body> {
+    let bytes = Bytes::from(serde_json::to_vec(&body).map_err(io::Error::other)?);
+    let uri = url.join(path).map_err(io::Error::other)?.to_string();
+    let req = http::Request::post(uri)
+        .header("content-type", "application/json")
+        .body(())
+        .map_err(io::Error::other)?;
+    *sender = sender.clone().ready().await.map_err(io::Error::other)?;
+    let (response, mut tx) = sender.send_request(req, false).map_err(io::Error::other)?;
+    tx.send_data(bytes, true).map_err(io::Error::other)?;
+    let response = response.await.map_err(io::Error::other)?;
+    if !response.status().is_success() {
+        return Err(err("Tailscale control HTTP request failed"));
+    }
+    Ok(Body {
+        stream: response.into_body(),
+        pending: Bytes::new(),
+    })
+}
+
+/// 在控制连接上另发请求（端点更新）。
+pub struct Poster {
+    sender: h2::client::SendRequest<Bytes>,
+    url: url::Url,
+}
+impl Poster {
+    /// 非流式 MapRequest 上报新端点（OmitPeers），响应体读完丢弃。
+    pub async fn endpoints(
+        &mut self,
+        spec: &TailscaleSpec,
+        keys: &NodeState,
+        region: Option<u16>,
+        endpoints: &[(std::net::SocketAddr, u8)],
+    ) -> io::Result<()> {
+        let mut body = post(
+            &mut self.sender,
+            &self.url,
+            "/machine/map",
+            map_body(spec, keys, region, false, endpoints),
+        )
+        .await?;
+        let _ = body.all(MAX_MAP).await;
+        Ok(())
     }
 }
 
@@ -475,19 +552,33 @@ mod os_and_cert_tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use tokio::net::TcpListener;
 
-        struct LoopbackDialer(std::net::SocketAddr);
+        struct LoopbackDialer {
+            addr: std::net::SocketAddr,
+            domain_dials: std::sync::atomic::AtomicUsize,
+        }
         #[async_trait::async_trait]
         impl Dialer for LoopbackDialer {
             async fn dial_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
                 match target {
-                    TargetAddr::Ip(addr) if *addr == self.0 => {
-                        let s = tokio::net::TcpStream::connect(self.0).await?;
+                    TargetAddr::Ip(addr) if *addr == self.addr => {
+                        let s = tokio::net::TcpStream::connect(self.addr).await?;
                         Ok(Box::new(s))
                     }
                     TargetAddr::Domain(host, _) if host == "derp-999.invalid" => {
+                        self.domain_dials
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         Err(io::Error::new(io::ErrorKind::NotFound, "no dns"))
                     }
-                    _ => Err(io::Error::new(io::ErrorKind::ConnectionRefused, "unexpected target")),
+                    TargetAddr::Domain(host, _) if host == "derp-dns.example" => {
+                        self.domain_dials
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let s = tokio::net::TcpStream::connect(self.addr).await?;
+                        Ok(Box::new(s))
+                    }
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "unexpected target",
+                    )),
                 }
             }
         }
@@ -530,9 +621,15 @@ mod os_and_cert_tests {
             }
         });
 
-        let dialer = LoopbackDialer(addr);
+        let dialer = LoopbackDialer {
+            addr,
+            domain_dials: std::sync::atomic::AtomicUsize::new(0),
+        };
         let direct_url: url::Url = format!("https://127.0.0.1:{}/derp", addr.port()).parse().unwrap();
         let named_url: url::Url = format!("https://derp-999.invalid:{}/derp", addr.port())
+            .parse()
+            .unwrap();
+        let dns_fallback_url: url::Url = format!("https://derp-dns.example:{}/derp", addr.port())
             .parse()
             .unwrap();
         let fallback = [addr.ip()];
@@ -540,13 +637,18 @@ mod os_and_cert_tests {
         // 默认不跳过校验且无 pin：拒绝自签证书
         assert!(transport_derp(&dialer, &direct_url, None, false, &[]).await.is_err());
 
-        // Err 固定哈希拒绝；正确 sha256-raw:<hex> 与 HostName 不可解析时 IPv4 回退均成功
+        // Err 固定哈希拒绝；正确 sha256-raw:<hex> 且显式 IP 优先拨号（不触发无 DNS 域名的解析）
         let bad_pin = format!("sha256-raw:{}", "00".repeat(32));
         assert!(transport_derp(&dialer, &direct_url, Some(&bad_pin), false, &[]).await.is_err());
 
         let mut s = transport_derp(&dialer, &named_url, Some(&sha256_pin), false, &fallback)
             .await
-            .expect("sha256-raw self-signed DERP with IP fallback must succeed");
+            .expect("sha256-raw self-signed DERP with explicit IP must succeed");
+        assert_eq!(
+            dialer.domain_dials.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "explicit DERPMap IP must be dialed before HostName DNS"
+        );
         s.write_all(b"ping").await.unwrap();
         let mut echo = [0u8; 4];
         s.read_exact(&mut echo).await.unwrap();
@@ -559,6 +661,19 @@ mod os_and_cert_tests {
         s2.write_all(b"pong").await.unwrap();
         s2.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"pong");
+
+        // 显式 IP 不可达时回退按 HostName 拨号
+        let dead_ip: std::net::IpAddr = "192.0.2.9".parse().unwrap();
+        let mut s3 = transport_derp(&dialer, &dns_fallback_url, None, true, &[dead_ip])
+            .await
+            .expect("HostName fallback must succeed when explicit IP fails");
+        assert_eq!(
+            dialer.domain_dials.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        s3.write_all(b"fall").await.unwrap();
+        s3.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"fall");
 
         // 同时传错 pin + insecure=true 仍须被 PinnedVerifier 拒绝
         assert!(transport_derp(&dialer, &direct_url, Some(&bad_pin), true, &[]).await.is_err());

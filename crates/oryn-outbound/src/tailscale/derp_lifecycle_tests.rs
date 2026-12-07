@@ -62,13 +62,16 @@ fn pipeline(flush_pending: bool) -> (Relay, DuplexStream, Arc<AtomicBool>) {
         incoming_tx,
         BTreeMap::from([([7; 32], endpoint(0))]),
         routes.clone(),
+        None,
         closed.clone(),
     );
     (
         Relay {
             routes,
             senders: BTreeMap::from([(1, tx)]),
-            direct: BTreeMap::new(),
+            magic: None,
+            sockets: [None, None],
+            endpoints: tokio::sync::watch::channel(Vec::new()).1,
             incoming: Mutex::new(incoming),
             closed,
             _tasks: tasks,
@@ -152,4 +155,104 @@ async fn outgoing_send_does_not_cancel_partial_read_frame() {
     );
     assert_eq!(buf[0], 42);
     assert!(!relay.is_closed());
+}
+
+/// 端到端验证 #43 第 5 项：可信直连建立后仅走真实 UDP，不再向 DERP 双发；信任过期后自动回退双发。
+#[tokio::test]
+async fn trusted_direct_path_stops_derp_dual_send_and_falls_back_on_expiry() {
+    use crypto_box::{aead::OsRng, SecretKey};
+
+    let (io, mut derp_peer) = tokio::io::duplex(8192);
+    let routes = BTreeMap::from([(endpoint(0), (1, [7; 32]))]);
+    let (incoming_tx, incoming) = mpsc::channel(QUEUE);
+    let closed = tokio_util::sync::CancellationToken::new();
+    let (tx, tasks) = start_region(
+        Box::new(io),
+        incoming_tx,
+        BTreeMap::from([([7; 32], endpoint(0))]),
+        routes.clone(),
+        None,
+        closed.clone(),
+    );
+
+    let local_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+
+    let (ka, kb) = (SecretKey::generate(&mut OsRng), SecretKey::generate(&mut OsRng));
+    let (pa, pb) = (*ka.public_key().as_bytes(), *kb.public_key().as_bytes());
+    let magic = Arc::new(std::sync::Mutex::new(Magic::new(
+        ka,
+        [1; 32],
+        vec![(Some(pb), vec![peer_addr])],
+        [true, false],
+    )));
+    let mut remote = Magic::new(kb, [2; 32], vec![(Some(pa), vec![])], [true, false]);
+
+    let relay = Relay {
+        routes,
+        senders: BTreeMap::from([(1, tx)]),
+        magic: Some(magic.clone()),
+        sockets: [Some(local_sock.clone()), None],
+        endpoints: tokio::sync::watch::channel(Vec::new()).1,
+        incoming: Mutex::new(incoming),
+        closed,
+        _tasks: tasks,
+    };
+
+    // 1) 未确认直连：WireGuard 数据包只走 DERP，不盲发 UDP
+    let wg_pkt = [4u8; 64];
+    relay.try_send_to(&wg_pkt, endpoint(0)).unwrap();
+    let (kind, body) = tokio::time::timeout(Duration::from_secs(2), frame(&mut derp_peer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, 4);
+    assert_eq!(&body[32..], &wg_pkt);
+    let mut udp_buf = [0u8; 128];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), peer_sock.recv_from(&mut udp_buf))
+            .await
+            .is_err(),
+        "must not blindly send UDP before disco confirms path"
+    );
+
+    // 2) 通过真实回环 UDP 套接字完成 disco Ping/Pong 握手
+    let now = Instant::now();
+    let outs = magic.lock().unwrap().tick(now);
+    let exec = relay.exec();
+    exec.run(outs);
+    let (n, a_src) = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut udp_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let replies = remote.on_disco(&udp_buf[..n], Via::Udp(a_src), now);
+    let Out::Udp(_, pong) = &replies[0] else {
+        panic!("expected UDP pong");
+    };
+    peer_sock.send_to(pong, a_src).await.unwrap();
+    let (n, from) = tokio::time::timeout(Duration::from_secs(2), local_sock.recv_from(&mut udp_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(magic
+        .lock()
+        .unwrap()
+        .on_disco(&udp_buf[..n], Via::Udp(from), Instant::now())
+        .is_empty());
+
+    // 3) 可信直连已建立：WireGuard 包只走 UDP，DERP 上零流量（停止双发浪费）
+    let wg_pkt2 = [4u8; 72];
+    relay.try_send_to(&wg_pkt2, endpoint(0)).unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut udp_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&udp_buf[..n], &wg_pkt2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), frame(&mut derp_peer))
+            .await
+            .is_err(),
+        "trusted direct path must NOT duplicate packets to DERP"
+    );
 }

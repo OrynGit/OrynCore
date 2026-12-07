@@ -42,7 +42,7 @@ mod ssh;
 mod ssr;
 mod stream_proxy;
 mod sudoku;
-mod tailscale;
+pub mod tailscale;
 #[cfg(feature = "tuic")]
 mod tuic;
 mod uot;
@@ -111,6 +111,10 @@ pub trait Outbound: Send + Sync {
         false
     }
     fn as_group(&self) -> Option<&GroupOutbound> {
+        None
+    }
+    /// Tailscale 出站（登录状态与登录 / 登出命令）。
+    fn as_tailscale(&self) -> Option<&tailscale::TailscaleOutbound> {
         None
     }
     fn session_control(&self) -> Option<Arc<dyn SessionControl>> {
@@ -192,6 +196,8 @@ pub(crate) fn build_leaf(
 ) -> Option<Arc<dyn Outbound>> {
     let name = spec.name.clone();
     let data_dir = deps.data_dir;
+    // 有 dialer-proxy 时 Tailscale 不做直连 UDP，只走 DERP（Oryn_dev/docs/oryncore/plans/plan-tailscale-disco.md）
+    let direct_udp = spec.dialer.is_none();
     let o: Arc<dyn Outbound> = match &spec.kind {
         OutboundKind::Group(_) => return None,
         OutboundKind::Tailscale(spec) => tailscale::TailscaleOutbound::new(
@@ -199,8 +205,8 @@ pub(crate) fn build_leaf(
             spec.clone(),
             dialer.clone(),
             deps.proxy_resolver.clone(),
-            datagrams.clone(),
             data_dir,
+            direct_udp,
         ),
         OutboundKind::Direct => Arc::new(DirectOutbound::new(name, deps.direct_dialer.clone())),
         OutboundKind::Reject => Arc::new(RejectOutbound::new(name)),

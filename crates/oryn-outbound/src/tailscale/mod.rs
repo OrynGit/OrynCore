@@ -2,6 +2,8 @@
 //! 不监听入站；普通代理、身份 DNS 和 peer 流量分别沿现有接口运行。
 mod control;
 mod derp;
+mod login;
+mod magic;
 mod snapshot;
 
 use crate::{BoxStream, Dialer, Outbound, PacketConn, Resolver, SessionControl, TailnetDnsAnswer};
@@ -49,10 +51,12 @@ struct Session {
     spec: TailscaleSpec,
     dialer: Arc<dyn Dialer>,
     resolver: Arc<dyn Resolver>,
-    datagrams: Arc<dyn oryn_udp::DatagramFactory>,
     data_dir: Option<PathBuf>,
     state: RwLock<State>,
     notify: Notify,
+    login: Mutex<login::LoginState>,
+    /// 没有 dialer-proxy：允许直连 UDP 与 disco（OrynCore#41、#43）。
+    direct_udp: bool,
 }
 pub struct TailscaleOutbound {
     tag: String,
@@ -64,8 +68,8 @@ impl TailscaleOutbound {
         spec: TailscaleSpec,
         dialer: Arc<dyn Dialer>,
         resolver: Arc<dyn Resolver>,
-        datagrams: Arc<dyn oryn_udp::DatagramFactory>,
         data_dir: Option<&Path>,
+        direct_udp: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             tag,
@@ -73,7 +77,6 @@ impl TailscaleOutbound {
                 spec,
                 dialer,
                 resolver,
-                datagrams,
                 data_dir: data_dir.map(Path::to_path_buf),
                 state: RwLock::new(State {
                     ready: None,
@@ -82,13 +85,146 @@ impl TailscaleOutbound {
                     task: None,
                 }),
                 notify: Notify::new(),
+                login: Mutex::new(login::LoginState::default()),
+                direct_udp,
             }),
         })
     }
+    /// `tailscale_status`：登录状态、等待中的登录 URL、本机 key 到期时间与地址。
+    pub fn status(&self) -> serde_json::Value {
+        let session = &self.session;
+        let login = session.login.lock().unwrap_or_else(|e| e.into_inner());
+        let state = session.state.read().unwrap_or_else(|e| e.into_inner());
+        let (expiry, addresses) = state.ready.as_ref().map_or((None, Vec::new()), |r| {
+            (
+                r.snapshot.expiry,
+                r.snapshot.own_ips.iter().map(|ip| ip.to_string()).collect(),
+            )
+        });
+        let now = snapshot::now();
+        serde_json::json!({
+            "proxy": self.tag,
+            "enabled": session.spec.enabled,
+            "state": if session.spec.enabled { login.phase.name() } else { "disabled" },
+            "auth_url": (login.phase == login::Phase::NeedsLogin).then(|| login.auth_url.clone()).flatten(),
+            "expiry": expiry,
+            "expiring_soon": expiry.is_some_and(|e| e - now <= login::EXPIRING_SOON_SECS),
+            "node": {
+                "hostname": session.spec.hostname.as_deref().unwrap_or("oryn"),
+                "addresses": addresses,
+            },
+            "user": login.user,
+            "error": login.error.clone().or_else(|| state.error.clone()),
+        })
+    }
+    /// `tailscale_login`：启动注册；`force` 时换新 key、不带 auth key 走浏览器登录。
+    pub fn login(&self, force: bool) -> io::Result<()> {
+        if !self.session.spec.enabled {
+            return Err(err(
+                "Tailscale is disabled; set oryn-tailscale-enabled: true",
+            ));
+        }
+        {
+            let mut login = self.session.login.lock().unwrap_or_else(|e| e.into_inner());
+            login.force |= force;
+            login.logout = false;
+            if matches!(login.phase, login::Phase::LoggedOut | login::Phase::Failed) {
+                login.phase = login::Phase::Idle;
+                login.error = None;
+            }
+        }
+        if force {
+            self.session.stop(false);
+        }
+        self.session.ensure_task();
+        Ok(())
+    }
+    /// `tailscale_logout`：向控制面登出并删除本地身份；之后不自动重新注册。
+    pub fn logout(&self) -> io::Result<()> {
+        if !self.session.spec.enabled {
+            return Err(err(
+                "Tailscale is disabled; set oryn-tailscale-enabled: true",
+            ));
+        }
+        {
+            let mut login = self.session.login.lock().unwrap_or_else(|e| e.into_inner());
+            login.logout = true;
+            login.force = false;
+            if login.phase == login::Phase::LoggedOut {
+                return Ok(());
+            }
+            login.phase = login::Phase::Idle;
+            login.error = None;
+        }
+        self.session.stop(false);
+        self.session.ensure_task();
+        Ok(())
+    }
 }
 impl Session {
+    /// 等待浏览器登录或已登出时立即失败，不让 Flow 等到超时（OrynCore#42）。
+    fn login_gate(&self) -> io::Result<()> {
+        match self.login.lock().unwrap_or_else(|e| e.into_inner()).phase {
+            login::Phase::NeedsLogin => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Tailscale login required; open the login URL from tailscale_status",
+            )),
+            login::Phase::LoggedOut => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Tailscale is logged out; run tailscale_login",
+            )),
+            _ => Ok(()),
+        }
+    }
+    /// 控制任务没有在跑就启动（首个 Flow 懒启动，或登录 / 登出命令主动启动）。
+    fn ensure_task(self: &Arc<Self>) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.asleep || !state.task.as_ref().is_none_or(|t| t.0.is_finished()) {
+            return;
+        }
+        state.error = None;
+        let weak = Arc::downgrade(self);
+        let spec = self.spec.clone();
+        let dialer = self.dialer.clone();
+        let dir = self.data_dir.clone();
+        state.task = Some(Task(tokio::spawn(async move {
+            let result = run(weak.clone(), spec, dialer, dir).await;
+            if let Some(s) = weak.upgrade() {
+                let is_logged_out = {
+                    let mut login = s.login.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(error) = &result {
+                        if error.kind() == io::ErrorKind::PermissionDenied
+                            && login.phase != login::Phase::LoggedOut
+                        {
+                            login.phase = login::Phase::Failed;
+                            login.error = Some(error.to_string());
+                        }
+                    }
+                    login.phase == login::Phase::LoggedOut
+                };
+                s.revoke(match result {
+                    Err(e) => Some(e.to_string()),
+                    Ok(()) if is_logged_out => None,
+                    Ok(()) => Some("Tailscale control stream stopped".into()),
+                });
+            }
+        })));
+    }
+    fn set_login(&self, phase: login::Phase, auth_url: Option<String>) {
+        let mut login = self.login.lock().unwrap_or_else(|e| e.into_inner());
+        login.phase = phase;
+        login.auth_url = auth_url;
+        if phase == login::Phase::LoggedOut {
+            login.user = None;
+        }
+        if phase != login::Phase::Failed {
+            login.error = None;
+        }
+        drop(login);
+        self.notify.notify_waiters();
+    }
     fn stop(&self, asleep: bool) {
-        let mut state = self.state.write().unwrap();
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(ready) = state.ready.take() {
             ready.tunnel.close();
         }
@@ -98,7 +234,7 @@ impl Session {
         self.notify.notify_waiters();
     }
     fn revoke(&self, message: Option<String>) {
-        let mut state = self.state.write().unwrap();
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if let Some(ready) = state.ready.take() {
             ready.tunnel.close();
         }
@@ -112,36 +248,22 @@ impl Session {
                 "Tailscale is disabled; set oryn-tailscale-enabled: true",
             ));
         }
+        self.login_gate()?;
         {
-            let mut state = self.state.write().unwrap();
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
             if state.asleep {
                 return Err(err("Tailscale is suspended"));
             }
-            if state.task.as_ref().is_none_or(|t| t.0.is_finished()) {
-                state.error = None;
-                let weak = Arc::downgrade(self);
-                let spec = self.spec.clone();
-                let dialer = self.dialer.clone();
-                let dir = self.data_dir.clone();
-                let datagrams = self.datagrams.clone();
-                state.task = Some(Task(tokio::spawn(async move {
-                    let result = run(weak.clone(), spec, dialer, datagrams, dir).await;
-                    if let Some(s) = weak.upgrade() {
-                        s.revoke(Some(match result {
-                            Err(e) => e.to_string(),
-                            Ok(()) => "Tailscale control stream stopped".into(),
-                        }));
-                    }
-                })));
-            }
         }
+        self.ensure_task();
         control::timed(async {
             loop {
                 let notified = self.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
+                self.login_gate()?;
                 {
-                    let state = self.state.read().unwrap();
+                    let state = self.state.read().unwrap_or_else(|e| e.into_inner());
                     if state.asleep {
                         return Err(err("Tailscale is suspended"));
                     }
@@ -232,11 +354,16 @@ impl Session {
         Ok(socket)
     }
     fn current(&self, ready: &Ready) -> bool {
-        self.state.read().unwrap().ready.as_ref().is_some_and(|r| {
-            r.snapshot.generation == ready.snapshot.generation
-                && Arc::ptr_eq(&r.tunnel, &ready.tunnel)
-                && r.snapshot.valid()
-        })
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
+            .as_ref()
+            .is_some_and(|r| {
+                r.snapshot.generation == ready.snapshot.generation
+                    && Arc::ptr_eq(&r.tunnel, &ready.tunnel)
+                    && r.snapshot.valid()
+            })
     }
 }
 impl Drop for Session {
@@ -323,6 +450,9 @@ impl Outbound for TailscaleOutbound {
     fn kind(&self) -> &'static str {
         "tailscale"
     }
+    fn as_tailscale(&self) -> Option<&TailscaleOutbound> {
+        Some(self)
+    }
     fn session_control(&self) -> Option<Arc<dyn SessionControl>> {
         Some(self.session.clone())
     }
@@ -353,7 +483,7 @@ impl Outbound for TailscaleOutbound {
         self.session
             .state
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .ready
             .as_ref()
             .filter(|r| r.snapshot.valid())
@@ -570,7 +700,7 @@ impl PacketConn for Packets {
             ));
         }
         {
-            let mut destinations = self.destinations.lock().unwrap();
+            let mut destinations = self.destinations.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = destinations.iter().position(|d| *d == target) {
                 destinations.remove(pos);
             } else if destinations.len() >= 16 {
@@ -586,7 +716,12 @@ impl PacketConn for Packets {
                 return Err(err("Tailscale UDP identity or routes changed"));
             }
             let (n, from) = self.udp.recv_from(buf).await?;
-            if self.destinations.lock().unwrap().contains(&from) {
+            if self
+                .destinations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&from)
+            {
                 return Ok((n, TargetAddr::Ip(from)));
             }
         }
@@ -598,9 +733,37 @@ struct Identity {
     version: u8,
     control_url: String,
     keys: PersistState,
+    /// 最近一次换下的 node 公钥（版本 2 起）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_node_key: Option<String>,
 }
-fn identity(spec: &TailscaleSpec, dir: Option<&Path>) -> io::Result<NodeState> {
-    use std::io::{Read, Write};
+const IDENTITY_VERSION: u8 = 2;
+/// 原子写身份文件：唯一临时文件 0600 后改名，失败时清理临时文件。
+fn save_identity(path: &Path, identity: &Identity) -> io::Result<()> {
+    use std::io::Write;
+    let nonce: u64 = rand::random();
+    let temp = path.with_file_name(format!("identity.{}.{nonce:016x}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> io::Result<()> {
+        let mut file = options.open(&temp)?;
+        file.write_all(&serde_json::to_vec(identity).map_err(io::Error::other)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+fn identity(spec: &TailscaleSpec, dir: Option<&Path>) -> io::Result<(PathBuf, Identity)> {
+    use std::io::Read;
     let root = dir.ok_or_else(|| err("Tailscale requires a persistent data directory"))?;
     std::fs::create_dir_all(root)?;
     let mut namespace = root.to_path_buf();
@@ -639,38 +802,53 @@ fn identity(spec: &TailscaleSpec, dir: Option<&Path>) -> io::Result<NodeState> {
             }
             let identity: Identity = serde_json::from_slice(&bytes)
                 .map_err(|_| err("invalid Tailscale identity; refusing automatic reset"))?;
-            if identity.version != 1 || identity.control_url != spec.control_url {
+            // 版本 1 没有 old_node_key，按版本 2 读入，下次写入时升级
+            if !(1..=IDENTITY_VERSION).contains(&identity.version) {
+                return Err(err("unsupported Tailscale identity version"));
+            }
+            if identity.control_url != spec.control_url {
                 return Err(err("Tailscale state belongs to a different control server"));
             }
-            Ok(NodeState::from(identity.keys))
+            Ok((path, identity))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let keys = PersistState::default();
             let identity = Identity {
-                version: 1,
+                version: IDENTITY_VERSION,
                 control_url: spec.control_url.clone(),
-                keys: keys.clone(),
+                keys: PersistState::default(),
+                old_node_key: None,
             };
             // 先写临时文件再原子改名：中途崩溃只会留下临时文件，不会留下截断的 identity.json
             // （截断文件会被当成损坏而永久拒绝启动）
-            let temp = namespace.join("identity.json.tmp");
-            let _ = std::fs::remove_file(&temp);
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp)?;
-            file.write_all(&serde_json::to_vec(&identity).map_err(io::Error::other)?)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temp, &path)?;
-            Ok(NodeState::from(keys))
+            save_identity(&path, &identity)?;
+            Ok((path, identity))
         }
         Err(e) => Err(e),
     }
+}
+
+fn report_endpoints(
+    mut poster: control::Poster,
+    spec: TailscaleSpec,
+    keys: NodeState,
+    region: u16,
+    mut endpoints: tokio::sync::watch::Receiver<derp::Endpoints>,
+) -> Task {
+    Task(tokio::spawn(async move {
+        loop {
+            let current = endpoints.borrow_and_update().clone();
+            if !current.is_empty() {
+                if let Err(e) =
+                    control::timed(poster.endpoints(&spec, &keys, Some(region), &current)).await
+                {
+                    log::debug!("tailscale: endpoint update failed: {e}");
+                }
+            }
+            if endpoints.changed().await.is_err() {
+                break;
+            }
+        }
+    }))
 }
 
 /// 跨控制会话保留的状态：控制连接断开重连时，DERP 仍连着就沿用现有隧道，
@@ -699,16 +877,28 @@ async fn expiry_guard<F: std::future::Future<Output = io::Result<()>>>(
             biased;
             _ = tick.tick() => {
                 let Some(session) = weak.upgrade() else { return Ok(()); };
-                let expired = {
-                    let state = session.state.read().unwrap();
+                let (expired, own) = {
+                    let state = session.state.read().unwrap_or_else(|e| e.into_inner());
                     let now = snapshot::now();
-                    state.ready.as_ref().is_some_and(|ready| {
-                        ready.snapshot.expiry.into_iter()
+                    let expired = state.ready.as_ref().is_some_and(|ready| {
+                        ready
+                            .snapshot
+                            .expiry
+                            .into_iter()
                             .chain(ready.snapshot.peers.iter().filter_map(|peer| peer.expiry))
                             .any(|expiry| expiry <= now)
-                    })
+                    });
+                    let own = state
+                        .ready
+                        .as_ref()
+                        .is_some_and(|r| r.snapshot.expiry.is_some_and(|e| e <= now));
+                    (expired, own)
                 };
                 if expired {
+                    if own {
+                        // 本机 node key 到期：下次注册换新 key 并带上 OldNodeKey（OrynCore#42）
+                        session.login.lock().unwrap_or_else(|e| e.into_inner()).rotate = true;
+                    }
                     // 当前 WireGuard 仅支持整代撤销，保守关闭所有既有 Flow。
                     // 返回会丢弃整个控制 future（含连接与 carry），绝不在取消
                     // frame/read_exact 后继续使用同一个流。下一代重编译会滤掉
@@ -726,19 +916,12 @@ async fn run(
     weak: Weak<Session>,
     spec: TailscaleSpec,
     dialer: Arc<dyn Dialer>,
-    datagrams: Arc<dyn oryn_udp::DatagramFactory>,
     dir: Option<PathBuf>,
 ) -> io::Result<()> {
     loop {
         let result = expiry_guard(
             weak.clone(),
-            run_control(
-                weak.clone(),
-                spec.clone(),
-                dialer.clone(),
-                datagrams.clone(),
-                dir.clone(),
-            ),
+            run_control(weak.clone(), spec.clone(), dialer.clone(), dir.clone()),
         )
         .await;
         if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::Interrupted) {
@@ -753,7 +936,6 @@ async fn run_control(
     weak: Weak<Session>,
     spec: TailscaleSpec,
     dialer: Arc<dyn Dialer>,
-    datagrams: Arc<dyn oryn_udp::DatagramFactory>,
     dir: Option<PathBuf>,
 ) -> io::Result<()> {
     let mut delay = Duration::from_secs(1);
@@ -761,7 +943,7 @@ async fn run_control(
     loop {
         if weak
             .upgrade()
-            .is_some_and(|session| session.state.read().unwrap().asleep)
+            .is_some_and(|session| session.state.read().unwrap_or_else(|e| e.into_inner()).asleep)
         {
             return Ok(());
         }
@@ -770,7 +952,6 @@ async fn run_control(
             weak.clone(),
             spec.clone(),
             dialer.clone(),
-            datagrams.clone(),
             dir.clone(),
             &mut carry,
         )
@@ -813,12 +994,64 @@ async fn run_once(
     weak: Weak<Session>,
     spec: TailscaleSpec,
     dialer: Arc<dyn Dialer>,
-    datagrams: Arc<dyn oryn_udp::DatagramFactory>,
     dir: Option<PathBuf>,
     carry: &mut Option<Carry>,
 ) -> io::Result<()> {
     log::debug!("tailscale: opening identity");
-    let keys = identity(&spec, dir.as_deref())?;
+    let (path, mut ident) = identity(&spec, dir.as_deref())?;
+    let mut keys = NodeState::from(&ident.keys);
+    let Some(session) = weak.upgrade() else {
+        return Ok(());
+    };
+    let (logout, force, rotate) = {
+        let mut login = session.login.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::take(&mut login.logout),
+            std::mem::take(&mut login.force),
+            std::mem::take(&mut login.rotate),
+        )
+    };
+    session.set_login(login::Phase::Starting, None);
+    let mut ctl = control::timed(control::Control::connect(&spec, &keys, dialer.clone())).await?;
+    if logout {
+        login::logout(&mut ctl, &spec, &keys).await?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        *carry = None;
+        session.set_login(login::Phase::LoggedOut, None);
+        log::info!("tailscale: logged out");
+        return Ok(());
+    }
+    // 强制重新认证：换新 key、不带 auth key，走浏览器登录（与官方交互登录总是换 key 一致）
+    let notify = Arc::downgrade(&session);
+    drop(session);
+    let needs_login = move |url: String| {
+        if let Some(session) = notify.upgrade() {
+            log::info!("tailscale: waiting for browser login (see tailscale_status)");
+            session.set_login(login::Phase::NeedsLogin, Some(url));
+        }
+    };
+    let registered =
+        login::register(&mut ctl, &spec, &mut keys, rotate || force, !force, &needs_login).await?;
+    if let Some(old) = registered.rotated.clone() {
+        // 新 key 注册成功后才写回（官方同样只在成功后提交）；旧身份的隧道与路由随之作废
+        ident.version = IDENTITY_VERSION;
+        ident.keys = PersistState::from(&keys);
+        ident.old_node_key = Some(old);
+        save_identity(&path, &ident)?;
+        *carry = None;
+    }
+    let Some(session) = weak.upgrade() else {
+        return Ok(());
+    };
+    session.set_login(login::Phase::Running, None);
+    if registered.rotated.is_some() || registered.user.is_some() {
+        session.login.lock().unwrap_or_else(|e| e.into_inner()).user = registered.user;
+    }
+    drop(session);
     let scope = ring::digest::digest(
         &ring::digest::SHA256,
         format!("{}|{}", spec.control_url, keys.node_keys.public).as_bytes(),
@@ -827,9 +1060,10 @@ async fn run_once(
     .iter()
     .map(|b| format!("{b:02x}"))
     .collect::<String>();
-    let mut ctl = control::timed(control::Control::connect(&spec, &keys, dialer.clone())).await?;
     log::debug!("tailscale: registered");
-    let mut map = control::timed(ctl.map(&spec, &keys, None, true)).await?;
+    let mut map = control::timed(ctl.map(&spec, &keys, None, true, &[])).await?;
+    // 本机端点（STUN / 网卡）变化时经同一控制连接另发非流式 MapRequest 上报（OrynCore#41）
+    let mut reporter: Option<(usize, Task)> = None;
     let mut snapshot = carry
         .as_ref()
         .map(|c| c.snapshot.clone())
@@ -838,6 +1072,19 @@ async fn run_once(
     // 每个控制会话都要向控制面报一次 home DERP
     let mut announced = false;
     loop {
+        if let Some(c) = carry.as_ref() {
+            let current = Arc::as_ptr(&c.relay) as usize;
+            if reporter.as_ref().is_none_or(|(p, _)| *p != current) {
+                let task = report_endpoints(
+                    ctl.poster(),
+                    spec.clone(),
+                    keys.clone(),
+                    c.home,
+                    c.relay.endpoints(),
+                );
+                reporter = Some((current, task));
+            }
+        }
         // 到期由外层 expiry_guard 独立处理，不伪装成控制同步超时。
         // 普通 timer tick 不取消此 frame future，read_exact 可安全跨 tick 继续。
         let read = tokio::time::timeout(Duration::from_secs(90), map.frame());
@@ -880,7 +1127,12 @@ async fn run_once(
             let region = home
                 .or_else(|| next.regions.keys().next().copied())
                 .ok_or_else(|| err("Tailscale control returned no DERP region"))?;
-            let mut ack = control::timed(ctl.map(&spec, &keys, Some(region), false)).await?;
+            let endpoints = carry
+                .as_ref()
+                .map(|c| c.relay.endpoints().borrow().clone())
+                .unwrap_or_default();
+            let mut ack =
+                control::timed(ctl.map(&spec, &keys, Some(region), false, &endpoints)).await?;
             // 非流式更新无响应内容亦合法；有界消费。
             let _ = control::timed(ack.all(control::MAX_MAP)).await?;
             home = Some(region);
@@ -889,7 +1141,12 @@ async fn run_once(
         let Some(session) = weak.upgrade() else {
             return Ok(());
         };
-        let published = session.state.read().unwrap().ready.clone();
+        let published = session
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
+            .clone();
         // 软变化（上下线、DNS 记录 / 解析器）且 exit node 选择不变：只换快照，隧道与 Flow 保留
         if change != snapshot::Change::Hard && carry.is_some() {
             if let Some(current) = published {
@@ -897,15 +1154,16 @@ async fn run_once(
                 if exit_peer == current.exit_peer {
                     snapshot = next;
                     if change == snapshot::Change::Soft {
-                        session.state.write().unwrap().ready = Some(Arc::new(Ready {
-                            scope: current.scope.clone(),
-                            snapshot: snapshot.clone(),
-                            tunnel: current.tunnel.clone(),
-                            endpoints: current.endpoints.clone(),
-                            accept_routes: current.accept_routes,
-                            exit_peer,
-                            exit_allow_lan: current.exit_allow_lan,
-                        }));
+                        session.state.write().unwrap_or_else(|e| e.into_inner()).ready =
+                            Some(Arc::new(Ready {
+                                scope: current.scope.clone(),
+                                snapshot: snapshot.clone(),
+                                tunnel: current.tunnel.clone(),
+                                endpoints: current.endpoints.clone(),
+                                accept_routes: current.accept_routes,
+                                exit_peer,
+                                exit_allow_lan: current.exit_allow_lan,
+                            }));
                         session.notify.notify_waiters();
                     }
                     if let Some(c) = carry.as_mut() {
@@ -927,8 +1185,13 @@ async fn run_once(
             ));
         }
         let region = home.ok_or_else(|| err("Tailscale control returned no DERP region"))?;
+        let Some(session) = weak.upgrade() else {
+            return Ok(());
+        };
+        let (resolver, direct) = (session.resolver.clone(), session.direct_udp);
+        drop(session);
         let relay =
-            derp::Relay::start(&snapshot, &keys, dialer.clone(), datagrams.clone(), region).await?;
+            derp::Relay::start(&snapshot, &keys, dialer.clone(), resolver, direct, region).await?;
         let exit_peer = select_exit(&snapshot, spec.exit_node.as_deref())?;
         let wire = WireGuardSpec {
             peers: snapshot
@@ -936,7 +1199,13 @@ async fn run_once(
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    derp::wire_peer(p, i, spec.accept_routes == Some(true), exit_peer == Some(i))
+                    derp::wire_peer(
+                        p,
+                        i,
+                        spec.accept_routes == Some(true),
+                        exit_peer == Some(i),
+                        direct,
+                    )
                 })
                 .collect(),
             private_key: keys.node_keys.private.to_crypto_box().to_bytes(),
@@ -980,7 +1249,7 @@ async fn run_once(
             home: region,
         });
         {
-            let mut state = session.state.write().unwrap();
+            let mut state = session.state.write().unwrap_or_else(|e| e.into_inner());
             state.error = None;
             state.ready = Some(Arc::new(Ready {
                 scope: scope.clone(),
@@ -1022,7 +1291,7 @@ mod tests {
             "PacketFilter":[{"SrcIPs":["*"],"IPProto":[17],"DstPorts":[{"IP":"8.8.8.8/32","Ports":{"First":53,"Last":53}},{"IP":"192.168.1.5/32","Ports":{"First":53,"Last":53}}]}]
         })).unwrap();
         let wire = WireGuardSpec {
-            peers: vec![derp::wire_peer(&snapshot.peers[0], 0, false, true)],
+            peers: vec![derp::wire_peer(&snapshot.peers[0], 0, false, true, true)],
             private_key: [1; 32],
             address_v4: Some(("100.64.0.1".parse().unwrap(), 32)),
             address_v6: None,
@@ -1036,7 +1305,7 @@ mod tests {
             tcp_buffers: Default::default(),
         };
         let datagrams = Arc::new(oryn_udp::UdpFactory);
-        let tunnel = Tunnel::with_factory(wire, datagrams.clone());
+        let tunnel = Tunnel::with_factory(wire, datagrams);
         let ready = Ready {
             scope: "test".into(),
             snapshot,
@@ -1056,8 +1325,8 @@ mod tests {
             spec,
             Arc::new(crate::DirectDialer::new(resolver.clone())),
             resolver,
-            datagrams,
             None,
+            true,
         );
         let public = TargetAddr::Domain("public.example".into(), 53);
         assert_eq!(
@@ -1085,6 +1354,60 @@ mod tests {
             .is_err());
         tunnel.close();
     }
+    /// 等待浏览器登录 / 已登出时 Flow 立即失败；状态只在 needs-login 时给出 URL；登出清除 user 与错误（OrynCore#42）
+    #[tokio::test]
+    async fn login_gate_and_status() {
+        let config = oryn_config::parse_config(
+            "proxies: [{name: T, type: tailscale, oryn-tailscale-enabled: true, hostname: lab}]",
+        )
+        .unwrap();
+        let oryn_config::OutboundKind::Tailscale(spec) = config.outbounds[0].kind.clone() else {
+            panic!()
+        };
+        let resolver = Arc::new(TestResolver);
+        let ts = TailscaleOutbound::new(
+            "T".into(),
+            spec,
+            Arc::new(crate::DirectDialer::new(resolver.clone())),
+            resolver,
+            None,
+            true,
+        );
+        assert_eq!(ts.status()["state"], "idle");
+        ts.session.set_login(
+            login::Phase::NeedsLogin,
+            Some("https://login.example/a/1".into()),
+        );
+        let status = ts.status();
+        assert_eq!(status["state"], "needs-login");
+        assert_eq!(status["auth_url"], "https://login.example/a/1");
+        assert_eq!(status["node"]["hostname"], "lab");
+        let start = std::time::Instant::now();
+        let e = ts
+            .connect_tcp(&TargetAddr::Domain("peer".into(), 80))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "must not wait for a timeout"
+        );
+        ts.session.set_login(login::Phase::Running, None);
+        ts.session.login.lock().unwrap().user = Some("Alice".into());
+        assert!(ts.status()["auth_url"].is_null());
+        assert_eq!(ts.status()["user"], "Alice");
+        ts.session.set_login(login::Phase::LoggedOut, None);
+        assert!(ts.status()["user"].is_null());
+        assert!(ts.status()["error"].is_null());
+        assert!(ts
+            .connect_tcp(&TargetAddr::Domain("peer".into(), 80))
+            .await
+            .is_err());
+        // login 清除已登出状态（没有数据目录，任务随即失败，这里只看状态迁移）
+        ts.login(false).unwrap();
+        assert_ne!(ts.status()["state"], "logged-out");
+    }
     #[test]
     fn persistent_identity_and_control_binding() {
         let dir = std::env::temp_dir().join(format!(
@@ -1103,9 +1426,42 @@ mod tests {
         else {
             panic!()
         };
-        let a = identity(&spec, Some(&dir)).unwrap();
-        let b = identity(&spec, Some(&dir)).unwrap();
-        assert_eq!(a.node_keys.public, b.node_keys.public);
+        let (path, a) = identity(&spec, Some(&dir)).unwrap();
+        let (_, b) = identity(&spec, Some(&dir)).unwrap();
+        let public = |i: &Identity| NodeState::from(&i.keys).node_keys.public;
+        assert_eq!(public(&a), public(&b));
+        assert_eq!(a.version, IDENTITY_VERSION);
+        // 版本 1 文件（没有 old_node_key）照常读入（OrynCore#42）
+        let mut v1 = serde_json::to_value(&a).unwrap();
+        v1["version"] = 1.into();
+        std::fs::write(&path, serde_json::to_vec(&v1).unwrap()).unwrap();
+        let (_, c) = identity(&spec, Some(&dir)).unwrap();
+        assert_eq!(public(&c), public(&a));
+        assert!(c.old_node_key.is_none());
+        // 换 key 后原子写回：新 key 与旧公钥都保留，权限 0600
+        let mut rotated = c;
+        let mut keys = NodeState::from(&rotated.keys);
+        let old = keys.node_keys.public.to_string();
+        keys.node_keys = ts_keys::NodeKeyPair::random();
+        rotated.keys = PersistState::from(&keys);
+        rotated.old_node_key = Some(old.clone());
+        rotated.version = IDENTITY_VERSION;
+        save_identity(&path, &rotated).unwrap();
+        let (_, d) = identity(&spec, Some(&dir)).unwrap();
+        assert_eq!(public(&d), keys.node_keys.public);
+        assert_eq!(d.old_node_key.as_deref(), Some(old.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let mut future = serde_json::to_value(&d).unwrap();
+        future["version"] = 9.into();
+        std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+        assert!(identity(&spec, Some(&dir)).is_err());
         spec.control_url = "https://other.invalid".into();
         assert!(identity(&spec, Some(&dir)).is_err());
         spec.control_url = "https://controlplane.tailscale.com".into();

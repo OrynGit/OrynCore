@@ -37,6 +37,15 @@ pub struct Peer {
     pub routes: Vec<oryn_config::IpCidr>,
     pub endpoints: Vec<std::net::SocketAddr>,
     pub online: bool,
+    /// 对端的 disco 公钥（`discokey:<hex>`），没有则不做 disco 探测（OrynCore#41）。
+    pub disco: Option<[u8; 32]>,
+}
+/// DERP 节点上的 STUN 服务：IP（DERPMap 给出的 IPv4 / IPv6）或主机名，端口缺省 3478。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StunServer {
+    pub host: String,
+    pub ips: Vec<IpAddr>,
+    pub port: u16,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AclRule {
@@ -70,8 +79,10 @@ pub struct Snapshot {
     pub derp_certs: BTreeMap<url::Url, String>,
     /// 声明 `InsecureForTests: true` 的 DERP 节点（含非 127.0.0.1 自建测试/内网节点）。
     pub derp_insecure: std::collections::BTreeSet<url::Url>,
-    /// DERPMap 给出的显式节点 IP（当 `HostName` 无 DNS 或作 SNI 虚拟名时作为拨号回退）。
+    /// DERPMap 给出的显式节点 IP（当 `HostName` 无 DNS 或作 SNI 虚拟名时作为拨号地址）。
     pub derp_ips: BTreeMap<url::Url, Vec<IpAddr>>,
+    /// 每个 region 的 STUN 服务（含 STUNOnly 节点；STUNPort 为 -1 的节点不在其中）。
+    pub stun: BTreeMap<u16, Vec<StunServer>>,
     pub dns_resolvers: Vec<std::net::SocketAddr>,
     pub dns_routes: BTreeMap<String, Vec<std::net::SocketAddr>>,
     pub dns_fallback: Vec<std::net::SocketAddr>,
@@ -361,6 +372,32 @@ fn parse_dns(value: &Value) -> io::Result<DnsConfigParts> {
     }
     Ok((defaults, routes, fallback))
 }
+fn disco_key(node: &Value) -> Option<[u8; 32]> {
+    let hex = node["DiscoKey"].as_str()?.strip_prefix("discokey:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    (out != [0; 32]).then_some(out)
+}
+fn stun_server(node: &Value) -> Option<StunServer> {
+    let port = match node["STUNPort"].as_i64().unwrap_or(0) {
+        0 => 3478,
+        n @ 1..=65535 => n as u16,
+        _ => return None, // -1 关闭 STUN
+    };
+    let host = node["HostName"].as_str().unwrap_or("").to_string();
+    let ips: Vec<IpAddr> = ["IPv4", "IPv6"]
+        .iter()
+        .filter_map(|k| node[*k].as_str())
+        .filter(|v| *v != "none")
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    (!host.is_empty() || !ips.is_empty()).then_some(StunServer { host, ips, port })
+}
 fn name(node: &Value) -> io::Result<String> {
     let name = node["Name"]
         .as_str()
@@ -417,6 +454,7 @@ impl Snapshot {
             && self.derp_certs == other.derp_certs
             && self.derp_insecure == other.derp_insecure
             && self.derp_ips == other.derp_ips
+            && self.stun == other.stun
             && self.expiry == other.expiry
             && self.authorized == other.authorized
             && self.peers.len() == other.peers.len()
@@ -429,6 +467,7 @@ impl Snapshot {
                     && a.expiry == b.expiry
                     && a.routes == b.routes
                     && a.endpoints == b.endpoints
+                    && a.disco == b.disco
             })
     }
     fn soft_eq(&self, other: &Snapshot) -> bool {
@@ -588,6 +627,7 @@ impl Snapshot {
         self.derp_certs.clear();
         self.derp_insecure.clear();
         self.derp_ips.clear();
+        self.stun.clear();
         let own_name = name(&self.own)?;
         if !own_name.is_empty() {
             self.records.insert(own_name, self.own_ips.clone());
@@ -656,6 +696,7 @@ impl Snapshot {
                     routes,
                     endpoints,
                     online: node["Online"].as_bool().unwrap_or(true),
+                    disco: disco_key(node),
                 });
             }
         }
@@ -716,6 +757,12 @@ impl Snapshot {
                 if let Some(nodes) = region["Nodes"].as_array() {
                     let mut urls = Vec::new();
                     for node in nodes {
+                        if let Some(server) = stun_server(node) {
+                            let list = self.stun.entry(id).or_default();
+                            if list.len() < 4 {
+                                list.push(server);
+                            }
+                        }
                         if node["STUNOnly"].as_bool() == Some(true) {
                             continue;
                         }
@@ -724,27 +771,37 @@ impl Snapshot {
                         if host.is_empty() || host.len() > 253 || port > 65535 {
                             return Err(err("invalid DERP server"));
                         }
+                        let cert = node["CertName"].as_str().filter(|c| !c.is_empty());
                         let insecure = node["InsecureForTests"].as_bool() == Some(true);
-                        // 本机 loopback 测试对端允许明文；非 127.0.0.1 节点走 HTTPS 并记录 InsecureForTests，
-                        // 与官方 derphttp_client 一致（OrynCore#43）。
-                        let scheme = if host == "127.0.0.1" && insecure {
+                        // 本机 loopback 测试对端（未显式配置 CertName 时）允许明文；
+                        // 其余节点（含非 127.0.0.1 的 InsecureForTests 与带 CertName 的自签节点）一律走 HTTPS（OrynCore#43）。
+                        let scheme = if host == "127.0.0.1" && insecure && cert.is_none() {
                             "http"
                         } else {
                             "https"
                         };
-                        let url: url::Url = format!("{scheme}://{host}:{port}/derp")
+                        let url_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                            format!("[{host}]")
+                        } else {
+                            host.to_string()
+                        };
+                        let url: url::Url = format!("{scheme}://{url_host}:{port}/derp")
                             .parse()
                             .map_err(io::Error::other)?;
                         if insecure {
                             self.derp_insecure.insert(url.clone());
                         }
-                        if let Some(cert) = node["CertName"].as_str().filter(|c| !c.is_empty()) {
+                        if let Some(cert) = cert {
                             if cert.len() > 253 + 11 {
                                 return Err(err("invalid DERP certificate name"));
                             }
                             self.derp_certs.insert(url.clone(), cert.to_string());
                         }
-                        let host_ip = host.parse::<IpAddr>().ok();
+                        let host_ip = host
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .parse::<IpAddr>()
+                            .ok();
                         let fallback_ips: Vec<IpAddr> = ["IPv4", "IPv6"]
                             .iter()
                             .filter_map(|k| node[*k].as_str())
@@ -932,9 +989,9 @@ mod tests {
         assert!(!s.subnet("8.8.8.8".parse().unwrap()));
         assert!(s.subnet("10.20.0.8".parse().unwrap()));
         let peer = &s.peers[0];
-        let ordinary = super::super::derp::wire_peer(peer, 0, true, false);
+        let ordinary = super::super::derp::wire_peer(peer, 0, true, false, true);
         assert!(!ordinary.allowed_ips.iter().any(|route| route.prefix() == 0));
-        let exit = super::super::derp::wire_peer(peer, 0, true, true);
+        let exit = super::super::derp::wire_peer(peer, 0, true, true, true);
         assert!(exit.allowed_ips.iter().any(|route| route.prefix() == 0));
         assert!(!exit
             .allowed_ips
@@ -1063,9 +1120,13 @@ mod tests {
         ]}}}}))
         .unwrap();
         assert_eq!(s.generation, generation + 1, "certificate change rebuilds DERP");
-        let wire = |i: usize| super::super::derp::wire_peer(&s.peers[i], i, false, false);
-        assert_eq!(wire(0).keepalive_secs, Some(25));
-        assert_eq!(wire(1).keepalive_secs, None);
+        let wire = |i: usize, direct: bool| {
+            super::super::derp::wire_peer(&s.peers[i], i, false, false, direct)
+        };
+        assert_eq!(wire(0, true).keepalive_secs, Some(25));
+        assert_eq!(wire(1, true).keepalive_secs, None);
+        // 配置 dialer-proxy（direct_udp = false）时一律关闭 WG 保活，避免纯 DERP 无谓发包
+        assert_eq!(wire(0, false).keepalive_secs, None);
 
         // 非 127.0.0.1 节点开启 InsecureForTests 与 IPv4/IPv6 回退应被记录且变更时触发硬切换（OrynCore#43）
         let gen2 = s.generation;
@@ -1081,6 +1142,58 @@ mod tests {
             s.derp_ips[derp_999],
             vec!["172.18.0.9".parse::<IpAddr>().unwrap()]
         );
+
+        // 裸 IPv6 HostName 正确拼装方括号 URL；127.0.0.1 带 CertName 时不降明文 HTTP
+        s.apply(json!({"DERPMap": {"Regions": {
+            "998": {"Nodes": [{"HostName": "2001:db8::9", "DERPPort": 8443, "CertName": format!("sha256-raw:{hash}")}]},
+            "997": {"Nodes": [{"HostName": "127.0.0.1", "DERPPort": 8443, "InsecureForTests": true, "CertName": format!("sha256-raw:{hash}")}]},
+            "996": {"Nodes": [{"HostName": "127.0.0.1", "DERPPort": 8080, "InsecureForTests": true, "STUNPort": -1}]}
+        }}}))
+        .unwrap();
+        assert_eq!(s.region_nodes[&998][0].as_str(), "https://[2001:db8::9]:8443/derp");
+        assert_eq!(s.region_nodes[&997][0].as_str(), "https://127.0.0.1:8443/derp");
+        assert_eq!(s.region_nodes[&996][0].as_str(), "http://127.0.0.1:8080/derp");
+        assert!(!s.stun.contains_key(&996));
+    }
+
+    #[test]
+    fn disco_key_and_stun_changes_trigger_hard_rebuild_and_keepalive() {
+        let mut s = Snapshot::default();
+        let mut peer = node(2, "disco.example.ts.net.");
+        peer["DiscoKey"] = json!(format!("discokey:{}", "11".repeat(32)));
+        s.apply(json!({
+            "Node": node(1, "oryn.example.ts.net."),
+            "Peers": [peer.clone()],
+            "DERPMap": {"Regions": {"1": {"Nodes": [
+                {"HostName": "derp.example", "IPv4": "198.51.100.1", "STUNPort": 3478}
+            ]}}}
+        }))
+        .unwrap();
+        assert_eq!(s.peers[0].disco, Some([0x11; 32]));
+        assert_eq!(s.stun[&1][0].port, 3478);
+        // 即使初始 Endpoints 为空，带 DiscoKey 的对端允许经 CallMeMaybe 打洞转直连，须开启 25s 保活
+        assert_eq!(
+            super::super::derp::wire_peer(&s.peers[0], 0, false, false, true).keepalive_secs,
+            Some(25)
+        );
+        // 对端重启轮换 DiscoKey 必须触发 Hard 换代
+        let gen1 = s.generation;
+        peer["DiscoKey"] = json!(format!("discokey:{}", "22".repeat(32)));
+        assert_eq!(s.apply(json!({"PeersChanged": [peer]})).unwrap(), Change::Hard);
+        assert_eq!(s.generation, gen1 + 1);
+        assert_eq!(s.peers[0].disco, Some([0x22; 32]));
+        // STUNOnly 节点变更同样触发 Hard 换代
+        let gen2 = s.generation;
+        assert_eq!(
+            s.apply(json!({"DERPMap": {"Regions": {"1": {"Nodes": [
+                {"HostName": "derp.example", "IPv4": "198.51.100.1", "STUNPort": 3478},
+                {"HostName": "stun.example", "IPv4": "198.51.100.2", "STUNPort": 3479, "STUNOnly": true}
+            ]}}}}))
+            .unwrap(),
+            Change::Hard
+        );
+        assert_eq!(s.generation, gen2 + 1);
+        assert_eq!(s.stun[&1].len(), 2);
     }
 
     #[test]
