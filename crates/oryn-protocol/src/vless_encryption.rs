@@ -50,9 +50,7 @@ const DEFAULT_PADDING: [EncryptionPadding; 3] = [
     },
 ];
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
+use crate::invalid;
 fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     SystemRandom::new()
@@ -262,6 +260,9 @@ impl Client {
         hello.extend(nfs_aead.seal(&[], &pfs_public)?);
         let (lengths, gaps) = padding(&self.spec.padding)?;
         let total = lengths.iter().sum::<usize>();
+        if !(34..=65553).contains(&total) {
+            return Err(invalid("VLESS Encryption padding length out of range"));
+        }
         let before_padding = hello.len();
         hello.extend(nfs_aead.seal(&[], &((total - 18) as u16).to_be_bytes())?);
         hello.extend(nfs_aead.seal(&[], &vec![0; total - 34])?);
@@ -604,6 +605,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         if let Some(c) = this.tx_ctr.as_mut() {
             c.apply_keystream(&mut header);
             this.pending[at..at + header.len()].copy_from_slice(&header);
+        }
+        // 加密后尽量立刻写出，消除额外 poll/flush 往返并防止不显式 flush 的消费方卡死。
+        if let Poll::Ready(Err(err)) = this.drain(cx) {
+            return Poll::Ready(Err(err));
         }
         Poll::Ready(Ok(n))
     }

@@ -123,7 +123,7 @@ fn cert_hash(hex: &str) -> io::Result<[u8; 32]> {
 
 /// 逐字节读取有限 HTTP 首部，不多读升级后的 Noise / DERP 数据。
 pub async fn headers(stream: &mut BoxStream) -> io::Result<(u16, Vec<(String, String)>)> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(256);
     while !bytes.ends_with(b"\r\n\r\n") {
         if bytes.len() >= 16 * 1024 {
             return Err(err("Tailscale HTTP headers exceed limit"));
@@ -378,7 +378,7 @@ impl Body {
         self.exact(&mut len).await?;
         let len = u32::from_le_bytes(len) as usize;
         if len > MAX_MAP {
-            return Err(err("Tailscale netmap exceeds 256 KiB limit"));
+            return Err(err("Tailscale netmap exceeds 1 MiB limit"));
         }
         let mut body = vec![0; len];
         self.exact(&mut body).await?;

@@ -7,9 +7,9 @@
 use std::io;
 
 use oryn_config::HttpSpec;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
-use crate::HttpUpgradeStream;
+use crate::{check_header_token, read_http_head, HttpUpgradeStream};
 
 const MAX_RESPONSE_HEAD: usize = 32 * 1024;
 
@@ -28,9 +28,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let host = spec.hosts.first().map(String::as_str).unwrap_or(authority);
+    check_header_token(&spec.method)?;
+    check_header_token(&spec.path)?;
+    check_header_token(host)?;
     let mut request =
         format!("{} {} HTTP/1.1\r\nHost: {host}\r\n", spec.method, spec.path).into_bytes();
     for (name, value) in &spec.headers {
+        if name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        check_header_token(name)?;
+        check_header_token(value)?;
         request.extend_from_slice(name.as_bytes());
         request.extend_from_slice(b": ");
         request.extend_from_slice(value.as_bytes());
@@ -40,21 +48,7 @@ where
     request.extend_from_slice(initial);
     stream.write_all(&request).await?;
     stream.flush().await?;
-    // 逐字节读到首部结束，不多读：之后的字节属于上层协议
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() >= MAX_RESPONSE_HEAD {
-            return Err(invalid("HTTP transport response head is too large"));
-        }
-        if stream.read_exact(&mut byte).await.is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "HTTP transport response truncated",
-            ));
-        }
-        head.push(byte[0]);
-    }
+    let head = read_http_head(&mut stream, MAX_RESPONSE_HEAD, "HTTP transport").await?;
     let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
     let line = String::from_utf8_lossy(line);
     let mut parts = line.trim_end().splitn(3, ' ');

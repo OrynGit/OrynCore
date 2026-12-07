@@ -10,37 +10,78 @@ pub fn evaluate(source: &str, env: &BTreeMap<String, String>) -> Result<bool, Pa
     if source.len() > 4096 {
         return Err(ParseError("requirement too large".into()));
     }
-    let lex = regex::Regex::new(
-        r#"\s*(?:([A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)*)|'([^']*)'|"([^"]*)"|(&&|\|\||>=|<=|!=|==|[()=<>!]))"#,
-    )
-    .unwrap();
-    let mut tokens = vec![];
-    let mut end = 0;
-    for c in lex.captures_iter(source) {
-        let m = c.get(0).unwrap();
-        if m.start() != end {
-            return Err(ParseError("invalid requirement token".into()));
+    let mut tokens = Vec::new();
+    let mut rest = source;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
         }
-        end = m.end();
-        if let Some(v) = c.get(1) {
-            // 全大写的是变量；其余裸词（`SYSTEM = iOS`）按字符串字面量处理，与带引号写法等价。
-            let word = v.as_str();
-            let value = if let Some(value) = env.get(word) {
-                value.clone()
-            } else if word.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
-                return Err(ParseError(format!("unknown requirement variable {word}")));
-            } else {
-                word.into()
-            };
-            tokens.push(Token::Value(value))
-        } else if let Some(v) = c.get(2).or_else(|| c.get(3)) {
-            tokens.push(Token::Value(v.as_str().into()))
-        } else {
-            tokens.push(Token::Op(c[4].into()))
+        let bytes = rest.as_bytes();
+        match bytes[0] {
+            b'\'' | b'"' => {
+                let q = bytes[0] as char;
+                let inner = &rest[1..];
+                let Some(end) = inner.find(q) else {
+                    return Err(ParseError("invalid requirement token".into()));
+                };
+                tokens.push(Token::Value(inner[..end].into()));
+                rest = &inner[end + 1..];
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                let end = bytes
+                    .iter()
+                    .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_'))
+                    .unwrap_or(bytes.len());
+                let word = &rest[..end];
+                // 全大写（允许数字和下划线）是变量；其余裸词（`SYSTEM = iOS`）按字符串字面量处理。
+                let value = if let Some(value) = env.get(word) {
+                    value.clone()
+                } else if word
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(ParseError(format!("unknown requirement variable {word}")));
+                } else {
+                    word.into()
+                };
+                tokens.push(Token::Value(value));
+                rest = &rest[end..];
+            }
+            b'0'..=b'9' => {
+                let mut end = 0;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                while end + 1 < bytes.len()
+                    && bytes[end] == b'.'
+                    && bytes[end + 1].is_ascii_digit()
+                {
+                    end += 1;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                }
+                let word = &rest[..end];
+                tokens.push(Token::Value(
+                    env.get(word).cloned().unwrap_or_else(|| word.into()),
+                ));
+                rest = &rest[end..];
+            }
+            _ => {
+                if bytes.len() >= 2
+                    && matches!(&bytes[..2], b"&&" | b"||" | b">=" | b"<=" | b"!=" | b"==")
+                {
+                    tokens.push(Token::Op(rest[..2].into()));
+                    rest = &rest[2..];
+                } else if matches!(bytes[0], b'(' | b')' | b'=' | b'<' | b'>' | b'!') {
+                    tokens.push(Token::Op(rest[..1].into()));
+                    rest = &rest[1..];
+                } else {
+                    return Err(ParseError("invalid requirement token".into()));
+                }
+            }
         }
-    }
-    if !source[end..].trim().is_empty() {
-        return Err(ParseError("invalid requirement expression".into()));
     }
     let mut p = Parser {
         tokens,

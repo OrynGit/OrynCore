@@ -3,8 +3,14 @@
 //! Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
 //! SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use ring::rand::{SecureRandom, SystemRandom};
-pub(super) struct Padding {
+use rand::{rngs::SmallRng, RngCore, SeedableRng};
+use std::cell::RefCell;
+
+thread_local! {
+    static PAD_RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+}
+
+pub(crate) struct Padding {
     stream: BoxStream,
     read: Vec<u8>,
     payload: Bytes,
@@ -14,7 +20,7 @@ pub(super) struct Padding {
     eof: bool,
 }
 impl Padding {
-    pub(super) fn new(stream: BoxStream) -> Self {
+    pub(crate) fn new(stream: BoxStream) -> Self {
         Self {
             stream,
             read: Vec::new(),
@@ -52,11 +58,19 @@ impl AsyncRead for Padding {
                 self.payload.advance(n);
                 return Poll::Ready(Ok(()));
             }
-            if self.reads >= 16 && !self.read.is_empty() {
-                self.payload = Bytes::from(std::mem::take(&mut self.read));
-                continue;
+            if self.reads >= 16 {
+                if !self.read.is_empty() {
+                    self.payload = Bytes::from(std::mem::take(&mut self.read));
+                    continue;
+                }
+                if self.eof {
+                    return Poll::Ready(Ok(()));
+                }
+                // 前 16 次填充记录结束后直通底层流，不再做临时缓冲和拷贝。
+                self.read = Vec::new();
+                return Pin::new(&mut self.stream).poll_read(cx, out);
             }
-            if self.reads < 16 && self.read.len() >= 4 {
+            if self.read.len() >= 4 {
                 let n = u16::from_be_bytes(self.read[..2].try_into().unwrap()) as usize;
                 let p = u16::from_be_bytes(self.read[2..4].try_into().unwrap()) as usize;
                 if n == 0 || p > 767 {
@@ -99,22 +113,18 @@ impl AsyncWrite for Padding {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let n = data.len().min(16384);
-        if self.writes < 16 {
-            let mut random = [0; 2];
-            SystemRandom::new()
-                .fill(&mut random)
-                .map_err(|_| err("random source failed"))?;
-            let pad = 256 + (u16::from_be_bytes(random) % 512) as usize;
-            let mut record = (n as u16).to_be_bytes().to_vec();
-            record.extend((pad as u16).to_be_bytes());
-            record.extend_from_slice(&data[..n]);
-            record.resize(record.len() + pad, 0);
-            self.pending = record.into();
-            self.writes += 1;
-        } else {
-            self.pending = Bytes::copy_from_slice(&data[..n]);
+        if self.writes >= 16 {
+            return Pin::new(&mut self.stream).poll_write(cx, data);
         }
+        let n = data.len().min(16384);
+        let pad = 256 + (PAD_RNG.with(|r| r.borrow_mut().next_u32()) as usize % 512);
+        let mut record = Vec::with_capacity(4 + n + pad);
+        record.extend_from_slice(&(n as u16).to_be_bytes());
+        record.extend_from_slice(&(pad as u16).to_be_bytes());
+        record.extend_from_slice(&data[..n]);
+        record.resize(4 + n + pad, 0);
+        self.pending = record.into();
+        self.writes += 1;
         Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

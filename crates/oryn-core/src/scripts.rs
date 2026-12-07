@@ -18,9 +18,16 @@ pub struct ScriptDone {
     pub body_modified: bool,
 }
 
+/// 脚本通过 `$surge` 发起的策略切换 / 模式切换事件，回传事件循环以同步 `EngineCtx`。
+pub(crate) enum ScriptControl {
+    Select { group: String, name: String },
+    Mode(oryn_config::Mode),
+}
+
 pub struct ScriptHost {
     generation: Arc<std::sync::atomic::AtomicU64>,
     network: std::sync::RwLock<Option<(Arc<oryn_dns::Routing>, Arc<oryn_dns::DnsEngine>)>>,
+    control_tx: std::sync::RwLock<Option<tokio::sync::mpsc::Sender<ScriptControl>>>,
     pub results: Mutex<BTreeMap<String, Value>>,
     pub notifications: Mutex<std::collections::VecDeque<Value>>,
     /// 运行时脚本/正文超限或执行异常（有界去重，完整重载时清空），经 `warnings` 控制命令暴露给用户。
@@ -30,7 +37,8 @@ pub struct ScriptHost {
     bg_slots: Arc<Semaphore>,
     http_pending: Arc<Semaphore>,
     bg_pending: Arc<Semaphore>,
-    store: Mutex<Arc<BTreeMap<String, String>>>,
+    store: Arc<Mutex<Arc<BTreeMap<String, String>>>>,
+    persist_lock: Arc<Mutex<()>>,
     path: Option<std::path::PathBuf>,
     max_heap: usize,
     bg_max_heap: usize,
@@ -39,27 +47,14 @@ pub struct ScriptHost {
 }
 impl ScriptHost {
     pub fn new(dir: Option<&std::path::Path>) -> Self {
-        Self::new_with_limits(
-            dir,
-            oryn_script::HEAP_LIMIT,
-            oryn_http_inspect::MAX_BODY,
-            256,
-        )
-    }
-    pub fn new_with_limits(
-        dir: Option<&std::path::Path>,
-        max_heap: usize,
-        max_body: usize,
-        max_scripts: usize,
-    ) -> Self {
         Self::new_with_pools(
             dir,
             1,
             1,
-            max_heap,
-            max_heap.min(8 << 20),
-            max_body,
-            max_scripts,
+            oryn_script::HEAP_LIMIT,
+            oryn_script::HEAP_LIMIT.min(8 << 20),
+            oryn_http_inspect::MAX_BODY,
+            256,
         )
     }
     pub fn new_with_pools(
@@ -75,10 +70,7 @@ impl ScriptHost {
         let store: BTreeMap<String, String> = path
             .as_ref()
             .and_then(|p| {
-                std::fs::metadata(p)
-                    .ok()
-                    .filter(|m| m.len() <= (oryn_script::MAX_STORE_BYTES * 2) as u64)
-                    .and_then(|_| std::fs::read(p).ok())
+                crate::providers::read_bounded(p, oryn_script::MAX_STORE_BYTES * 2).ok()
             })
             .and_then(|v| serde_json::from_slice::<BTreeMap<String, String>>(&v).ok())
             .filter(|m| {
@@ -90,6 +82,7 @@ impl ScriptHost {
         Self {
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             network: Default::default(),
+            control_tx: Default::default(),
             results: Mutex::new(BTreeMap::new()),
             notifications: Mutex::new(Default::default()),
             runtime_warnings: Mutex::new(Default::default()),
@@ -97,7 +90,8 @@ impl ScriptHost {
             bg_slots: Arc::new(Semaphore::new(bg_workers.max(1))),
             http_pending: Arc::new(Semaphore::new(64)),
             bg_pending: Arc::new(Semaphore::new(32)),
-            store: Mutex::new(Arc::new(store)),
+            store: Arc::new(Mutex::new(Arc::new(store))),
+            persist_lock: Arc::new(Mutex::new(())),
             path,
             max_heap,
             bg_max_heap,
@@ -105,11 +99,17 @@ impl ScriptHost {
             max_scripts,
         }
     }
+    pub(crate) fn set_control_sender(&self, tx: tokio::sync::mpsc::Sender<ScriptControl>) {
+        *self.control_tx.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
     pub fn max_scripts(&self) -> usize {
         self.max_scripts
     }
     pub fn record_runtime_warning(&self, warning: String) {
-        let mut queue = self.runtime_warnings.lock().unwrap();
+        let mut queue = self
+            .runtime_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let trimmed: String = warning.chars().take(512).collect();
         if queue.iter().any(|existing| existing == &trimmed) {
             return;
@@ -122,19 +122,25 @@ impl ScriptHost {
     pub fn runtime_warnings(&self) -> Vec<String> {
         self.runtime_warnings
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()
             .collect()
     }
     pub fn runtime_warning_count(&self) -> usize {
-        self.runtime_warnings.lock().unwrap().len()
+        self.runtime_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
     pub fn clear_runtime_warnings(&self) {
-        self.runtime_warnings.lock().unwrap().clear();
+        self.runtime_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     fn record_result(&self, name: &str, result: Value) {
-        let mut results = self.results.lock().unwrap();
+        let mut results = self.results.lock().unwrap_or_else(|e| e.into_inner());
         if results.len() >= 128 && !results.contains_key(name) {
             if let Some(first) = results.keys().next().cloned() {
                 results.remove(&first);
@@ -152,7 +158,7 @@ impl ScriptHost {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn set_network(&self, routing: Arc<oryn_dns::Routing>, dns: Arc<oryn_dns::DnsEngine>) {
-        *self.network.write().unwrap() = Some((routing, dns));
+        *self.network.write().unwrap_or_else(|e| e.into_inner()) = Some((routing, dns));
     }
     pub async fn execute(
         self: &Arc<Self>,
@@ -245,7 +251,7 @@ impl ScriptHost {
             binary: spec.binary,
             timeout: deadline.saturating_duration_since(std::time::Instant::now()),
             name: spec.name.clone(),
-            store: Arc::clone(&*self.store.lock().unwrap()),
+            store: Arc::clone(&*self.store.lock().unwrap_or_else(|e| e.into_inner())),
             max_heap: heap_limit,
             max_body: self.max_body,
         };
@@ -255,14 +261,20 @@ impl ScriptHost {
         let (routing, dns) = self
             .network
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .map(|(r, d)| (Some(r), Some(d)))
             .unwrap_or((None, None));
+        let control_tx = self
+            .control_tx
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let (output, _permit) = tokio::task::spawn_blocking(move || {
             let result = oryn_script::run(code.as_str(), input, move |options| {
                 if let Some(name) = options["control"].as_str() {
-                    return control(routing.as_deref(), name, &options).map(HostReply::Control);
+                    return control(routing.as_deref(), control_tx.as_ref(), name, &options)
+                        .map(HostReply::Control);
                 }
                 let url = options["url"].as_str().ok_or("script HTTP URL missing")?;
                 let headers: Vec<(String, String)> = options["headers"]
@@ -279,6 +291,9 @@ impl ScriptHost {
                     })
                     .unwrap_or_default();
                 let body = if let Some(b64) = options["body_base64"].as_str() {
+                    if b64.len() > host_max_body.saturating_mul(4) / 3 + 4 {
+                        return Err("script HTTP request body too large".into());
+                    }
                     use base64::Engine as _;
                     base64::engine::general_purpose::STANDARD
                         .decode(b64)
@@ -290,6 +305,9 @@ impl ScriptHost {
                         v => v.to_string().into_bytes(),
                     }
                 };
+                if body.len() > host_max_body {
+                    return Err("script HTTP request body too large".into());
+                }
                 let policy_name = options["policy"]
                     .as_str()
                     .or_else(|| options["node"].as_str())
@@ -369,10 +387,10 @@ impl ScriptHost {
         if self.generation.load(std::sync::atomic::Ordering::Relaxed) != epoch {
             return Err(io::Error::other("script cancelled by reload"));
         }
-        // 仅在发生写/删键时才拷贝持久存储并落盘，避免每次执行全量拷贝与写盘。
+        // 仅在发生写/删键时才拷贝持久存储并在后台阻塞池落盘，避免阻塞事件循环或因磁盘失败中止已完成的请求。
         if !output.store_delta.is_empty() {
-            let snapshot = {
-                let mut guard = self.store.lock().unwrap();
+            let changed = {
+                let mut guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
                 let mut next = (**guard).clone();
                 for (k, v) in output.store_delta {
                     match v {
@@ -388,25 +406,37 @@ impl ScriptHost {
                 if next.len() <= oryn_script::MAX_STORE_KEYS
                     && total_bytes <= oryn_script::MAX_STORE_BYTES
                 {
-                    let arc = Arc::new(next);
-                    *guard = Arc::clone(&arc);
-                    Some(arc)
+                    *guard = Arc::new(next);
+                    true
                 } else {
-                    None
+                    false
                 }
             };
-            if let (Some(store), Some(path)) = (snapshot, &self.path) {
-                let bytes = serde_json::to_vec(&*store)?;
-                let temp = path.with_extension("tmp");
-                std::fs::write(&temp, bytes)?;
-                std::fs::rename(temp, path)?;
+            if changed {
+                if let Some(path) = self.path.clone() {
+                    let store = Arc::clone(&self.store);
+                    let persist_lock = Arc::clone(&self.persist_lock);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _serial = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let snapshot =
+                            Arc::clone(&*store.lock().unwrap_or_else(|e| e.into_inner()));
+                        match serde_json::to_vec(&*snapshot)
+                            .map_err(io::Error::other)
+                            .and_then(|bytes| crate::providers::write_atomic(&path, &bytes))
+                        {
+                            Ok(()) => {}
+                            Err(e) => log::warn!("script store persist failed: {e}"),
+                        }
+                    })
+                    .await;
+                }
             }
         }
         for line in output.logs {
             log::info!("script {}: {line}", spec.name);
         }
         for n in output.notifications {
-            let mut queue = self.notifications.lock().unwrap();
+            let mut queue = self.notifications.lock().unwrap_or_else(|e| e.into_inner());
             if queue.len() == 16 {
                 queue.pop_front();
             }
@@ -576,7 +606,7 @@ impl ScriptHost {
     }
     /// 按策略组或节点名选出这条请求的叶子出站。名称必须与 `tag` 完全一致。
     pub fn policy_outbound(&self, policy: &str, host: &str, port: u16) -> io::Result<Arc<dyn Outbound>> {
-        let guard = self.network.read().unwrap();
+        let guard = self.network.read().unwrap_or_else(|e| e.into_inner());
         let routing = guard.as_ref().map(|(routing, _)| routing).ok_or_else(|| io::Error::other("script policy routing is unavailable"))?;
         let index = routing.outbounds.iter().position(|outbound| outbound.tag() == policy).ok_or_else(|| io::Error::other(format!("unknown script policy {policy}")))?;
         let target = oryn_config::TargetAddr::from_host(host, port);
@@ -638,15 +668,16 @@ fn take_script_policy(result: &Value, message: &mut Message) -> Option<String> {
 /// 网络/定时/手动脚本共用同一 worker 配额，满载时跳过本次触发，不积累待执行队列。
 pub async fn auxiliary(state: std::rc::Rc<crate::context::RuntimeState>, spec: ScriptRule) {
     let target = oryn_config::TargetAddr::Domain("script.internal".into(), 443);
-    let start = &state.routing.outbounds[state.config.global_index()];
-    let Some(out) = oryn_outbound::resolve(
-        start,
-        &oryn_outbound::PickMeta {
-            source: None,
-            target: &target,
-            network: oryn_router::Network::Tcp,
-        },
-    ) else {
+    let meta = oryn_outbound::PickMeta {
+        source: None,
+        target: &target,
+        network: oryn_router::Network::Tcp,
+    };
+    let out = oryn_outbound::resolve(&state.routing.outbounds[state.config.global_index()], &meta)
+        .or_else(|| {
+            oryn_outbound::resolve(&state.routing.outbounds[state.config.direct_index()], &meta)
+        });
+    let Some(out) = out else {
         return;
     };
     let request = Message {
@@ -710,13 +741,19 @@ pub fn schedule(state: &std::rc::Rc<crate::context::RuntimeState>) {
         let weak = std::rc::Rc::downgrade(state);
         let spec = spec.clone();
         state.spawn(async move {
+            let mut last_fire: Option<chrono::DateTime<chrono::Local>> = None;
             loop {
                 let now = chrono::Local::now();
-                let Some(next) = schedule.after(&now).next() else {
+                let after = last_fire.map_or(now, |prev| prev.max(now));
+                let Some(next) = schedule.after(&after).next() else {
                     break;
                 };
-                let delay = (next - now).to_std().unwrap_or(Duration::from_secs(1));
-                tokio::time::sleep(delay.max(Duration::from_secs(1))).await;
+                let delay = (next - now)
+                    .to_std()
+                    .unwrap_or(Duration::ZERO)
+                    .max(Duration::from_secs(1));
+                tokio::time::sleep(delay).await;
+                last_fire = Some(next);
                 let Some(state) = weak.upgrade() else { break };
                 auxiliary(state, spec.clone()).await;
             }
@@ -725,6 +762,7 @@ pub fn schedule(state: &std::rc::Rc<crate::context::RuntimeState>) {
 }
 fn control(
     routing: Option<&oryn_dns::Routing>,
+    control_tx: Option<&tokio::sync::mpsc::Sender<ScriptControl>>,
     name: &str,
     options: &Value,
 ) -> Result<Value, String> {
@@ -758,6 +796,14 @@ fn control(
                 .find(|o| o.tag() == group)
                 .and_then(|o| o.as_group())
                 .is_some_and(|g| g.select(name));
+            if ok {
+                if let Some(tx) = control_tx {
+                    let _ = tx.try_send(ScriptControl::Select {
+                        group: group.to_owned(),
+                        name: name.to_owned(),
+                    });
+                }
+            }
             Ok(json!({"ok":ok}))
         }
         "mode" => {
@@ -769,6 +815,9 @@ fn control(
             })
             .ok_or("invalid outbound mode")?;
             routing.router.set_mode(mode);
+            if let Some(tx) = control_tx {
+                let _ = tx.try_send(ScriptControl::Mode(mode));
+            }
             Ok(json!({"ok":true}))
         }
         _ => Err(format!("unknown script control {name}")),
@@ -809,6 +858,7 @@ async fn script_http_fetch_inner(params: &ScriptHttpParams<'_>) -> io::Result<Sc
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let mut method = params.method.to_ascii_uppercase();
     let mut body = params.body;
+    let mut strip_content_type = false;
     let origin = (
         current.scheme().to_owned(),
         current.host_str().unwrap_or("").to_ascii_lowercase(),
@@ -852,28 +902,15 @@ async fn script_http_fetch_inner(params: &ScriptHttpParams<'_>) -> io::Result<Sc
                     .position(|o| o.tag() == policy)
                     .ok_or_else(|| io::Error::other(format!("unknown script policy {policy}")))?
             } else {
-                let mut flow = oryn_router::FlowContext::new(
-                    0,
-                    oryn_router::Network::Tcp,
-                    "127.0.0.1:0".parse().unwrap(),
-                    std::net::SocketAddr::from(([0, 0, 0, 0], port)),
-                );
-                flow.set_domain(host.into(), oryn_router::DomainSource::Sniffed);
-                if routing.router.needs_ip_resolution(&flow) {
-                    if let Some(dns) = params.dns {
-                        if let Ok(Ok(ips)) = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            dns.resolve_direct_target(host),
-                        )
-                        .await
-                        {
-                            if let Some(ip) = ips.first() {
-                                flow.destination.set_ip(*ip);
-                            }
-                        }
-                    }
-                }
-                routing.router.route(&flow).outbound
+                crate::download::route_by_rules(
+                    routing,
+                    params.dns.map(Arc::as_ref),
+                    host,
+                    port,
+                )
+                .await
+                .0
+                .outbound
             };
             oryn_outbound::resolve(
                 &routing.outbounds[index],
@@ -910,6 +947,7 @@ async fn script_http_fetch_inner(params: &ScriptHttpParams<'_>) -> io::Result<Sc
             port,
             hop_headers,
             body,
+            strip_content_type,
             params.max_body,
             params.skip_verify,
         )
@@ -936,6 +974,7 @@ async fn script_http_fetch_inner(params: &ScriptHttpParams<'_>) -> io::Result<Sc
                 {
                     method = "GET".into();
                     body = &[];
+                    strip_content_type = true;
                 }
                 continue;
             }
@@ -943,6 +982,61 @@ async fn script_http_fetch_inner(params: &ScriptHttpParams<'_>) -> io::Result<Sc
         return Ok(resp);
     }
     Err(io::Error::other("too many redirects"))
+}
+
+async fn drive_http_request<C, F>(
+    conn: C,
+    resp_fut: F,
+    max_body: usize,
+) -> io::Result<(http::response::Parts, Vec<u8>, Option<http::HeaderMap>)>
+where
+    C: std::future::Future<Output = Result<(), hyper::Error>>,
+    F: std::future::Future<Output = Result<http::Response<hyper::body::Incoming>, hyper::Error>>,
+{
+    use http_body_util::BodyExt;
+
+    tokio::pin!(conn, resp_fut);
+    let mut conn_done = false;
+    let response = loop {
+        tokio::select! {
+            res = &mut resp_fut => break res.map_err(|e| io::Error::other(e.to_string()))?,
+            res = &mut conn, if !conn_done => {
+                conn_done = true;
+                res.map_err(|e| io::Error::other(e.to_string()))?;
+            }
+        }
+    };
+    let (parts, mut incoming) = response.into_parts();
+    let mut data = Vec::new();
+    let mut trailers: Option<http::HeaderMap> = None;
+    loop {
+        let next = tokio::select! {
+            f = incoming.frame() => Some(f),
+            res = &mut conn, if !conn_done => {
+                conn_done = true;
+                if let Err(e) = res {
+                    return Err(io::Error::other(e.to_string()));
+                }
+                None
+            }
+        };
+        let Some(frame) = next else { continue };
+        match frame {
+            Some(Ok(f)) => {
+                if let Some(chunk) = f.data_ref() {
+                    if data.len().saturating_add(chunk.len()) > max_body {
+                        return Err(io::Error::other("HTTP response body too large"));
+                    }
+                    data.extend_from_slice(chunk);
+                } else if let Some(t) = f.trailers_ref() {
+                    trailers = Some(t.clone());
+                }
+            }
+            Some(Err(e)) => return Err(io::Error::other(e.to_string())),
+            None => break,
+        }
+    }
+    Ok((parts, data, trailers))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -956,12 +1050,13 @@ async fn script_http_once(
     port: u16,
     headers: &[(String, String)],
     body: &[u8],
+    strip_content_type: bool,
     max_body: usize,
     skip_verify: bool,
 ) -> io::Result<ScriptHttpResponse> {
     use bytes::Bytes;
     use http::{Request, Version};
-    use http_body_util::{BodyExt, Full};
+    use http_body_util::Full;
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
     let target = oryn_config::TargetAddr::from_host(host, port);
@@ -997,11 +1092,14 @@ async fn script_http_once(
         .body(Full::new(Bytes::copy_from_slice(body)))
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    let is_grpc = crate::http::is_grpc_content_type(headers);
+    let is_grpc = !strip_content_type && crate::http::is_grpc_content_type(headers);
     let mut has_ua = false;
     for (k, v) in headers {
         let trimmed = k.trim();
         if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if strip_content_type && trimmed.eq_ignore_ascii_case("content-type") {
             continue;
         }
         if POLICY_HEADERS
@@ -1084,95 +1182,13 @@ async fn script_http_once(
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
         let resp_fut = tx.send_request(outgoing);
-        tokio::pin!(conn, resp_fut);
-        let mut conn_done = false;
-        let response = loop {
-            tokio::select! {
-                res = &mut resp_fut => break res.map_err(|e| io::Error::other(e.to_string()))?,
-                res = &mut conn, if !conn_done => {
-                    conn_done = true;
-                    res.map_err(|e| io::Error::other(e.to_string()))?;
-                }
-            }
-        };
-        let (parts, mut incoming) = response.into_parts();
-        let mut data = Vec::new();
-        let mut trailers: Option<http::HeaderMap> = None;
-        loop {
-            let next = tokio::select! {
-                f = incoming.frame() => Some(f),
-                res = &mut conn, if !conn_done => {
-                    conn_done = true;
-                    if let Err(e) = res {
-                        return Err(io::Error::other(e.to_string()));
-                    }
-                    None
-                }
-            };
-            let Some(frame) = next else { continue };
-            match frame {
-                Some(Ok(f)) => {
-                    if let Some(chunk) = f.data_ref() {
-                        if data.len().saturating_add(chunk.len()) > max_body {
-                            return Err(io::Error::other("HTTP response body too large"));
-                        }
-                        data.extend_from_slice(chunk);
-                    } else if let Some(t) = f.trailers_ref() {
-                        trailers = Some(t.clone());
-                    }
-                }
-                Some(Err(e)) => return Err(io::Error::other(e.to_string())),
-                None => break,
-            }
-        }
-        (parts, data, trailers)
+        drive_http_request(conn, resp_fut, max_body).await?
     } else {
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
         let resp_fut = tx.send_request(outgoing);
-        tokio::pin!(conn, resp_fut);
-        let mut conn_done = false;
-        let response = loop {
-            tokio::select! {
-                res = &mut resp_fut => break res.map_err(|e| io::Error::other(e.to_string()))?,
-                res = &mut conn, if !conn_done => {
-                    conn_done = true;
-                    res.map_err(|e| io::Error::other(e.to_string()))?;
-                }
-            }
-        };
-        let (parts, mut incoming) = response.into_parts();
-        let mut data = Vec::new();
-        let mut trailers: Option<http::HeaderMap> = None;
-        loop {
-            let next = tokio::select! {
-                f = incoming.frame() => Some(f),
-                res = &mut conn, if !conn_done => {
-                    conn_done = true;
-                    if let Err(e) = res {
-                        return Err(io::Error::other(e.to_string()));
-                    }
-                    None
-                }
-            };
-            let Some(frame) = next else { continue };
-            match frame {
-                Some(Ok(f)) => {
-                    if let Some(chunk) = f.data_ref() {
-                        if data.len().saturating_add(chunk.len()) > max_body {
-                            return Err(io::Error::other("HTTP response body too large"));
-                        }
-                        data.extend_from_slice(chunk);
-                    } else if let Some(t) = f.trailers_ref() {
-                        trailers = Some(t.clone());
-                    }
-                }
-                Some(Err(e)) => return Err(io::Error::other(e.to_string())),
-                None => break,
-            }
-        }
-        (parts, data, trailers)
+        drive_http_request(conn, resp_fut, max_body).await?
     };
 
     let mut resp_headers: Vec<(String, String)> = parts

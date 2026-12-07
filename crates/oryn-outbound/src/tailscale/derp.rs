@@ -46,14 +46,29 @@ async fn frame(r: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, Vec<u8>)> {
     r.read_exact(&mut bytes).await?;
     Ok((kind, bytes))
 }
-async fn send(w: &mut (impl AsyncWrite + Unpin), kind: u8, body: &[u8]) -> io::Result<()> {
-    if body.len() > MAX_FRAME {
+async fn send_parts(
+    w: &mut (impl AsyncWrite + Unpin),
+    buf: &mut Vec<u8>,
+    kind: u8,
+    head: &[u8],
+    tail: &[u8],
+) -> io::Result<()> {
+    let len = head.len() + tail.len();
+    if len > MAX_FRAME {
         return Err(err("DERP frame too large"));
     }
-    w.write_u8(kind).await?;
-    w.write_u32(body.len() as u32).await?;
-    w.write_all(body).await?;
+    buf.clear();
+    buf.reserve(5 + len);
+    buf.push(kind);
+    buf.extend_from_slice(&(len as u32).to_be_bytes());
+    buf.extend_from_slice(head);
+    buf.extend_from_slice(tail);
+    w.write_all(buf).await?;
     w.flush().await
+}
+async fn send(w: &mut (impl AsyncWrite + Unpin), kind: u8, body: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(5 + body.len().min(MAX_FRAME));
+    send_parts(w, &mut buf, kind, body, &[]).await
 }
 
 async fn connect(
@@ -119,20 +134,16 @@ pub struct Relay {
     senders: BTreeMap<u16, mpsc::Sender<WirePacket>>,
     direct: BTreeMap<SocketAddr, (Arc<dyn oryn_udp::Datagrams>, SocketAddr)>,
     incoming: Mutex<mpsc::Receiver<WirePacket>>,
+    closed: tokio_util::sync::CancellationToken,
     _tasks: Vec<Task>,
 }
 impl Relay {
     /// 任一区域连接已断开。
     pub fn is_closed(&self) -> bool {
-        self.senders.values().any(mpsc::Sender::is_closed)
+        self.closed.is_cancelled() || self.senders.values().any(mpsc::Sender::is_closed)
     }
     pub async fn disconnected(&self) {
-        loop {
-            if self.senders.values().any(mpsc::Sender::is_closed) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
+        self.closed.cancelled().await;
     }
     pub async fn start(
         snapshot: &Snapshot,
@@ -160,6 +171,7 @@ impl Relay {
             return Err(err("Tailscale peers span too many DERP regions"));
         }
         let (incoming_tx, incoming) = mpsc::channel(QUEUE);
+        let closed = tokio_util::sync::CancellationToken::new();
         let mut senders = BTreeMap::new();
         let mut tasks = Vec::new();
         let mut direct = BTreeMap::new();
@@ -197,10 +209,22 @@ impl Relay {
                     Err(error) => last = Some(error),
                 }
             }
-            let stream = stream
-                .ok_or_else(|| last.unwrap_or_else(|| err("all Tailscale DERP nodes failed")))?;
-            let (tx, region_tasks) =
-                start_region(stream, incoming_tx.clone(), sources.clone(), routes.clone());
+            let Some(stream) = stream else {
+                let error = last.unwrap_or_else(|| err("all Tailscale DERP nodes failed"));
+                // 非 home 区域连接失败只影响该区域的对端，不能拖垮整条 Tailscale 隧道
+                if region == home {
+                    return Err(error);
+                }
+                log::warn!("tailscale: skipping unreachable peer DERP region {region}: {error}");
+                continue;
+            };
+            let (tx, region_tasks) = start_region(
+                stream,
+                incoming_tx.clone(),
+                sources.clone(),
+                routes.clone(),
+                closed.clone(),
+            );
             senders.insert(region, tx);
             tasks.extend(region_tasks);
         }
@@ -234,6 +258,7 @@ impl Relay {
             senders,
             direct,
             incoming: Mutex::new(incoming),
+            closed,
             _tasks: tasks,
         }))
     }
@@ -245,16 +270,18 @@ fn start_region(
     incoming: mpsc::Sender<WirePacket>,
     sources: BTreeMap<[u8; 32], SocketAddr>,
     routes: BTreeMap<SocketAddr, (u16, [u8; 32])>,
+    closed: tokio_util::sync::CancellationToken,
 ) -> (mpsc::Sender<WirePacket>, Vec<Task>) {
     let mut tasks = Vec::new();
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::channel::<WirePacket>(QUEUE);
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (tx, rx) = mpsc::channel::<WirePacket>(QUEUE);
     // 分开读写，避免 select 取消 read_exact 后破坏分帧。
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(4);
     let stopped = tokio_util::sync::CancellationToken::new();
     // guard 在 spawn 前创建，未被 poll 就 abort 也会通知另一端。
     let read_guard = stopped.clone().drop_guard();
     let write_guard = stopped.clone().drop_guard();
+    let closed_guard = closed.drop_guard();
     let read_stopped = stopped.clone();
     tasks.push(Task(tokio::spawn(async move {
         let _guard = read_guard;
@@ -288,41 +315,54 @@ fn start_region(
         }
     })));
     tasks.push(Task(tokio::spawn(async move {
-                let _guard = write_guard;
-                // 覆盖整个写循环（包括已选中的 send/flush），而非仅覆盖取队列。
-                // 撤销后两端均退出并丢弃流，绝不重用可能只写了一部分的帧。
-                tokio::select! {
-                    biased;
-                    _ = stopped.cancelled() => {}
-                    _ = async {
+        // 逆序释放：先丢弃 rx 与 writer，再取消 stopped，最后取消 closed，
+        // 确保 Relay::disconnected 返回时发送通道与流均已关闭。
+        let _closed = closed_guard;
+        let _guard = write_guard;
+        let mut rx = rx;
+        let mut writer = writer;
+        let mut wire_buf = Vec::with_capacity(5 + 32 + MAX_WIRE);
+        // 覆盖整个写循环（包括已选中的 send/flush），而非仅覆盖取队列。
+        // 撤销后两端均退出并丢弃流，绝不重用可能只写了一部分的帧。
+        tokio::select! {
+            biased;
+            _ = stopped.cancelled() => {}
+            _ = async {
                 let mut ping = tokio::time::interval(PING_INTERVAL);
                 ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ping.tick().await;
                 loop {
-                    let result=tokio::select! {
+                    let result = tokio::select! {
                         biased;
-                        ctrl=ctrl_rx.recv()=> match ctrl {Some(body)=>send(&mut writer,0x13,&body).await,None=>break},
-                        _=ping.tick()=> {
+                        ctrl = ctrl_rx.recv() => match ctrl {
+                            Some(body) => send_parts(&mut writer, &mut wire_buf, 0x13, &body, &[]).await,
+                            None => break,
+                        },
+                        _ = ping.tick() => {
                             let body: [u8; 8] = rand::random();
-                            send(&mut writer,0x12,&body).await
+                            send_parts(&mut writer, &mut wire_buf, 0x12, &body, &[]).await
                         }
-                        packet=rx.recv()=> {
-                            let Some((packet,to))=packet else {break};
-                            let Some((_,key))=routes.get(&to) else {continue};
-                            let mut body=Vec::with_capacity(32+packet.len());body.extend_from_slice(key);body.extend_from_slice(&packet);
-                            send(&mut writer,4,&body).await
+                        packet = rx.recv() => {
+                            let Some((packet, to)) = packet else { break };
+                            let Some((_, key)) = routes.get(&to) else { continue };
+                            send_parts(&mut writer, &mut wire_buf, 4, key, &packet).await
                         }
                     };
-                    if result.is_err(){break;}
+                    if result.is_err() {
+                        break;
+                    }
                 }
-                    } => {}
-                }
-            })));
+            } => {}
+        }
+    })));
     (tx, tasks)
 }
 #[async_trait]
 impl oryn_udp::Datagrams for Relay {
     fn try_send_to(&self, buf: &[u8], peer: SocketAddr) -> io::Result<()> {
+        if self.closed.is_cancelled() {
+            return Err(err("DERP connection closed"));
+        }
         if buf.len() > MAX_WIRE {
             return Err(err("Tailscale WireGuard packet exceeds limit"));
         }

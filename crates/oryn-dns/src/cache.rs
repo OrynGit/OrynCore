@@ -54,16 +54,23 @@ impl<K: Hash + Eq + Clone, V> BoundedMap<K, V> {
         self.map.get(k).map(|(v, _)| v)
     }
 
-    pub fn remove(&mut self, k: &K) {
-        if self.map.remove(k).is_some() {
+    pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+        self.map.get_mut(k).map(|(v, _)| v)
+    }
+
+    pub fn remove(&mut self, k: &K) -> Option<V> {
+        let removed = self.map.remove(k).map(|(v, _)| v);
+        if removed.is_some() {
             self.compact_if_sparse();
         }
+        removed
     }
 
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
@@ -177,9 +184,8 @@ impl DnsCache {
         match self.inner.get(key) {
             Some(e) if e.expires > now => Some(e.response.clone()),
             Some(_) => {
-                if let Some(old) = self.inner.get(key).map(|e| e.response.len()) {
-                    self.inner.remove(key);
-                    self.bytes = self.bytes.saturating_sub(old);
+                if let Some(old) = self.inner.remove(key) {
+                    self.bytes = self.bytes.saturating_sub(old.response.len());
                 }
                 None
             }
@@ -187,6 +193,7 @@ impl DnsCache {
         }
     }
 
+    #[cfg(test)]
     pub fn put(&mut self, key: CacheKey, response: Vec<u8>, ttl: Option<u32>) {
         self.put_with_source(key, response, ttl, CacheSource::default());
     }
@@ -203,24 +210,20 @@ impl DnsCache {
         }
         // TTL 0 表示应答不应被缓存（常用于动态调度），不夹成 MIN_TTL；同时丢掉旧条目。
         if ttl == Some(0) {
-            if let Some(old) = self.inner.get(&key).map(|e| e.response.len()) {
-                self.inner.remove(&key);
-                self.bytes = self.bytes.saturating_sub(old);
+            if let Some(old) = self.inner.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(old.response.len());
             }
             return;
         }
         let ttl = ttl.map_or(NEGATIVE_TTL, |t| t.clamp(MIN_TTL, MAX_TTL));
-        let expires = Instant::now() + Duration::from_secs(ttl as u64);
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(ttl as u64);
         // Replace existing values without temporarily double-counting their bytes.
-        if let Some(old) = self.inner.get(&key).map(|e| e.response.len()) {
-            self.inner.remove(&key);
-            self.bytes = self.bytes.saturating_sub(old);
+        if let Some(old) = self.inner.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.response.len());
         }
-        self.prune_expired(Instant::now());
+        self.prune_expired(now);
         self.next_expiry = Some(self.next_expiry.map_or(expires, |next| next.min(expires)));
-        if response.len() > MAX_CACHE_BYTES {
-            return;
-        }
         while self.bytes + response.len() > MAX_CACHE_BYTES {
             let Some((_, old)) = self.inner.pop_oldest() else {
                 break;
@@ -274,6 +277,7 @@ impl DnsCache {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
@@ -286,36 +290,28 @@ impl DnsCache {
 }
 
 /// IP → 域名。同一 IP 以最近一次解析为准。
-pub struct DomainMapping {
+pub(crate) struct DomainMapping {
     inner: BoundedMap<IpAddr, String>,
 }
 
 impl DomainMapping {
-    pub fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         DomainMapping {
             inner: BoundedMap::new(capacity),
         }
     }
 
-    pub fn record(&mut self, ip: IpAddr, domain: &str) {
+    pub(crate) fn record(&mut self, ip: IpAddr, domain: &str) {
         // 已存在时 BoundedMap::insert 只更新值，不改变淘汰顺序
         self.inner.insert(ip, domain.to_string());
     }
 
-    pub fn lookup(&self, ip: &IpAddr) -> Option<&str> {
+    pub(crate) fn lookup(&self, ip: &IpAddr) -> Option<&str> {
         self.inner.get(ip).map(String::as_str)
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.inner.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.inner.clear();
     }
 }
 

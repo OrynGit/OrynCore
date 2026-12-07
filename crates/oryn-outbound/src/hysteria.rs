@@ -32,24 +32,19 @@ const FAKETCP_UNSUPPORTED: &str =
 
 use crate::{
     inbox::{self, Inbox},
+    invalid, next_nonzero_u16, quic_connection,
     reassembly::Reassembly,
-    slots::{Counted, HeldStream, Slots},
+    slots::{HeldStream, Slots},
+    BoxStream, Outbound, PacketConn, QuicAuthGuard, Resolver, SessionControl,
+    QUIC_FRAG_WAIT as FRAG_WAIT, QUIC_MAX_FRAGMENTS as MAX_FRAGMENTS,
+    QUIC_PENDING_PER_SESSION as PENDING_PER_SESSION,
+    QUIC_REASSEMBLY_BUDGET as REASSEMBLY_BUDGET, QUIC_UDP_MAX_SESSIONS as MAX_SESSIONS,
 };
-use crate::{resolve_target, BoxStream, Outbound, PacketConn, Resolver, SessionControl};
 
 const PROTOCOL_VERSION: u8 = 3;
-const MAX_SESSIONS: usize = 32;
-const REASSEMBLY_BUDGET: usize = 128 * 1024;
-const MAX_FRAGMENTS: u8 = 16;
-const FRAG_WAIT: Duration = Duration::from_secs(3);
-const PENDING_PER_SESSION: usize = 4;
 /// 服务端消息（ServerHello / 响应）里的文字上限。
 const MAX_MESSAGE: usize = 4096;
 const MAX_UDP_PAYLOAD: usize = 65_000;
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
-}
 
 pub struct HysteriaOutbound {
     name: String,
@@ -68,19 +63,6 @@ struct Authed {
     /// 控制流：保持打开。
     _control: Mutex<(quinn::SendStream, quinn::RecvStream)>,
     hub: Arc<UdpHub>,
-}
-
-/// 首控制流不可重试；仅认证单飞锁持有者负责失败/取消时关闭本次连接。
-struct AuthGuard(Option<quinn::Connection>);
-
-impl Drop for AuthGuard {
-    fn drop(&mut self) {
-        if let Some(conn) = self.0.take() {
-            if conn.close_reason().is_none() {
-                conn.close(2u32.into(), b"authentication incomplete");
-            }
-        }
-    }
 }
 
 type SessionInbox = Arc<Inbox<(Vec<u8>, TargetAddr)>>;
@@ -131,26 +113,22 @@ impl HysteriaOutbound {
                 .as_ref()
                 .map(|pw| Obfs::XPlus(pw.as_bytes().to_vec()))
         };
-        let quic = QuicClient::new(QuicParams {
-            datagrams,
-            alpn: spec
-                .tls
-                .alpn
-                .iter()
-                .map(|a| a.as_bytes().to_vec())
-                .collect(),
-            skip_verify: spec.tls.skip_cert_verify,
-            fingerprint: spec.tls.fingerprint,
-            disable_sni: false,
-            congestion: Congestion::Bbr,
-            brutal_rate: Some(rate.clone()),
-            obfs,
-            hop,
-            rendezvous: None,
-            zero_rtt: false,
-            // 与官方客户端一致：服务端空闲超时（默认 30 s）前保活，长连接上的流不会因空闲被拆
-            keep_alive: Some(oryn_quic::KEEP_ALIVE),
-        });
+        let mut params = QuicParams::new(datagrams);
+        params.alpn = spec
+            .tls
+            .alpn
+            .iter()
+            .map(|a| a.as_bytes().to_vec())
+            .collect();
+        params.skip_verify = spec.tls.skip_cert_verify;
+        params.fingerprint = spec.tls.fingerprint;
+        params.congestion = Congestion::Bbr;
+        params.brutal_rate = Some(rate.clone());
+        params.obfs = obfs;
+        params.hop = hop;
+        // 与官方客户端一致：服务端空闲超时（默认 30 s）前保活，长连接上的流不会因空闲被拆
+        params.keep_alive = Some(oryn_quic::KEEP_ALIVE);
+        let quic = QuicClient::new(params);
         Arc::new(Self {
             name,
             spec,
@@ -163,6 +141,7 @@ impl HysteriaOutbound {
         })
     }
 
+    #[cfg(test)]
     async fn peer(&self) -> io::Result<(IpAddr, u16, String)> {
         if self.spec.protocol == "faketcp" {
             return Err(io::Error::new(
@@ -170,26 +149,33 @@ impl HysteriaOutbound {
                 FAKETCP_UNSUPPORTED,
             ));
         }
-        let addrs = resolve_target(self.resolver.as_ref(), &self.spec.server).await?;
+        let addrs = crate::resolve_target(self.resolver.as_ref(), &self.spec.server).await?;
         let addr = *addrs
             .first()
             .ok_or_else(|| io::Error::other("cannot resolve hysteria server"))?;
-        let name = self
-            .spec
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| match &self.spec.server {
-                TargetAddr::Domain(host, _) => host.clone(),
-                TargetAddr::Ip(ip) => ip.ip().to_string(),
-            });
-        Ok((addr.ip(), addr.port(), name))
+        Ok((
+            addr.ip(),
+            addr.port(),
+            crate::server_host(&self.spec.server, self.spec.tls.sni.as_deref()),
+        ))
     }
 
     /// 已认证的连接、它的 UDP 分发器与认证状态保活句柄。
     async fn ready(&self) -> io::Result<(quinn::Connection, Arc<UdpHub>, Arc<Authed>)> {
-        let (ip, port, name) = self.peer().await?;
-        let conn = self.quic.connection(ip, &name, port).await?;
+        if self.spec.protocol == "faketcp" {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                FAKETCP_UNSUPPORTED,
+            ));
+        }
+        let conn = quic_connection(
+            &self.quic,
+            self.resolver.as_ref(),
+            &self.spec.server,
+            self.spec.tls.sni.as_deref(),
+            "cannot resolve hysteria server",
+        )
+        .await?;
         let cached = |auth: &std::sync::Mutex<Option<Arc<Authed>>>| {
             auth.lock()
                 .unwrap()
@@ -208,33 +194,43 @@ impl HysteriaOutbound {
         if let Some(reason) = conn.close_reason() {
             return Err(io::Error::other(reason));
         }
-        let mut guard = AuthGuard(Some(conn.clone()));
-        let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
-        let mut hello = vec![PROTOCOL_VERSION];
-        hello.extend_from_slice(&self.spec.up_bps.to_be_bytes());
-        hello.extend_from_slice(&self.spec.down_bps.to_be_bytes());
-        hello.extend_from_slice(&(self.spec.auth.len() as u16).to_be_bytes());
-        hello.extend_from_slice(&self.spec.auth);
-        send.write_all(&hello).await.map_err(io::Error::other)?;
-        let ok = recv.read_u8().await.map_err(io::Error::other)? == 1;
-        let _server_send = recv.read_u64().await.map_err(io::Error::other)?;
-        let server_recv = recv.read_u64().await.map_err(io::Error::other)?;
-        let message = read_message(&mut recv).await?;
-        if !ok {
-            conn.close(2u32.into(), b"auth failed");
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "hysteria authentication failed: {}",
-                    String::from_utf8_lossy(&message)
-                ),
-            ));
-        }
-        // 发送速率不超过服务端的接收速率
-        if server_recv > 0 {
-            self.rate
-                .store(server_recv.min(self.spec.up_bps), Ordering::Relaxed);
-        }
+        let mut guard = QuicAuthGuard::new(conn.clone(), 2, b"authentication incomplete");
+        let (send, recv, server_recv) = crate::with_timeout(
+            async {
+                let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+                let mut hello = Vec::with_capacity(19 + self.spec.auth.len());
+                hello.push(PROTOCOL_VERSION);
+                hello.extend_from_slice(&self.spec.up_bps.to_be_bytes());
+                hello.extend_from_slice(&self.spec.down_bps.to_be_bytes());
+                hello.extend_from_slice(&(self.spec.auth.len() as u16).to_be_bytes());
+                hello.extend_from_slice(&self.spec.auth);
+                send.write_all(&hello).await.map_err(io::Error::other)?;
+                let ok = recv.read_u8().await.map_err(io::Error::other)? == 1;
+                let _server_send = recv.read_u64().await.map_err(io::Error::other)?;
+                let server_recv = recv.read_u64().await.map_err(io::Error::other)?;
+                let message = read_message(&mut recv).await?;
+                if !ok {
+                    conn.close(2u32.into(), b"auth failed");
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "hysteria authentication failed: {}",
+                            String::from_utf8_lossy(&message)
+                        ),
+                    ));
+                }
+                Ok((send, recv, server_recv))
+            },
+            "hysteria authentication",
+        )
+        .await?;
+        // 发送速率不超过服务端的接收速率；重连收到 0（无限制）时恢复配置的上传速率
+        let negotiated = if server_recv == 0 {
+            self.spec.up_bps
+        } else {
+            server_recv.min(self.spec.up_bps)
+        };
+        self.rate.store(negotiated, Ordering::Relaxed);
         let hub = Arc::new(UdpHub {
             sessions: Mutex::new(HashMap::new()),
             reassembly: Mutex::new(Reassembly::new(
@@ -269,7 +265,7 @@ impl HysteriaOutbound {
             hub: hub.clone(),
         });
         *self.auth.lock().unwrap() = Some(keep.clone());
-        guard.0 = None;
+        guard.disarm();
         Ok((conn, hub, keep))
     }
 }
@@ -342,13 +338,11 @@ impl Outbound for HysteriaOutbound {
             send,
             recv,
             request: Some(request(false, target)?),
+            request_sent: 0,
             first_written: false,
             response: Response::Pending,
         };
-        Ok(HeldStream::boxed(
-            Counted::boxed(Box::new(stream), slot),
-            (self.quic.clone(), auth),
-        ))
+        Ok(HeldStream::boxed(stream, (slot, self.quic.clone(), auth)))
     }
 
     async fn bind_udp(&self, first: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
@@ -367,11 +361,17 @@ impl Outbound for HysteriaOutbound {
         if hub.sessions.lock().unwrap().len() >= MAX_SESSIONS {
             return Err(io::Error::other("hysteria udp session limit reached"));
         }
-        let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
-        send.write_all(&request(true, first)?)
-            .await
-            .map_err(io::Error::other)?;
-        let id = read_response(&mut recv).await?;
+        let req = request(true, first)?;
+        let (send, recv, id) = crate::with_timeout(
+            async {
+                let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
+                send.write_all(&req).await.map_err(io::Error::other)?;
+                let id = read_response(&mut recv).await?;
+                Ok((send, recv, id))
+            },
+            "hysteria udp bind",
+        )
+        .await?;
         let inbox = Arc::new(Inbox::with_bytes(
             inbox::SESSION_PACKETS,
             inbox::SESSION_BYTES,
@@ -405,6 +405,7 @@ struct TcpStream {
     recv: quinn::RecvStream,
     /// 还没发出去的请求首部（第一次写入时加上第一段数据）。
     request: Option<Vec<u8>>,
+    request_sent: usize,
     first_written: bool,
     response: Response,
 }
@@ -476,14 +477,15 @@ impl AsyncRead for TcpStream {
 impl TcpStream {
     /// 写完还没发出去的请求（首部与第一段数据）。
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while let Some(pending) = self.request.as_mut() {
-            if pending.is_empty() {
+        while let Some(pending) = self.request.as_deref() {
+            if self.request_sent >= pending.len() {
                 self.request = None;
+                self.request_sent = 0;
                 break;
             }
-            let n = ready!(Pin::new(&mut self.send).poll_write(cx, pending))
+            let n = ready!(Pin::new(&mut self.send).poll_write(cx, &pending[self.request_sent..]))
                 .map_err(io::Error::other)?;
-            pending.drain(..n);
+            self.request_sent += n;
         }
         Poll::Ready(Ok(()))
     }
@@ -542,22 +544,32 @@ impl UdpHub {
     }
 
     fn ingest(&self, datagram: &[u8]) {
-        let Some((session, packet, frag, total, addr, payload)) = parse_datagram(datagram) else {
+        let Some((session, packet, frag, total, addr, payload)) = parse_datagram_ref(datagram)
+        else {
             return;
         };
-        // 查询与投递共用会话锁，避免关闭/ID 复用夹在重组过程中。
+        // 查询与投递共用会话锁，避免关闭/ID 复用夹在重组过程中；未知会话在拷贝载荷前直接丢弃。
         let sessions = self.sessions.lock().unwrap();
-        let Some(tx) = sessions.get(&session) else {
+        let Some(tx) = sessions.get(&session).cloned() else {
             return;
         };
+        if total == 1 {
+            drop(sessions);
+            if frag == 0 && payload.len() <= REASSEMBLY_BUDGET {
+                let bytes = payload.len();
+                let _ = tx.try_send_sized((payload.to_vec(), addr), bytes);
+            }
+            return;
+        }
         let done = self.reassembly.lock().unwrap().insert(
             session,
             packet,
             frag,
             total,
             Some(addr),
-            payload,
+            payload.to_vec(),
         );
+        drop(sessions);
         if let Some((body, addr)) = done {
             let bytes = body.len();
             let _ = tx.try_send_sized((body, addr), bytes);
@@ -565,7 +577,9 @@ impl UdpHub {
     }
 }
 
-fn parse_datagram(data: &[u8]) -> Option<(u32, u16, u8, u8, TargetAddr, Vec<u8>)> {
+type ParsedDatagram<'a> = (u32, u16, u8, u8, TargetAddr, &'a [u8]);
+
+fn parse_datagram_ref(data: &[u8]) -> Option<ParsedDatagram<'_>> {
     let session = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?);
     let host_len = u16::from_be_bytes(data.get(4..6)?.try_into().ok()?) as usize;
     let host = std::str::from_utf8(data.get(6..6 + host_len)?).ok()?;
@@ -575,7 +589,7 @@ fn parse_datagram(data: &[u8]) -> Option<(u32, u16, u8, u8, TargetAddr, Vec<u8>)
     let frag = *rest.get(4)?;
     let total = *rest.get(5)?;
     let len = u16::from_be_bytes(rest.get(6..8)?.try_into().ok()?) as usize;
-    let payload = rest.get(8..8 + len)?.to_vec();
+    let payload = rest.get(8..8 + len)?;
     let addr = match host.parse::<IpAddr>() {
         Ok(ip) => TargetAddr::Ip(std::net::SocketAddr::new(ip, port)),
         // 只有域名才分配字符串；IP 地址（回包的常态）直接解析
@@ -618,7 +632,7 @@ impl HyPacket {
         let keeper = tokio::spawn(async move {
             let _slot = slot;
             let _send = send;
-            let mut buffer = [0; 1024];
+            let mut buffer = [0; 64];
             while let Ok(Some(_)) = recv.read(&mut buffer).await {}
             if let Some(hub) = weak.upgrade() {
                 hub.close_session(id, &inbox);
@@ -667,27 +681,31 @@ impl PacketConn for HyPacket {
         let (host, port) = host_and_port(target);
         let max = self.conn.max_datagram_size().unwrap_or(1200);
         let header = 14 + host.len();
-        let room = max.saturating_sub(header).max(1);
-        let pieces: Vec<&[u8]> = if buf.is_empty() {
-            vec![buf]
+        if header >= max {
+            return Err(io::Error::other("hysteria udp host exceeds datagram size"));
+        }
+        let room = max - header;
+        let total = if buf.is_empty() {
+            1
         } else {
-            buf.chunks(room).collect()
+            buf.len().div_ceil(room)
         };
-        if pieces.len() > MAX_FRAGMENTS as usize {
+        if total > MAX_FRAGMENTS as usize {
             return Err(io::Error::other("hysteria udp packet is too large"));
         }
-        let total = pieces.len() as u8;
-        let packet = if total == 1 {
+        let total_u8 = total as u8;
+        let packet = if total_u8 == 1 {
             0
         } else {
-            loop {
-                let id = self.packet.fetch_add(1, Ordering::Relaxed);
-                if id != 0 {
-                    break id;
-                }
-            }
+            next_nonzero_u16(&self.packet)
         };
-        for (index, piece) in pieces.iter().enumerate() {
+        for index in 0..total {
+            let piece = if buf.is_empty() {
+                buf
+            } else {
+                let start = index * room;
+                &buf[start..(start + room).min(buf.len())]
+            };
             let mut frame = Vec::with_capacity(header + piece.len());
             frame.extend_from_slice(&self.id.to_be_bytes());
             frame.extend_from_slice(&(host.len() as u16).to_be_bytes());
@@ -695,7 +713,7 @@ impl PacketConn for HyPacket {
             frame.extend_from_slice(&port.to_be_bytes());
             frame.extend_from_slice(&packet.to_be_bytes());
             frame.push(index as u8);
-            frame.push(total);
+            frame.push(total_u8);
             frame.extend_from_slice(&(piece.len() as u16).to_be_bytes());
             frame.extend_from_slice(piece);
             self.conn
@@ -744,11 +762,11 @@ mod tests {
         d.extend_from_slice(&[1, 2]);
         d.extend_from_slice(&2u16.to_be_bytes());
         d.extend_from_slice(b"hi");
-        let (s, p, f, t, a, payload) = parse_datagram(&d).unwrap();
+        let (s, p, f, t, a, payload) = parse_datagram_ref(&d).unwrap();
         assert_eq!((s, p, f, t), (7, 9, 1, 2));
         assert_eq!(a, TargetAddr::Ip("1.2.3.4:53".parse().unwrap()));
         assert_eq!(payload, b"hi");
-        assert!(parse_datagram(&d[..d.len() - 1]).is_none());
+        assert!(parse_datagram_ref(&d[..d.len() - 1]).is_none());
     }
 
     struct NoDns;

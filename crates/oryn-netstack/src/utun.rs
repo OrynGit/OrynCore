@@ -62,6 +62,21 @@ impl std::fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
+pub(crate) fn validate_ip_length(version: IpVersion, packet: &[u8]) -> bool {
+    match version {
+        IpVersion::V4 if packet.len() >= 20 => {
+            let header = (packet[0] as usize & 0x0f) * 4;
+            let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            header >= 20 && header <= total && total == packet.len()
+        }
+        IpVersion::V6 if packet.len() >= 40 => {
+            let payload = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            40 + payload == packet.len()
+        }
+        _ => false,
+    }
+}
+
 fn validate_packet(version: IpVersion, packet: &[u8]) -> Result<(), FrameError> {
     let actual = match packet.first().map(|b| b >> 4) {
         Some(4) => IpVersion::V4,
@@ -71,23 +86,11 @@ fn validate_packet(version: IpVersion, packet: &[u8]) -> Result<(), FrameError> 
     if actual != version {
         return Err(FrameError::AddressFamilyMismatch);
     }
-    match version {
-        IpVersion::V4 if packet.len() >= 20 => {
-            let header = (packet[0] as usize & 15) * 4;
-            let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-            if header >= 20 && header <= total && total == packet.len() {
-                return Ok(());
-            }
-        }
-        IpVersion::V6 if packet.len() >= 40 => {
-            let payload = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-            if 40 + payload == packet.len() {
-                return Ok(());
-            }
-        }
-        _ => {}
+    if validate_ip_length(version, packet) {
+        Ok(())
+    } else {
+        Err(FrameError::InvalidLength)
     }
-    Err(FrameError::InvalidLength)
 }
 
 /// 解析 4 字节网络序 address-family 头，不复制负载。
@@ -98,14 +101,6 @@ pub fn decode_frame(frame: &[u8]) -> Result<(IpVersion, &[u8]), FrameError> {
     let af = u32::from_be_bytes(frame[..AF_HEADER_LEN].try_into().unwrap());
     let version = IpVersion::from_af_number(af).ok_or(FrameError::UnsupportedAddressFamily)?;
     let packet = &frame[AF_HEADER_LEN..];
-    let packet_version = match packet.first().map(|b| b >> 4) {
-        Some(4) => IpVersion::V4,
-        Some(6) => IpVersion::V6,
-        _ => return Err(FrameError::EmptyPacket),
-    };
-    if packet_version != version {
-        return Err(FrameError::AddressFamilyMismatch);
-    }
     validate_packet(version, packet)?;
     Ok((version, packet))
 }
@@ -116,17 +111,6 @@ pub fn encode_frame(
     packet: &[u8],
     frame: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
-    if packet.is_empty() {
-        return Err(FrameError::EmptyPacket);
-    }
-    let packet_version = match packet[0] >> 4 {
-        4 => IpVersion::V4,
-        6 => IpVersion::V6,
-        _ => return Err(FrameError::EmptyPacket),
-    };
-    if packet_version != version {
-        return Err(FrameError::AddressFamilyMismatch);
-    }
     validate_packet(version, packet)?;
     frame.clear();
     frame.reserve(AF_HEADER_LEN + packet.len());
@@ -222,6 +206,9 @@ impl UtunPacketIo {
         if n < 0 {
             return Err(io::Error::last_os_error());
         }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "utun closed"));
+        }
         let n = n as usize;
         if msg.msg_flags & libc::MSG_TRUNC != 0 {
             return Err(io::Error::new(
@@ -238,28 +225,6 @@ impl UtunPacketIo {
 
     /// 用 `sendmsg` 分两段发送 header 与 IP payload，避免先拼接一个新 Vec。
     pub fn send_packet(&self, version: IpVersion, packet: &[u8]) -> io::Result<()> {
-        if packet.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                FrameError::EmptyPacket,
-            ));
-        }
-        let packet_version = match packet[0] >> 4 {
-            4 => IpVersion::V4,
-            6 => IpVersion::V6,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    FrameError::EmptyPacket,
-                ))
-            }
-        };
-        if packet_version != version {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                FrameError::AddressFamilyMismatch,
-            ));
-        }
         validate_packet(version, packet)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let header = version.af_number().to_be_bytes();

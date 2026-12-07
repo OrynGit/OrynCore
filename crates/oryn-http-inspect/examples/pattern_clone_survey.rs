@@ -117,7 +117,12 @@ fn main() {
                 Some("cap".into()),
             ),
             actions: vec![
-                Action::HeaderSet("X-Capture".into(), Expr::Template("${cap.1}".into())),
+                Action::HeaderSet(
+                    "X-Capture".into(),
+                    Expr::BoundTemplate(vec![oryn_http_inspect::TemplatePart::Variable(
+                        "cap.1".into(),
+                    )]),
+                ),
                 Action::BodyRegex(
                     Pattern::new(r"item/(\d+)", "").unwrap(),
                     Expr::Literal("value=$1".into()),

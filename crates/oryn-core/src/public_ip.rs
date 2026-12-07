@@ -20,6 +20,7 @@ pub fn spawn(ctx: &Rc<EngineCtx>, state: &Rc<RuntimeState>) {
 }
 
 async fn run(ctx: Rc<EngineCtx>, state: Weak<RuntimeState>, url: String) {
+    let mut fail_streak: u32 = 0;
     loop {
         let Some(st) = state.upgrade() else { return };
         let direct = st.routing.outbounds[st.config.direct_index()].clone();
@@ -29,7 +30,7 @@ async fn run(ctx: Rc<EngineCtx>, state: Weak<RuntimeState>, url: String) {
             max_body: 1024,
             ..Options::default()
         };
-        match get(&OutboundConnector(direct), &url, &opts).await {
+        let ok = match get(&OutboundConnector(direct), &url, &opts).await {
             Ok(resp) if resp.is_success() => match parse_ip(&resp.body) {
                 Some(ip) => {
                     let subnet = subnet_of(ip);
@@ -37,17 +38,42 @@ async fn run(ctx: Rc<EngineCtx>, state: Weak<RuntimeState>, url: String) {
                         info!("public IP subnet for ECS: {subnet}");
                     }
                     ctx.dns.set_public_ecs(Some(subnet));
+                    true
                 }
-                None => debug!("public IP lookup returned no IP address"),
+                None => {
+                    debug!("public IP lookup returned no IP address");
+                    false
+                }
             },
-            Ok(resp) => debug!("public IP lookup failed: HTTP {}", resp.status),
-            Err(e) => debug!("public IP lookup failed: {e}"),
+            Ok(resp) => {
+                debug!("public IP lookup failed: HTTP {}", resp.status);
+                false
+            }
+            Err(e) => {
+                debug!("public IP lookup failed: {e}");
+                false
+            }
+        };
+        if ok {
+            fail_streak = 0;
+        } else {
+            fail_streak = fail_streak.saturating_add(1);
         }
-        // 定期刷新；网络切换时提前刷新
+        // 启动或切网后短时失败按指数退避重试，避免 ECS 整段 30 分钟缺失。
+        let delay = match fail_streak {
+            0 => REFRESH,
+            1 => Duration::from_secs(30),
+            2 => Duration::from_secs(120),
+            3 => Duration::from_secs(300),
+            _ => REFRESH,
+        };
+        // 定期刷新；网络切换时提前刷新并重置退避
         let notify = ctx.public_ip_refresh.clone();
         tokio::select! {
-            _ = tokio::time::sleep(REFRESH) => {}
-            _ = notify.notified() => {}
+            _ = tokio::time::sleep(delay) => {}
+            _ = notify.notified() => {
+                fail_streak = 0;
+            }
         }
     }
 }

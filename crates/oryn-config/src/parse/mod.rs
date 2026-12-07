@@ -160,10 +160,8 @@ pub fn parse_config_with_providers(
     proxy_providers::parse(&root, &mut b, load, load_override)?;
     groups::parse(&root, &mut b, config_proxies)?;
     proxy_providers::resolve_via(&mut b);
-    for key in ["sub-rules"] {
-        if get(&root, key).is_some() {
-            b.warn(format!("`{key}` is not supported and was ignored"));
-        }
+    if get(&root, "sub-rules").is_some() {
+        b.warn("`sub-rules` is not supported and was ignored");
     }
     providers::parse(&root, &mut b)?;
     let rules = rules::parse(&root, &mut b)?;
@@ -205,13 +203,14 @@ pub fn parse_config_with_providers(
     })
 }
 
+/// 每次查询按顺序匹配 hosts，条目数设上限，超出部分忽略并警告。
+pub(crate) const MAX_HOSTS: usize = 4096;
+
 fn parse_hosts(root: &Yaml, b: &mut Builder) -> Vec<HostEntry> {
     let mut out = Vec::new();
     let Some(hosts) = get(root, "hosts") else {
         return out;
     };
-    // 每次查询按顺序匹配 hosts，条目数设上限，超出部分忽略并警告。
-    const MAX_HOSTS: usize = 4096;
     for (key, value) in crate::yaml::entries(hosts) {
         if out.len() >= MAX_HOSTS {
             b.warn(format!(
@@ -288,11 +287,114 @@ pub(crate) fn fnv64(s: &str) -> String {
     format!("{h:016x}")
 }
 
-/// 相对路径检查：不允许绝对路径与 `..`。
+/// 相对路径检查：不允许绝对路径、反斜杠、空字节、盘符与 `..`。
 pub(crate) fn safe_relative_path(p: &str) -> Option<String> {
     let p = p.trim().trim_start_matches("./");
-    if p.is_empty() || p.starts_with('/') || p.split('/').any(|c| c == "..") {
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.contains('\\')
+        || p.contains('\0')
+        || (p.len() >= 2 && p.as_bytes()[1] == b':')
+        || p.split('/').any(|c| c == "..")
+    {
         return None;
     }
     Some(p.to_string())
+}
+
+/// 限制编译后自动机体积的正则编译（防止恶意/复杂配置正则在 iOS Extension 触发 OOM）。
+pub(crate) fn bounded_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(&crate::regex_ascii_classes(pattern))
+        .size_limit(256 * 1024)
+        .build()
+}
+
+pub(crate) fn parse_health_spec(y: &Yaml) -> HealthSpec {
+    HealthSpec {
+        url: str_of(y, "url").unwrap_or_else(|| DEFAULT_TEST_URL.to_string()),
+        interval_secs: int_of(y, "interval").filter(|v| *v > 0).unwrap_or(300) as u64,
+        timeout_ms: int_of(y, "timeout").filter(|v| *v > 0).unwrap_or(5000) as u64,
+        lazy: bool_of(y, "lazy").unwrap_or(true),
+    }
+}
+
+pub(crate) fn parse_fake_ip_filter_entry(value: &str) -> Option<FakeIpFilter> {
+    if value == "*" {
+        Some(FakeIpFilter::Glob("*".into()))
+    } else if let Some(rest) = value.strip_prefix("+.") {
+        if rest.contains('*') {
+            Some(FakeIpFilter::Glob(format!("*.{rest}")))
+        } else {
+            DomainPattern::parse(value).map(FakeIpFilter::Domain)
+        }
+    } else {
+        DomainPattern::parse(value).map(FakeIpFilter::Domain)
+    }
+}
+
+pub(crate) fn warn_unknown_keys(y: &Yaml, allowed: &[&str], mut on_unknown: impl FnMut(&str)) {
+    for (field, _) in crate::yaml::entries(y) {
+        if !allowed.contains(&field.as_str()) {
+            on_unknown(&field);
+        }
+    }
+}
+
+/// 读取有界整数选项：缺失时取 `default`，非法类型或越界时返回 `err()`。
+pub(crate) fn parse_bounded_int(
+    y: &Yaml,
+    key: &str,
+    default: i64,
+    min: i64,
+    max: i64,
+    err: impl FnOnce() -> ConfigError,
+) -> Result<i64, ConfigError> {
+    let n = match get(y, key) {
+        None => Some(default),
+        Some(Yaml::Integer(i)) => Some(*i),
+        Some(Yaml::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(_) => None,
+    };
+    n.filter(|n| (min..=max).contains(n)).ok_or_else(err)
+}
+
+/// 解析 `"N"` 或 `"min-max"` 闭区间，要求 `min_bound <= min <= max <= max_bound`。
+pub(crate) fn parse_u64_range(text: &str, min_bound: u64, max_bound: u64) -> Option<(u64, u64)> {
+    let mut parts = text.trim().split('-');
+    let first = parts.next()?.trim().parse::<u64>().ok()?;
+    let last = match parts.next() {
+        None => first,
+        Some(v) if parts.next().is_none() => v.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (first >= min_bound && last >= first && last <= max_bound).then_some((first, last))
+}
+
+/// 解析带宽文本（支持 bps / kbps / mbps / gbps，可选 `/s`，无单位默认 Mbps），返回 bit/s。
+pub(crate) fn parse_bps(raw: &str) -> Result<u64, ()> {
+    let s = raw
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    if split == 0 {
+        return Err(());
+    }
+    let num: f64 = s[..split].parse().map_err(|_| ())?;
+    if !num.is_finite() || num < 0.0 {
+        return Err(());
+    }
+    let unit = s[split..].trim_end_matches("/s");
+    let mult = match unit {
+        "" | "mbps" => 1_000_000.0,
+        "bps" => 1.0,
+        "kbps" => 1_000.0,
+        "gbps" => 1_000_000_000.0,
+        _ => return Err(()),
+    };
+    let bits = num * mult;
+    if !bits.is_finite() || bits > u64::MAX as f64 {
+        return Err(());
+    }
+    Ok(bits as u64)
 }

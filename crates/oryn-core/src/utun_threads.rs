@@ -90,14 +90,14 @@ fn batch_unsupported(errno: i32) -> bool {
 }
 
 /// 描述符本身失效、必须结束数据面的错误；其余错误（缓冲不足、瞬时失败等）只计数并继续。
-fn fatal_errno(code: i32) -> bool {
+pub(crate) fn fatal_errno(code: i32) -> bool {
     matches!(
         code,
         libc::EBADF | libc::ENOTCONN | libc::ENXIO | libc::ENODEV | libc::ENOTSOCK
     )
 }
 
-fn note_error(code: i32) {
+pub(crate) fn note_error(code: i32) {
     perf::add(&perf::IO_ERRORS, 1);
     perf::LAST_ERRNO.store(code as u64, Relaxed);
 }
@@ -209,10 +209,15 @@ impl UtunThreads {
             tx_ready: Condvar::new(),
             frame_cap: (mtu as usize + 64).clamp(2048, 65_535 + 64),
         });
-        let mut threads = Vec::new();
+        let mut me = Self {
+            shared,
+            current: Vec::new(),
+            tx_recycle: Vec::new(),
+            threads: Vec::new(),
+        };
         if perf::debug_enabled() {
-            let shared = shared.clone();
-            threads.push(
+            let shared = me.shared.clone();
+            me.threads.push(
                 std::thread::Builder::new()
                     .name("oryn-utun-beat".into())
                     .spawn(move || heartbeat(shared))
@@ -223,20 +228,15 @@ impl UtunThreads {
             ("oryn-utun-rx", reader as fn(Arc<Shared>)),
             ("oryn-utun-tx", writer as fn(Arc<Shared>)),
         ] {
-            let shared = shared.clone();
-            threads.push(
+            let shared = me.shared.clone();
+            me.threads.push(
                 std::thread::Builder::new()
                     .name(name.into())
                     .spawn(move || run(shared))
                     .map_err(|e| io::Error::other(format!("failed to spawn {name}: {e}")))?,
             );
         }
-        Ok(Self {
-            shared,
-            current: Vec::new(),
-            tx_recycle: Vec::new(),
-            threads,
-        })
+        Ok(me)
     }
 
     /// 等待读线程交来一批包，返回包数。读线程出错时返回该错误。
@@ -357,6 +357,7 @@ impl UtunThreads {
 
 impl Drop for UtunThreads {
     fn drop(&mut self) {
+        perf::UTUN_FD.store(-1, Relaxed);
         self.shared.stop.store(true, Relaxed);
         // 叫醒 poll 中的读 / 写线程以及等待条件变量的线程
         let byte = 1u8;
@@ -405,17 +406,6 @@ fn wait_fd(shared: &Shared, events: libc::c_short, timeout_ms: libc::c_int) -> i
             return Err(error);
         }
     }
-}
-
-fn thread_cpu() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
-        return 0;
-    }
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 fn errno() -> i32 {
@@ -535,7 +525,7 @@ fn reader(shared: Arc<Shared>) {
     let mut last_errors = 0u64;
     let mut batch_count = 0u64;
     'outer: loop {
-        perf::READER_CPU_NS.store(thread_cpu(), Relaxed);
+        perf::READER_CPU_NS.store(perf::thread_cpu_ns(), Relaxed);
         match wait_fd(&shared, libc::POLLIN, -1) {
             Ok(true) => {}
             Ok(false) => break,
@@ -630,7 +620,7 @@ fn reader(shared: Arc<Shared>) {
             }
             batch_count += 1;
             if batch_count & 63 == 0 {
-                perf::READER_CPU_NS.store(thread_cpu(), Relaxed);
+                perf::READER_CPU_NS.store(perf::thread_cpu_ns(), Relaxed);
             }
             if need_wait {
                 let mut queue = shared.rx.lock().unwrap();
@@ -651,7 +641,7 @@ fn reader(shared: Arc<Shared>) {
             }
         }
     }
-    perf::READER_CPU_NS.store(thread_cpu(), Relaxed);
+    perf::READER_CPU_NS.store(perf::thread_cpu_ns(), Relaxed);
 }
 
 enum Sent {
@@ -675,7 +665,7 @@ fn writer(shared: Arc<Shared>) {
                 batch.clear();
             }
             if queue.packets.is_empty() && !shared.stopped() {
-                perf::WRITER_CPU_NS.store(thread_cpu(), Relaxed);
+                perf::WRITER_CPU_NS.store(perf::thread_cpu_ns(), Relaxed);
                 while queue.packets.is_empty() && !shared.stopped() {
                     queue.idle = true;
                     queue = shared.tx_ready.wait(queue).unwrap();
@@ -704,10 +694,10 @@ fn writer(shared: Arc<Shared>) {
         }
         batch_count += 1;
         if batch_count & 63 == 0 {
-            perf::WRITER_CPU_NS.store(thread_cpu(), Relaxed);
+            perf::WRITER_CPU_NS.store(perf::thread_cpu_ns(), Relaxed);
         }
     }
-    perf::WRITER_CPU_NS.store(thread_cpu(), Relaxed);
+    perf::WRITER_CPU_NS.store(perf::thread_cpu_ns(), Relaxed);
 }
 
 /// 诊断心跳：每 250 ms 把计数与队列长度写到临时目录，事件循环卡死后仍可从设备上取回。

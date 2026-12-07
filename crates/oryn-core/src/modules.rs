@@ -1,16 +1,14 @@
 //! 模块与依赖资源在配置发布前加载。失败保留已验证的磁盘缓存，数据面不下载源码。
 use crate::context::EngineCtx;
 use oryn_config::RuntimeConfig;
-use oryn_http::{fetch, Connector, Options, Request};
+use oryn_http::{fetch, Options, Request};
 use oryn_module::{ModuleFormat, MAX_MODULE_BYTES};
-use oryn_outbound::{resolve, BoxStream, PickMeta};
-use oryn_router::{DomainSource, FlowContext, Network};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -101,30 +99,36 @@ fn module_size(spec: &oryn_config::ModuleSpec) -> usize {
 fn resource_digest(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
-fn incremental_module_size(
+fn hash_resources(spec: &oryn_config::ModuleSpec) -> Vec<[u8; 32]> {
+    spec.resources
+        .values()
+        .map(|bytes| resource_digest(bytes))
+        .collect()
+}
+fn incremental_size_with(
     spec: &oryn_config::ModuleSpec,
+    digests: &[[u8; 32]],
     shared: &HashMap<[u8; 32], Arc<[u8]>>,
 ) -> usize {
     let mut seen_local = HashSet::new();
     let mut unique_res = 0usize;
-    for bytes in spec.resources.values() {
-        let digest = resource_digest(bytes);
+    for (bytes, &digest) in spec.resources.values().zip(digests) {
         if !shared.contains_key(&digest) && seen_local.insert(digest) {
             unique_res += bytes.len();
         }
     }
     unique_res + spec.inline.as_deref().map_or(0, ir_bytes)
 }
-fn deduplicate_resources(
+fn deduplicate_with(
     spec: &mut oryn_config::ModuleSpec,
+    digests: &[[u8; 32]],
     shared: &mut HashMap<[u8; 32], Arc<[u8]>>,
 ) {
     if spec.resources.is_empty() {
         return;
     }
     let resources = Arc::make_mut(&mut spec.resources);
-    for bytes in resources.values_mut() {
-        let digest = resource_digest(bytes);
+    for (bytes, &digest) in resources.values_mut().zip(digests) {
         if let Some(existing) = shared.get(&digest) {
             *bytes = Arc::clone(existing);
         } else {
@@ -157,16 +161,11 @@ fn validate_with(
 fn validate(spec: &oryn_config::ModuleSpec) -> Result<oryn_http_inspect::Plan, String> {
     validate_with(spec, MAX_RESOURCES, Default::default())
 }
-fn save_validated_with(
-    dir: &Path,
-    spec: &oryn_config::ModuleSpec,
-    max_resources: usize,
-    inspect_limits: oryn_http_inspect::InspectLimits,
-) -> Result<(), String> {
+fn write_validated_snapshot(dir: &Path, spec: &oryn_config::ModuleSpec) -> Result<(), String> {
     use base64::Engine as _;
-    validate_with(spec, max_resources, inspect_limits)?;
+    let ir = spec.inline.as_ref().ok_or("module has no valid source")?;
     let record = ValidatedModule {
-        ir: (**spec.inline.as_ref().unwrap()).clone(),
+        ir: (**ir).clone(),
         resources: spec
             .resources
             .iter()
@@ -182,18 +181,15 @@ fn save_validated_with(
     if bytes.len() > MAX_SNAPSHOT {
         return Err("validated module exceeds cache limit".into());
     }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let file = dir.join(snapshot_key(spec));
-    let tmp = file.with_extension("tmp");
-    std::fs::write(&tmp, bytes)
-        .and_then(|_| std::fs::rename(&tmp, &file))
-        .map_err(|e| e.to_string())?;
+    crate::providers::write_atomic(&file, &bytes).map_err(|e| e.to_string())?;
     trim_cache(dir, &file)?;
     Ok(())
 }
 #[cfg(test)]
 fn save_validated(dir: &Path, spec: &oryn_config::ModuleSpec) -> Result<(), String> {
-    save_validated_with(dir, spec, MAX_RESOURCES, Default::default())
+    validate_with(spec, MAX_RESOURCES, Default::default())?;
+    write_validated_snapshot(dir, spec)
 }
 fn restore_validated_with(
     dir: &Path,
@@ -232,6 +228,7 @@ fn trim_cache(dir: &Path, keep: &Path) -> Result<(), String> {
     let mut files = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
+        .filter(|e| !e.file_name().to_str().is_some_and(|n| n.contains(".tmp.")))
         .filter_map(|e| {
             let m = e.metadata().ok()?;
             m.is_file().then(|| {
@@ -313,18 +310,27 @@ pub(crate) async fn prepare_for_startup(ctx: &Rc<EngineCtx>, config: RuntimeConf
 /// 期间若有完整配置重载（`config_generation` 递增）则放弃；若仅发生了代理集合等
 /// 局部更新（`PartialUpdate`），则把最新准备好的模块合并到当前 `base_config` 上发布。
 pub(crate) fn refresh_deferred(ctx: &Rc<EngineCtx>, modules: Vec<oryn_config::ModuleSpec>) {
-    if ctx.reload_compiling.get()
-        || ctx.pending_reload.borrow().as_ref().is_some_and(|t| !t.is_finished())
-    {
+    if ctx.reload_compiling.get() {
         return;
     }
-    let state = ctx.state();
+    spawn_module_refresh(ctx, ctx.state(), Some(modules), true);
+}
+
+fn spawn_module_refresh(
+    ctx: &Rc<EngineCtx>,
+    state: Rc<crate::context::RuntimeState>,
+    override_modules: Option<Vec<oryn_config::ModuleSpec>>,
+    log_after_startup: bool,
+) {
     let generation = ctx.config_generation.get();
     let c = ctx.clone();
-    *ctx.pending_reload.borrow_mut() = Some(tokio::task::spawn_local(async move {
+    ctx.set_pending_reload_if_idle(async move {
         let mut base = state.base_config.clone();
-        base.modules = modules;
+        if let Some(modules) = override_modules {
+            base.modules = modules;
+        }
         let prepared = prepare_for_apply(&c, base).await;
+        // prepare 的下载 await 期间若有完整重载，不能用旧 base_config 覆盖。
         if c.config_generation.get() != generation {
             return;
         }
@@ -347,8 +353,10 @@ pub(crate) fn refresh_deferred(ctx: &Rc<EngineCtx>, modules: Vec<oryn_config::Mo
                 deferred,
             });
         }
-        log::info!("modules refreshed after startup");
-    }));
+        if log_after_startup {
+            log::info!("modules refreshed after startup");
+        }
+    });
 }
 
 /// 资源获取方式。离线时过期缓存直接使用，没有缓存则返回 [`DEFERRED`]。
@@ -400,9 +408,9 @@ async fn prepare_inner_with(
         let mut candidate = spec.clone();
         let result =
             load_candidate(ctx, &mut candidate, mode, max_resources, inspect_limits).await;
-        match result {
+        let precomputed = match result {
             Ok((plan, missing_resources)) => {
-                // Extension 保持原瞬时生命周期，save_validated 再验证前先释放。
+                // Extension 保持原瞬时生命周期，未保留时尽早释放。
                 let mut plan = if retain { Some(plan) } else { drop(plan); None };
                 if missing_resources > 0 && !mode.offline {
                     needs_retry = true;
@@ -437,7 +445,8 @@ async fn prepare_inner_with(
                         ));
                     }
                 }
-                let delta = incremental_module_size(&candidate, &shared_resources);
+                let digests = hash_resources(&candidate);
+                let delta = incremental_size_with(&candidate, &digests, &shared_resources);
                 if total + delta > max_resources {
                     spec.enabled = false;
                     spec.resources = Default::default();
@@ -449,11 +458,10 @@ async fn prepare_inner_with(
                     continue;
                 }
                 // 离线启动读的就是缓存，且缺资源的不完整构建不写入 `.validated` 缓存。
+                // candidate 已在 load_candidate 内通过 validate_with 校验，直接落盘避免二次编译。
                 if spec.url.is_some() && !mode.offline && missing_resources == 0 {
                     if let Some(dir) = &snapshots {
-                        if let Err(e) =
-                            save_validated_with(dir, &candidate, max_resources, inspect_limits)
-                        {
+                        if let Err(e) = write_validated_snapshot(dir, &candidate) {
                             config.warnings.push(format!("module validated cache: {e}"));
                         }
                     }
@@ -462,6 +470,7 @@ async fn prepare_inner_with(
                 if let Some(plan) = plan {
                     plans.push((index, plan));
                 }
+                Some((digests, delta))
             }
             Err(e) => {
                 if e != DEFERRED && spec.url.is_some() && !mode.offline {
@@ -496,10 +505,15 @@ async fn prepare_inner_with(
                         }
                     ));
                 }
+                None
             }
-        }
+        };
         if spec.enabled {
-            let delta = incremental_module_size(spec, &shared_resources);
+            let (digests, delta) = precomputed.unwrap_or_else(|| {
+                let d = hash_resources(spec);
+                let sz = incremental_size_with(spec, &d, &shared_resources);
+                (d, sz)
+            });
             if total + delta > max_resources {
                 spec.enabled = false;
                 config.warnings.push(format!(
@@ -507,7 +521,7 @@ async fn prepare_inner_with(
                     max_resources / (1024 * 1024)
                 ));
             } else {
-                deduplicate_resources(spec, &mut shared_resources);
+                deduplicate_with(spec, &digests, &mut shared_resources);
                 total += delta;
             }
         }
@@ -558,6 +572,7 @@ async fn load_candidate(
         ));
     }
     let ir = spec.inline.as_ref().ok_or("module source unavailable")?;
+    let mut running_size = ir_bytes(ir);
     let refs = resource_references(ir);
     spec.resources = Default::default();
     let mut resolved_refs = Vec::with_capacity(refs.len());
@@ -625,8 +640,9 @@ async fn load_candidate(
             };
             match res {
                 Ok(data) => {
+                    running_size += data.len();
                     std::sync::Arc::make_mut(&mut spec.resources).insert(path, data.into());
-                    if module_size(spec) > max_resources {
+                    if running_size > max_resources {
                         set.abort_all();
                         return Err(format!(
                             "module resource total exceeds {} MiB",
@@ -660,8 +676,9 @@ async fn load_candidate(
                     continue;
                 }
             };
+            running_size += data.len();
             std::sync::Arc::make_mut(&mut spec.resources).insert(path, data.into());
-            if module_size(spec) > max_resources {
+            if running_size > max_resources {
                 return Err(format!(
                     "module resource total exceeds {} MiB",
                     max_resources / (1024 * 1024)
@@ -698,14 +715,19 @@ fn option_value<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 fn resource_references(m: &oryn_module::ModuleIR) -> Vec<String> {
+    static CALLS: OnceLock<regex::Regex> = OnceLock::new();
+    static MOCKS: OnceLock<regex::Regex> = OnceLock::new();
     let mut out = std::collections::BTreeSet::new();
-    let calls =
-        regex::Regex::new(r#"(?:jq_file|script)\(\s*(?:"([^"]+)"|'([^']+)')"#).unwrap();
+    let calls = CALLS.get_or_init(|| {
+        regex::Regex::new(r#"(?:jq_file|script)\(\s*(?:"([^"]+)"|'([^']+)')"#).unwrap()
+    });
     // mock_file 的第一个参数是类型，第二个才是文件；两个参数的引号可以不同。
-    let mocks = regex::Regex::new(
-        r#"mock_file\(\s*(?:"[^"]*"|'[^']*')\s*,\s*(?:"([^"]+)"|'([^']+)')"#,
-    )
-    .unwrap();
+    let mocks = MOCKS.get_or_init(|| {
+        regex::Regex::new(
+            r#"mock_file\(\s*(?:"[^"]*"|'[^']*')\s*,\s*(?:"([^"]+)"|'([^']+)')"#,
+        )
+        .unwrap()
+    });
     for r in &m.rewrites {
         let s = r.text.as_str();
         for c in calls.captures_iter(s).chain(mocks.captures_iter(s)) {
@@ -814,24 +836,25 @@ async fn fetch_resource_with(
     }
     let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
     let file = dir.join(digest);
-    let cached = read_bounded(&file, max).ok();
+    // 先查元数据再决定是否读盘，避免过期缓存与下载中的新正文在内存里同时存活两份。
     let fresh = std::fs::metadata(&file)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_some_and(|d| d.as_secs() < interval);
     if fresh {
-        if let Some(data) = cached {
+        if let Ok(data) = read_bounded(&file, max) {
             return (Ok(data), false);
         }
     }
     if offline {
-        return (cached.ok_or_else(|| DEFERRED.into()), true);
+        return (read_bounded(&file, max).map_err(|_| DEFERRED.into()), true);
     }
     if let Err(e) = url::Url::parse(&source) {
         return (Err(e.to_string()), false);
     }
-    let connector = ModuleConnector { routing, dns };
+    let connector =
+        crate::download::RulesConnector::with_dns(routing, dns).with_reject_label("module resource");
     let options = Options {
         max_body: max,
         timeout: Duration::from_secs(20),
@@ -846,9 +869,7 @@ async fn fetch_resource_with(
     };
     let out = match fetch(&connector, request, &options).await {
         Ok(r) if r.is_success() => {
-            let tmp = file.with_extension("tmp");
-            if let Err(e) = std::fs::write(&tmp, &r.body).and_then(|_| std::fs::rename(tmp, &file))
-            {
+            if let Err(e) = crate::providers::write_atomic(&file, &r.body) {
                 Err(e.to_string())
             } else if let Err(e) = trim_cache(&dir, &file) {
                 Err(e)
@@ -856,81 +877,14 @@ async fn fetch_resource_with(
                 Ok(r.body)
             }
         }
-        Ok(r) => cached.ok_or_else(|| format!("resource HTTP status {}", r.status)),
-        Err(e) => cached.ok_or_else(|| e.to_string()),
+        Ok(r) => read_bounded(&file, max).map_err(|_| format!("resource HTTP status {}", r.status)),
+        Err(e) => read_bounded(&file, max).map_err(|_| e.to_string()),
     };
     (out, false)
 }
 
-/// 模块与依赖资源下载连接器：每一跳（含 GitHub Releases 等跨主机重定向）按当前规则路由，
-/// 命中 IP 规则前先解析域名，被拒绝时附带命中的规则与出站链便于定位。
-struct ModuleConnector {
-    routing: Arc<oryn_dns::Routing>,
-    dns: Arc<oryn_dns::DnsEngine>,
-}
-
-#[async_trait::async_trait]
-impl Connector for ModuleConnector {
-    async fn connect(&self, host: &str, port: u16) -> std::io::Result<BoxStream> {
-        let target = oryn_config::TargetAddr::from_host(host, port);
-        let mut flow = FlowContext::new(
-            0,
-            Network::Tcp,
-            "127.0.0.1:0".parse().unwrap(),
-            std::net::SocketAddr::from(([0, 0, 0, 0], port)),
-        );
-        flow.set_domain(host.into(), DomainSource::Sniffed);
-        if self.routing.router.needs_ip_resolution(&flow) {
-            if let Ok(Ok(ips)) = tokio::time::timeout(
-                Duration::from_secs(5),
-                self.dns.resolve_direct_target(host),
-            )
-            .await
-            {
-                if let Some(ip) = ips.first() {
-                    flow.destination.set_ip(*ip);
-                }
-            }
-        }
-        let route = self.routing.router.route(&flow);
-        let rule_text = self.routing.router.rule_text(route.rule);
-        let out = resolve(
-            &self.routing.outbounds[route.outbound],
-            &PickMeta {
-                source: None,
-                target: &target,
-                network: Network::Tcp,
-            },
-        )
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                format!("module resource route rejected ({host}:{port}, {rule_text})"),
-            )
-        })?;
-        if out.leaf.is_reject() {
-            let chain = out.chain.join(" → ");
-            log::warn!("module resource {host}:{port} rejected by rule ({rule_text} → {chain})");
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionRefused,
-                format!("rejected by rule ({rule_text} → {chain})"),
-            ));
-        }
-        out.leaf.connect_tcp(&target).await
-    }
-}
 fn read_bounded(p: &Path, max: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(p)
-        .map_err(|e| e.to_string())?
-        .take((max + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > max {
-        return Err("resource exceeds size limit".into());
-    }
-    Ok(bytes)
+    crate::providers::read_bounded(p, max).map_err(|e| e.to_string())
 }
 
 /// 定时更新使用 Weak 引用；旧 flow 仍持有配置时，由执行路径检查代际。
@@ -992,43 +946,7 @@ pub(crate) fn refresh(ctx: &Rc<EngineCtx>, state: Rc<crate::context::RuntimeStat
         ctx.reload_modules_dirty.set(true);
         return;
     }
-    if ctx
-        .pending_reload
-        .borrow()
-        .as_ref()
-        .is_some_and(|t| !t.is_finished())
-    {
-        return;
-    }
-    let base = state.base_config.clone();
-    let generation = ctx.config_generation.get();
-    let c = ctx.clone();
-    *ctx.pending_reload.borrow_mut() = Some(tokio::task::spawn_local(async move {
-        let prepared = prepare_for_apply(&c, base).await;
-        // prepare 的下载 await 期间若有完整重载，不能用旧 base_config 覆盖。
-        if c.config_generation.get() != generation {
-            return;
-        }
-        if Rc::ptr_eq(&state, &c.state()) {
-            c.apply_prepared(prepared);
-        } else {
-            let PreparedConfig {
-                config: ready_cfg,
-                plans,
-                retry_modules,
-                deferred,
-            } = prepared;
-            let mut merged = c.state().base_config.clone();
-            merged.modules = ready_cfg.modules;
-            merged.warnings.extend(ready_cfg.warnings);
-            c.apply_prepared_partial(PreparedConfig {
-                config: merged,
-                plans,
-                retry_modules,
-                deferred,
-            });
-        }
-    }));
+    spawn_module_refresh(ctx, state, None, false);
 }
 
 fn runtime_language() -> String {

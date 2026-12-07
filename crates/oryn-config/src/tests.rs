@@ -2609,3 +2609,65 @@ rules:
         .iter()
         .any(|w| w.contains("unsupported protocol")));
 }
+
+#[test]
+fn config_hardening_regressions() {
+    // 1. 相对路径拒绝反斜杠与 Windows 盘符
+    for bad in [r"..\evil.yaml", r"C:\evil.yaml", "a\\b.yaml"] {
+        assert!(parse_config(&format!(
+            "proxy-providers: {{p: {{type: file, path: '{bad}'}}}}"
+        ))
+        .is_err());
+    }
+
+    // 2. 分享链接：备注含 `#`、同义参数并存、SOCKS5 含 `%20` 密码不被二次解码
+    let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    let sub = format!(
+        "vless://{uuid}@v.example:443?security=tls&sni=a.example&servername=b.example&allowInsecure=1&insecure=1#HK #1\n\
+         trojan://pw@t.example:443?sni=t.example&allowInsecure=1&insecure=1#JP #2\n\
+         socks5://{}@s.example:1080?udp=0#Socks\n",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "user:p%20w")
+    );
+    let parsed = crate::links::parse_subscription(&sub).unwrap();
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    assert_eq!(parsed.nodes.len(), 3);
+    assert_eq!(crate::yaml::str_of(&parsed.nodes[0], "name").as_deref(), Some("HK #1"));
+    assert_eq!(crate::yaml::str_of(&parsed.nodes[0], "servername").as_deref(), Some("a.example"));
+    assert_eq!(crate::yaml::str_of(&parsed.nodes[2], "password").as_deref(), Some("p%20w"));
+    assert_eq!(crate::yaml::bool_of(&parsed.nodes[2], "udp"), Some(false));
+
+    // 3. 裸 IPv6 不被当作 host:port 误拆
+    assert!(crate::listed_host_matches(
+        "2001:db8::1",
+        Some("2001:db8::1"),
+        443,
+        crate::ListedPort::Fixed(443),
+    ));
+    assert!(!crate::listed_host_matches(
+        "2001:db8::1",
+        Some("2001:db8:"),
+        1,
+        crate::ListedPort::Fixed(443),
+    ));
+
+    // 4. Surge key=value 选项在主规则里被正确剥离
+    let c = parse_config("rules: ['DOMAIN,a.example,DIRECT,interface=en0', 'MATCH,DIRECT']").unwrap();
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(c.rules.len(), 2);
+
+    // 5. sing-box: method=none 允许无密码；空时长不返回 0；禁用 tls 仍校验未知字段
+    let sb = crate::singbox::parse_outbounds(
+        r#"{"outbounds":[
+            {"type":"shadowsocks","tag":"NoneSS","server":"1.2.3.4","server_port":8388,"method":"none"},
+            {"type":"tuic","tag":"BadDur","server":"1.2.3.4","server_port":443,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","heartbeat":"","tls":{"enabled":true}},
+            {"type":"vless","tag":"BadTlsOff","server":"1.2.3.4","server_port":443,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","tls":{"enabled":false,"bogus":1}}
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(sb.nodes.len(), 1);
+    assert_eq!(sb.warnings.len(), 2, "{:?}", sb.warnings);
+
+    // 6. desktop: inet4-route-address 校验地址族
+    assert!(crate::desktop::parse_desktop("tun: {enable: true, inet4-route-address: ['fd00::/8']}").is_err());
+    assert!(crate::desktop::parse_desktop("tun: {enable: true, inet6-route-address: ['10.0.0.0/8']}").is_err());
+}

@@ -80,7 +80,24 @@ impl std::fmt::Display for ParseError {
     }
 }
 impl std::error::Error for ParseError {}
+fn skip_block_comment(trimmed: &str, in_block: &mut bool) -> bool {
+    if *in_block {
+        if trimmed.contains("*/") {
+            *in_block = false;
+        }
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("/*") {
+        if !rest.contains("*/") {
+            *in_block = true;
+        }
+        return true;
+    }
+    false
+}
+
 pub fn detect_format(text: &str) -> ModuleFormat {
+    let text = text.trim_start_matches('\u{feff}');
     if egern::is_egern_yaml(text) {
         return ModuleFormat::Egern;
     }
@@ -98,19 +115,7 @@ pub fn detect_format(text: &str) -> ModuleFormat {
     let mut in_block_comment = false;
     for raw in text.lines() {
         let s = raw.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if in_block_comment {
-            if s.contains("*/") {
-                in_block_comment = false;
-            }
-            continue;
-        }
-        if s.starts_with("/*") {
-            if !s.contains("*/") {
-                in_block_comment = true;
-            }
+        if s.is_empty() || skip_block_comment(s, &mut in_block_comment) {
             continue;
         }
         if let Some(rest) = s.strip_prefix("#!") {
@@ -235,24 +240,16 @@ pub fn parse_named(
         raw_sections: Default::default(),
         warnings: vec![],
     };
+    let clean = text.trim_start_matches('\u{feff}');
     let mut section = String::new();
     let mut in_block_comment = false;
-    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+    for (i, line) in clean.lines().enumerate() {
         let line = line.trim();
         let source = ModuleSource {
             name: name.into(),
             line: i + 1,
         };
-        if in_block_comment {
-            if line.contains("*/") {
-                in_block_comment = false;
-            }
-            continue;
-        }
-        if line.starts_with("/*") {
-            if !line.contains("*/") {
-                in_block_comment = true;
-            }
+        if skip_block_comment(line, &mut in_block_comment) {
             continue;
         }
         if let Some(meta) = line.strip_prefix("#!") {
@@ -301,7 +298,7 @@ pub fn parse_named(
             .push(format!("{name}: unsupported section [{section}]"));
     }
     if out.format == ModuleFormat::Surge {
-        let meta_line = text
+        let meta_line = clean
             .lines()
             .position(|l| {
                 l.trim()
@@ -489,16 +486,19 @@ fn argument(line: &str, source: ModuleSource) -> Result<ArgumentDef, ParseError>
 /// 拆开 Script-Hub 转换地址 `http://script.hub/file/_start_/<原地址>/_end_/<文件名>?type=…`，
 /// 返回原地址和由 `type` 推出的格式。Oryn 自己解析 Surge / Loon / Egern，不需要转换服务。
 pub fn script_hub_source(url: &str) -> Option<(String, Option<ModuleFormat>)> {
-    let lower = url.get(..19)?.to_ascii_lowercase();
-    let rest = if lower.starts_with("http://script.hub/") {
+    let bytes = url.as_bytes();
+    let rest = if bytes.len() >= 18 && bytes[..18].eq_ignore_ascii_case(b"http://script.hub/") {
         &url[18..]
-    } else if lower == "https://script.hub/" {
+    } else if bytes.len() >= 19 && bytes[..19].eq_ignore_ascii_case(b"https://script.hub/") {
         &url[19..]
     } else {
         return None;
     };
     let (inner, tail) = rest.strip_prefix("file/_start_/")?.split_once("/_end_/")?;
-    if !inner.starts_with("https://") && !inner.starts_with("http://") {
+    let ib = inner.as_bytes();
+    if !(ib.len() >= 8 && ib[..8].eq_ignore_ascii_case(b"https://"))
+        && !(ib.len() >= 7 && ib[..7].eq_ignore_ascii_case(b"http://"))
+    {
         return None;
     }
     let format = tail
@@ -546,11 +546,14 @@ pub fn regex_ascii_classes(pattern: &str) -> std::borrow::Cow<'_, str> {
     }
     let mut out = String::with_capacity(pattern.len() + 16);
     let mut changed = false;
-    let mut chars = pattern.chars().peekable();
-    // 字符类内（`[...]`）；`class_start` 表示刚进入，此时的 `]` 是字面量。
-    let mut in_class = false;
+    let mut chars = pattern.chars();
+    // 字符类嵌套深度（`[...]`、`[[:alpha:]]`、`[a-z&&[^c]]`）；
+    // `class_start` 表示刚进入字符类（或刚经过前导 `^`），此时的 `]` 是字面量。
+    let mut class_depth = 0usize;
     let mut class_start = false;
+    let mut class_negated = false;
     while let Some(c) = chars.next() {
+        let in_class = class_depth > 0;
         if c == '\\' {
             let Some(n) = chars.next() else {
                 out.push(c);
@@ -580,16 +583,25 @@ pub fn regex_ascii_classes(pattern: &str) -> std::borrow::Cow<'_, str> {
         }
         out.push(c);
         if in_class {
-            if c == '^' && class_start && out.ends_with("[^") {
+            if c == '^' && class_start && !class_negated {
+                class_negated = true;
+                continue;
+            }
+            if c == '[' {
+                class_depth += 1;
+                class_start = true;
+                class_negated = false;
                 continue;
             }
             if c == ']' && !class_start {
-                in_class = false;
+                class_depth -= 1;
+                class_negated = false;
             }
             class_start = false;
         } else if c == '[' {
-            in_class = true;
+            class_depth = 1;
             class_start = true;
+            class_negated = false;
         }
     }
     if changed {
@@ -632,7 +644,7 @@ pub fn split_top(text: &str, separator: char) -> Result<Vec<&str>, ParseError> {
                 }
             } else if escape {
                 escape = false;
-            } else if c == '\\' {
+            } else if c == '\\' && q == '"' {
                 escape = true;
             } else if c == q {
                 quote = None;
@@ -682,11 +694,7 @@ pub fn unquote(text: &str) -> Result<String, ParseError> {
     if text.len() >= 2 && text.starts_with('`') && text.ends_with('`') {
         return Ok(text[1..text.len() - 1].replace("``", "`"));
     }
-    if text.len() >= 2
-        && (text.starts_with('"') && text.ends_with('"')
-            || text.starts_with('\'') && text.ends_with('\''))
-    {
-        let delim = text.as_bytes()[0] as char;
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
         let mut out = String::new();
         let mut chars = text[1..text.len() - 1].chars();
         while let Some(c) = chars.next() {
@@ -702,7 +710,7 @@ pub fn unquote(text: &str) -> Result<String, ParseError> {
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 '\\' => out.push('\\'),
-                x if x == delim => out.push(x),
+                '"' => out.push('"'),
                 x => {
                     out.push('\\');
                     out.push(x);
@@ -788,6 +796,94 @@ pub struct Bound {
 pub fn bind_surge(text: &str, args: &[(String, String)]) -> Result<String, ParseError> {
     bind(text, ModuleFormat::Surge, args).map(|b| b.text)
 }
+pub(crate) type BindValues = BTreeMap<String, (Option<String>, bool)>;
+
+pub(crate) fn prepare_bind_values(
+    ir: &ModuleIR,
+    args: &[(String, String)],
+) -> (BindValues, Vec<String>) {
+    let mut warnings = Vec::new();
+    for (k, _) in args {
+        if !ir.arguments.iter().any(|a| &a.name == k) {
+            warnings.push(format!("argument {k} is not declared by the module; ignored"));
+        }
+    }
+    let values = ir
+        .arguments
+        .iter()
+        .map(|a| {
+            let v = match args.iter().find(|(k, _)| k == &a.name) {
+                Some((_, v)) => (Some(v.clone()), true),
+                None => (a.default.clone(), false),
+            };
+            (a.name.clone(), v)
+        })
+        .collect();
+    (values, warnings)
+}
+
+pub(crate) fn push_bounded(out: &mut String, s: &str) -> Result<(), ParseError> {
+    if out.len().saturating_add(s.len()) > MAX_MODULE_BYTES {
+        return Err(ParseError("expanded module too large".into()));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+pub(crate) fn expand_line_placeholders(
+    active: &str,
+    suffix: &str,
+    values: &BindValues,
+    allow_undeclared: bool,
+    empty: &mut std::collections::BTreeSet<String>,
+    warnings: &mut Vec<String>,
+    out: &mut String,
+) -> Result<(), ParseError> {
+    let mut rest = active;
+    while let Some(i) = rest.find("{{{") {
+        push_bounded(out, &rest[..i])?;
+        rest = &rest[i + 3..];
+        let Some(end) = rest.find("}}}") else {
+            return Err(ParseError("unterminated module argument".into()));
+        };
+        let name = &rest[..end];
+        let (value, is_override) = match values.get(name) {
+            Some((v, is_override)) => (v, *is_override),
+            None if allow_undeclared => {
+                warnings.push(format!(
+                    "placeholder {{{{{{{name}}}}}}} has no [Argument]; left as is"
+                ));
+                push_bounded(out, "{{{")?;
+                push_bounded(out, name)?;
+                push_bounded(out, "}}}")?;
+                rest = &rest[end + 3..];
+                continue;
+            }
+            None => return Err(ParseError(format!("undeclared argument {name}"))),
+        };
+        let value = match value {
+            Some(v) => v.as_str(),
+            None => {
+                if empty.insert(name.to_owned()) {
+                    warnings.push(format!(
+                        "argument {name} has no value or default; replaced with empty text"
+                    ));
+                }
+                ""
+            }
+        };
+        let after = &rest[end + 3..];
+        let substituted = substitute_placeholder_value(out, after, value, is_override);
+        if substituted.contains(['\r', '\n']) {
+            return Err(ParseError("argument must not contain line breaks".into()));
+        }
+        push_bounded(out, &substituted)?;
+        rest = after;
+    }
+    push_bounded(out, rest)?;
+    push_bounded(out, suffix)
+}
+
 /// 按模块声明的参数替换 `{{{name}}}`。Surge 中未声明的占位符是错误；Loon 插件（社区转换器
 /// 生成的 `{{{key}}}`）只替换 `[Argument]` 声明过的名字，其余原样保留并告警。
 pub fn bind(
@@ -802,76 +898,31 @@ pub fn bind(
     if let Some(warning) = ir.warnings.iter().find(|w| w.contains("invalid argument declaration:")) {
         return Err(ParseError(warning.clone()));
     }
-    let mut warnings = vec![];
-    for (k, _) in args {
-        if !ir.arguments.iter().any(|a| &a.name == k) {
-            warnings.push(format!("argument {k} is not declared by the module; ignored"));
-        }
-    }
-    let values: BTreeMap<_, _> = ir
-        .arguments
-        .iter()
-        .map(|a| {
-            let v = match args.iter().find(|(k, _)| k == &a.name) {
-                Some((_, v)) => (Some(v.clone()), true),
-                None => (a.default.clone(), false),
-            };
-            (a.name.clone(), v)
-        })
-        .collect();
-    let mut out = String::new();
+    let (values, mut warnings) = prepare_bind_values(&ir, args);
+    let mut out = String::with_capacity(text.len().min(MAX_MODULE_BYTES));
     let mut empty = std::collections::BTreeSet::new();
+    let mut in_block_comment = false;
     // 与解析器使用同一注释边界；保留注释和换行，但不展开其中的示例。
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with(['#', ';']) || trimmed.starts_with("//") {
-            out.push_str(line);
+        if skip_block_comment(trimmed.trim_end(), &mut in_block_comment)
+            || trimmed.starts_with(['#', ';'])
+            || trimmed.starts_with("//")
+        {
+            push_bounded(&mut out, line)?;
             continue;
         }
         let active = without_comment(line.trim_end_matches(['\r', '\n']));
         let suffix = &line[active.len()..];
-        let mut rest = active;
-        while let Some(i) = rest.find("{{{") {
-            out.push_str(&rest[..i]);
-            rest = &rest[i + 3..];
-            let Some(end) = rest.find("}}}") else {
-                return Err(ParseError("unterminated module argument".into()));
-            };
-            let name = &rest[..end];
-            let (value, is_override) = match values.get(name) {
-                Some((v, is_override)) => (v, *is_override),
-                None if format == ModuleFormat::Loon => {
-                    warnings.push(format!("placeholder {{{{{{{name}}}}}}} has no [Argument]; left as is"));
-                    out.push_str("{{{");
-                    out.push_str(name);
-                    out.push_str("}}}");
-                    rest = &rest[end + 3..];
-                    continue;
-                }
-                None => return Err(ParseError(format!("undeclared argument {name}"))),
-            };
-            let value = match value {
-                Some(v) => v.as_str(),
-                None => {
-                    if empty.insert(name.to_owned()) {
-                        warnings.push(format!("argument {name} has no value or default; replaced with empty text"));
-                    }
-                    ""
-                }
-            };
-            let after = &rest[end + 3..];
-            let substituted = substitute_placeholder_value(&out, after, value, is_override);
-            if substituted.contains(['\r', '\n']) {
-                return Err(ParseError("argument must not contain line breaks".into()));
-            }
-            out.push_str(&substituted);
-            rest = after;
-        }
-        out.push_str(rest);
-        out.push_str(suffix);
-    }
-    if out.len() > MAX_MODULE_BYTES {
-        return Err(ParseError("expanded module too large".into()));
+        expand_line_placeholders(
+            active,
+            suffix,
+            &values,
+            format == ModuleFormat::Loon,
+            &mut empty,
+            &mut warnings,
+            &mut out,
+        )?;
     }
     Ok(Bound { text: out, warnings })
 }
@@ -887,7 +938,7 @@ fn without_comment(line: &str) -> &str {
         if let Some(q) = quote {
             if escape {
                 escape = false;
-            } else if c == '\\' && q != '`' {
+            } else if c == '\\' && q == '"' {
                 escape = true;
             } else if c == q {
                 quote = None;
@@ -1152,5 +1203,41 @@ http-request ^https://api\\.test/ max-size=0,script-path=a.js
             unwrap_redundant_quotes("\"a,b\"", '"').as_deref(),
             Some("a,b")
         );
+    }
+
+    #[test]
+    fn hardening_regressions_bom_block_comment_expansion_cap_and_classes() {
+        // 1. 嵌套字符类不破坏 `\d`/`\w` 展开
+        assert_eq!(regex_ascii_classes(r"[[:alpha:]\d]\w"), r"[[:alpha:]0-9][0-9A-Za-z_]");
+        assert_eq!(regex_ascii_classes(r"[a-z&&[^0-9]]\d"), r"[a-z&&[^0-9]][0-9]");
+
+        // 2. script_hub_source 支持非 ASCII 与大写 scheme
+        assert_eq!(
+            script_hub_source("http://script.hub/中文"),
+            None
+        );
+        assert_eq!(
+            script_hub_source("HTTPS://SCRIPT.HUB/file/_start_/HTTPS://a.test/x/_end_/x?type=egern"),
+            Some(("HTTPS://a.test/x".into(), Some(ModuleFormat::Egern)))
+        );
+
+        // 3. BOM 开头 + 块注释内的占位符在 bind 中被跳过
+        let text = "\u{feff}#!name=B\n#!arguments=P:DIRECT\n/* docs {{{MISSING}}} */\n[Rule]\nDOMAIN,a.test,{{{P}}}\n";
+        assert_eq!(detect_format(text), ModuleFormat::Surge);
+        let bound = bind(text, ModuleFormat::Surge, &[]).unwrap();
+        assert!(bound.text.contains("DOMAIN,a.test,DIRECT"));
+        assert!(bound.text.contains("{{{MISSING}}}"));
+
+        // 4. 展开体积上限在循环内即阻断（避免 OOM）
+        let mut bomb = String::from("#!arguments=X:a\n[Rule]\n");
+        for _ in 0..200 {
+            bomb.push_str("{{{X}}}");
+        }
+        let big_val = "z".repeat(30_000);
+        assert!(bind(&bomb, ModuleFormat::Surge, &[("X".into(), big_val)]).is_err());
+
+        // 5. requirements 支持带数字的大写变量名
+        let env = BTreeMap::from([("CORE_VERSION".into(), "20".into())]);
+        assert!(requirements::evaluate("CORE_V2 = 1", &env).is_err());
     }
 }

@@ -106,7 +106,7 @@ impl MieruTrafficPattern {
                                     return Err(invalid());
                                 }
                                 let mut decoded = Vec::new();
-                                for pair in b.chunks_exact(2) {
+                                for pair in b.as_chunks::<2>().0 {
                                     let s = std::str::from_utf8(pair).map_err(|_| invalid())?;
                                     decoded.push(u8::from_str_radix(s, 16).map_err(|_| invalid())?);
                                 }

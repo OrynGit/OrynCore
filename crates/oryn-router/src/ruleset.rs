@@ -1,17 +1,18 @@
 //! 规则集：`domain` / `ipcidr` / `classical` 三种行为，`text` / `yaml` 两种格式。
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use oryn_config::{
-    glob_match, normalize_domain, parse_rule_item, compile_regex, Behavior, CompactRegex, DomainPattern, DomainStyle, IpCidr,
-    NetworkKind, PortRange, ProviderFormat, ProviderSpec, RuleKind,
+    compile_regex, glob_match, normalize_domain, parse_rule_item, Behavior, CompactRegex,
+    DomainPattern, DomainStyle, IpCidr, NetworkKind, PortRange, ProviderFormat, ProviderSpec,
+    RuleKind,
 };
 
 use crate::geoip::GeoIp;
-use crate::matcher::{Env, Matcher};
+use crate::matcher::{is_unspecified_ip, Env, Matcher};
 use crate::sets::{DomainSet, DomainSetBuilder, IpSet};
 use crate::{FlowContext, Network};
 
@@ -23,6 +24,7 @@ pub enum RuleSet {
 }
 
 /// `classical` 规则集按类型归并，大部分规则走集合查找而不是逐条匹配。
+/// `*_no_resolve` 保存带 `no-resolve` 的条目：真实 IP 照常匹配，Fake-IP 不触发解析也不命中。
 #[derive(Debug, Default)]
 pub struct ClassicalSet {
     domains: DomainSet,
@@ -30,13 +32,16 @@ pub struct ClassicalSet {
     wildcards: Vec<String>,
     regexes: Vec<CompactRegex>,
     ips: IpSet,
+    ips_no_resolve: IpSet,
     geoip: Vec<String>,
+    geoip_no_resolve: Vec<String>,
     /// 已排序去重，二分查找。
     asns: Vec<u32>,
+    asns_no_resolve: Vec<u32>,
     ports: Vec<PortRange>,
     networks: Vec<NetworkKind>,
-    /// 逻辑规则与源地址规则，逐条匹配。
-    others: Vec<Matcher>,
+    /// 逻辑规则与源地址规则，保留逐项 `no_resolve`。
+    others: Vec<(Matcher, bool)>,
 }
 
 impl ClassicalSet {
@@ -65,8 +70,11 @@ impl RuleSet {
                     + c.wildcards.len()
                     + c.regexes.len()
                     + c.ips.len()
+                    + c.ips_no_resolve.len()
                     + c.geoip.len()
+                    + c.geoip_no_resolve.len()
                     + c.asns.len()
+                    + c.asns_no_resolve.len()
                     + c.ports.len()
                     + c.networks.len()
                     + c.others.len()
@@ -80,33 +88,44 @@ impl RuleSet {
 
     /// 连接是否命中。`asn` 是 ASN 数据库，只有含 `IP-ASN` 的规则集会查询。
     pub fn matches_flow(&self, ctx: &FlowContext, geo: &GeoIp, asn: &GeoIp) -> bool {
-        self.matches_at(ctx, ctx.destination, geo, asn, true)
+        let env = Env::new(geo, asn, None);
+        self.matches_at(ctx, ctx.destination, &env, false, false)
     }
 
     /// 以 `dst` 作为匹配地址（`src` 规则传入源地址），域名与网络类型仍取自 `ctx`。
-    /// `use_ip` 为假时（Fake-IP 且 `no-resolve`）目的地址不是真实 IP，只匹配域名、端口等非 IP 条目。
+    /// `fake && no_resolve` 时普通 IP 条目关闭；`fake` 时规则集内带 `no-resolve` 的条目关闭。
     pub(crate) fn matches_at(
         &self,
         ctx: &FlowContext,
         dst: SocketAddr,
-        geo: &GeoIp,
-        asn: &GeoIp,
-        use_ip: bool,
+        env: &Env,
+        fake: bool,
+        no_resolve: bool,
     ) -> bool {
         let ip = dst.ip();
-        let match_ip = use_ip && !ip.is_unspecified();
+        let ip_valid = !is_unspecified_ip(ip);
+        let match_ip = ip_valid && !(fake && no_resolve);
+        let match_nr_ip = ip_valid && !fake;
         match self {
             RuleSet::Domain(d) => ctx.domain.as_deref().is_some_and(|x| d.contains(x)),
             RuleSet::IpCidr(s) => match_ip && s.contains(ip),
             RuleSet::Classical(c) => {
                 ctx.domain.as_deref().is_some_and(|d| c.matches_domain(d))
                     || match_ip && c.ips.contains(ip)
-                    || match_ip && geo.matches_any(c.geoip.iter().map(String::as_str), ip)
+                    || match_nr_ip && c.ips_no_resolve.contains(ip)
+                    || match_ip && env.matches_any_geoip(c.geoip.iter().map(String::as_str), ip)
+                    || match_nr_ip
+                        && env.matches_any_geoip(c.geoip_no_resolve.iter().map(String::as_str), ip)
                     || (match_ip
                         && !c.asns.is_empty()
-                        && asn
-                            .asn(ip)
+                        && env
+                            .lookup_asn(ip)
                             .is_some_and(|n| c.asns.binary_search(&n).is_ok()))
+                    || (match_nr_ip
+                        && !c.asns_no_resolve.is_empty()
+                        && env
+                            .lookup_asn(ip)
+                            .is_some_and(|n| c.asns_no_resolve.binary_search(&n).is_ok()))
                     || c.ports.iter().any(|p| p.contains(dst.port()))
                     || c.networks.iter().any(|n| {
                         matches!(
@@ -114,41 +133,46 @@ impl RuleSet {
                             (NetworkKind::Tcp, Network::Tcp) | (NetworkKind::Udp, Network::Udp)
                         )
                     })
-                    || (!c.others.is_empty() && {
-                        let env = Env {
-                            geoip: geo,
-                            asn,
-                            rule_sets: None,
-                        };
-                        // 规则集内的 no-resolve 由引用它的 RULE-SET 决定。
-                        c.others
+                    || (!c.others.is_empty()
+                        && c.others
                             .iter()
-                            .any(|m| m.eval(&env, ctx, dst, !use_ip, !use_ip))
-                    })
+                            .any(|(m, nr)| m.eval(env, ctx, dst, *nr || no_resolve, fake)))
             }
         }
     }
 
+    /// 首包需求位掩码（`PAYLOAD_TCP` / `PAYLOAD_UDP`）。
+    pub(crate) fn payload_mask(&self) -> u8 {
+        match self {
+            RuleSet::Classical(c) => c
+                .others
+                .iter()
+                .fold(0, |acc, (m, _)| acc | m.payload_mask(None)),
+            _ => 0,
+        }
+    }
+
     /// 是否包含取决于首包的规则（`PROTOCOL,HTTP`、`USER-AGENT` 等）。
+    #[cfg(test)]
     pub(crate) fn needs_payload(&self) -> bool {
-        matches!(self, RuleSet::Classical(c) if c.others.iter().any(|m| m.needs_payload(None)))
+        self.payload_mask() != 0
     }
 
     /// 是否包含取决于 Android 应用包名的规则（`PROCESS-NAME`）。
     pub(crate) fn needs_package(&self) -> bool {
-        matches!(self, RuleSet::Classical(c) if c.others.iter().any(|m| m.needs_package(None)))
+        matches!(self, RuleSet::Classical(c) if c.others.iter().any(|(m, _)| m.needs_package(None)))
     }
 
-    /// Fake-IP Flow 匹配本集合前是否需要真实目的 IP：纯域名集合（常见的广告 / 分流清单）不需要。
+    /// Fake-IP Flow 匹配本集合前是否需要真实目的 IP：纯域名、空 IP 集或全 `no-resolve` 集不需要。
     pub(crate) fn needs_ip(&self) -> bool {
         match self {
             RuleSet::Domain(_) => false,
-            RuleSet::IpCidr(_) => true,
+            RuleSet::IpCidr(s) => !s.is_empty(),
             RuleSet::Classical(c) => {
                 !c.ips.is_empty()
                     || !c.geoip.is_empty()
                     || !c.asns.is_empty()
-                    || c.others.iter().any(|m| m.needs_ip(false))
+                    || c.others.iter().any(|(m, nr)| m.needs_ip(*nr, None))
             }
         }
     }
@@ -156,8 +180,9 @@ impl RuleSet {
     /// 是否包含需要 GEOIP / ASN 数据库的规则（`GEOIP,LAN` 除外）。
     pub fn uses_geoip(&self) -> bool {
         matches!(self, RuleSet::Classical(c) if !c.asns.is_empty()
-            || c.geoip.iter().any(|g| g != "LAN")
-            || c.others.iter().any(Matcher::uses_geo_db))
+            || !c.asns_no_resolve.is_empty()
+            || c.geoip.iter().chain(&c.geoip_no_resolve).any(|g| g != "LAN")
+            || c.others.iter().any(|(m, _)| m.uses_geo_db()))
     }
 
     /// 只按域名判断（DNS 转发规则使用）。`ipcidr` 规则集总是不命中。
@@ -172,7 +197,7 @@ impl RuleSet {
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
         match self {
             RuleSet::IpCidr(s) => s.contains(ip),
-            RuleSet::Classical(c) => c.ips.contains(ip),
+            RuleSet::Classical(c) => c.ips.contains(ip) || c.ips_no_resolve.contains(ip),
             RuleSet::Domain(_) => false,
         }
     }
@@ -241,11 +266,12 @@ fn build<'a>(
         Behavior::Classical => {
             let mut domains = DomainSetBuilder::default();
             let mut cidrs = Vec::new();
+            let mut cidrs_nr = Vec::new();
             let mut c = ClassicalSet::default();
             for l in lines {
                 match parse_rule_item(l) {
-                    Ok(Some((kind, _))) => {
-                        stats.loaded += 1;
+                    Ok(Some((kind, no_resolve))) => {
+                        let mut loaded = true;
                         match kind {
                             RuleKind::Domain(d) => domains.add(DomainPattern::Exact(d)),
                             RuleKind::DomainSuffix(d) => domains.add(DomainPattern::Suffix(d)),
@@ -253,11 +279,29 @@ fn build<'a>(
                             RuleKind::DomainWildcard(w) => c.wildcards.push(w),
                             RuleKind::DomainRegex(r) => match compile_regex(&r) {
                                 Ok(r) => c.regexes.push(r),
-                                Err(_) => stats.ignored += 1,
+                                Err(_) => loaded = false,
                             },
-                            RuleKind::IpCidr(cidr) => cidrs.push(cidr),
-                            RuleKind::GeoIp(code) => c.geoip.push(code),
-                            RuleKind::IpAsn(n) => c.asns.push(n),
+                            RuleKind::IpCidr(cidr) => {
+                                if no_resolve {
+                                    cidrs_nr.push(cidr);
+                                } else {
+                                    cidrs.push(cidr);
+                                }
+                            }
+                            RuleKind::GeoIp(code) => {
+                                if no_resolve {
+                                    c.geoip_no_resolve.push(code);
+                                } else {
+                                    c.geoip.push(code);
+                                }
+                            }
+                            RuleKind::IpAsn(n) => {
+                                if no_resolve {
+                                    c.asns_no_resolve.push(n);
+                                } else {
+                                    c.asns.push(n);
+                                }
+                            }
                             RuleKind::DstPort(p) => c.ports.extend(p),
                             RuleKind::Network(n) => c.networks.push(n),
                             RuleKind::Logic(..)
@@ -265,8 +309,15 @@ fn build<'a>(
                             | RuleKind::Protocol(_)
                             | RuleKind::UserAgent(_)
                             | RuleKind::UrlRegex(_)
-                            | RuleKind::ProcessName(_) => c.others.push(Matcher::compile(&kind)),
-                            RuleKind::RuleSet(_) | RuleKind::Final => stats.ignored += 1,
+                            | RuleKind::ProcessName(_) => {
+                                c.others.push((Matcher::compile(&kind), no_resolve));
+                            }
+                            RuleKind::RuleSet(_) | RuleKind::Final => loaded = false,
+                        }
+                        if loaded {
+                            stats.loaded += 1;
+                        } else {
+                            stats.ignored += 1;
                         }
                     }
                     _ => stats.ignored += 1,
@@ -274,8 +325,11 @@ fn build<'a>(
             }
             c.domains = domains.build();
             c.ips = IpSet::build(&cidrs);
+            c.ips_no_resolve = IpSet::build(&cidrs_nr);
             c.asns.sort_unstable();
             c.asns.dedup();
+            c.asns_no_resolve.sort_unstable();
+            c.asns_no_resolve.dedup();
             (RuleSet::Classical(Box::new(c)), stats)
         }
     }
@@ -342,11 +396,20 @@ fn simple_payload(content: &str) -> Option<Vec<String>> {
             (false, Some(i)) => item[..i].trim(),
             _ => item,
         };
-        let item = if item.len() >= 2
-            && ((item.starts_with('\'') && item.ends_with('\''))
-                || (item.starts_with('"') && item.ends_with('"')))
-        {
-            &item[1..item.len() - 1]
+        let item = if item.len() >= 2 && item.starts_with('\'') && item.ends_with('\'') {
+            let inner = &item[1..item.len() - 1];
+            // 含转义单引号（''）时交给完整 YAML 解析器
+            if inner.contains('\'') {
+                return None;
+            }
+            inner
+        } else if item.len() >= 2 && item.starts_with('"') && item.ends_with('"') {
+            let inner = &item[1..item.len() - 1];
+            // 含反斜杠转义（如正则 `\\d+`）或内部引号时交给完整 YAML 解析器，避免破坏转义
+            if inner.contains(['\\', '"']) {
+                return None;
+            }
+            inner
         } else if item.starts_with(['\'', '"', '[', '{', '&', '*', '!', '|', '>']) {
             return None;
         } else {
@@ -373,8 +436,8 @@ pub struct RuleSetSlot {
     pub behavior: Behavior,
     data: RwLock<Option<Arc<RuleSet>>>,
     info: Mutex<SlotInfo>,
-    /// 当前已加载规则集是否包含需要首包的规则（动态随后台更新变化）。
-    needs_payload: AtomicBool,
+    /// 当前已加载规则集需要首包的网络位掩码（动态随后台更新变化）。
+    payload_mask: AtomicU8,
     /// 当前已加载规则集是否包含 `PROCESS-NAME` 规则（动态随后台更新变化）。
     needs_package: AtomicBool,
     /// 是否正在后台下载或解析更新。
@@ -388,10 +451,10 @@ impl RuleSetSlot {
 
     pub fn set(&self, set: RuleSet, updated: SystemTime) {
         let count = set.len();
-        let needs_payload = set.needs_payload();
+        let payload_mask = set.payload_mask();
         let needs_package = set.needs_package();
         *self.data.write().unwrap() = Some(Arc::new(set));
-        self.needs_payload.store(needs_payload, Ordering::Release);
+        self.payload_mask.store(payload_mask, Ordering::Release);
         self.needs_package.store(needs_package, Ordering::Release);
         let mut info = self.info.lock().unwrap();
         info.count = count;
@@ -407,8 +470,8 @@ impl RuleSetSlot {
         self.info.lock().unwrap().clone()
     }
 
-    pub fn needs_payload(&self) -> bool {
-        self.needs_payload.load(Ordering::Acquire)
+    pub fn payload_mask(&self) -> u8 {
+        self.payload_mask.load(Ordering::Acquire)
     }
 
     pub fn needs_package(&self) -> bool {
@@ -448,7 +511,7 @@ impl RuleSetStore {
             behavior: p.behavior,
             data: RwLock::new(None),
             info: Mutex::new(SlotInfo::default()),
-            needs_payload: AtomicBool::new(false),
+            payload_mask: AtomicU8::new(0),
             needs_package: AtomicBool::new(false),
             updating: AtomicBool::new(false),
         })

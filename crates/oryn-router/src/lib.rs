@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use oryn_config::{glob_match, suffix_match, Mode, Policy, RuntimeConfig};
+use oryn_config::{Mode, Policy, RuntimeConfig};
 
-use matcher::{Env, Matcher};
+use matcher::{payload_bit, Env, Matcher};
 
 pub use geoip::{is_lan, GeoIp, GeoLookup, Mmdb};
 pub use ruleset::{
@@ -139,8 +139,8 @@ pub struct Router {
     force_http_hosts: Vec<String>,
     reject: usize,
     rules: Vec<CompiledRule>,
-    /// 规则本身（非规则集）是否要看首包（`PROTOCOL,HTTP` 等）。
-    static_payload_rules: bool,
+    /// 规则本身（非规则集）需要首包的网络位掩码（`PAYLOAD_TCP` / `PAYLOAD_UDP`）。
+    static_payload_mask: u8,
     /// 规则本身（非规则集）是否包含 `PROCESS-NAME`。
     static_package_rules: bool,
     /// 本路由引用的规则集下标（已排序去重），用于在热更新后动态判断首包与包名需求。
@@ -174,7 +174,9 @@ impl Router {
                 text: r.text.clone(),
             })
             .collect::<Vec<CompiledRule>>();
-        let static_payload_rules = rules.iter().any(|r| r.matcher.needs_payload(None));
+        let static_payload_mask = rules
+            .iter()
+            .fold(0u8, |acc, r| acc | r.matcher.payload_mask(None));
         let static_package_rules = rules.iter().any(|r| r.matcher.needs_package(None));
         let mut referenced_rule_sets = Vec::new();
         for rule in &rules {
@@ -184,7 +186,7 @@ impl Router {
         referenced_rule_sets.dedup();
         Router {
             outbound_count: config.outbounds.len(),
-            static_payload_rules,
+            static_payload_mask,
             static_package_rules,
             referenced_rule_sets,
             mitm: config.mitm.clone(),
@@ -300,8 +302,13 @@ impl Router {
             }
             Mode::Rule => {}
         }
+        let env = self.env();
+        let fake = ctx.domain_source == DomainSource::FakeIp;
         for (i, rule) in self.rules.iter().enumerate() {
-            if self.matches(rule, ctx) {
+            if rule
+                .matcher
+                .eval(&env, ctx, ctx.destination, rule.no_resolve, fake)
+            {
                 match rule.policy {
                     Policy::Pass => continue,
                     Policy::Outbound(o) => {
@@ -333,103 +340,60 @@ impl Router {
         }
     }
 
-    /// Fake-IP Flow 在进入 IP / GEOIP / IP 规则集前是否需要一次真实解析。
-    /// 域名规则已经决定策略时不解析，避免代理域名泄漏到本地 DNS。
-    pub fn needs_ip_resolution(&self, ctx: &FlowContext) -> bool {
+    /// 扫描规则链：遇到第一条依赖缺失信息（`requires`）的规则返回 `true`；
+    /// 在那之前若有非 `PASS` 规则已经命中决定策略则短路返回 `false`。
+    fn needs_before_decision(
+        &self,
+        ctx: &FlowContext,
+        mut requires: impl FnMut(&CompiledRule) -> bool,
+    ) -> bool {
         if self.mode() != Mode::Rule {
             return false;
         }
+        let env = self.env();
+        let fake = ctx.domain_source == DomainSource::FakeIp;
         for rule in &self.rules {
-            match &rule.matcher {
-                Matcher::Domain(d) if ctx.domain.as_deref() == Some(d) => {
-                    if rule.policy != Policy::Pass {
-                        return false;
-                    }
-                }
-                Matcher::DomainSuffix(s)
-                    if ctx.domain.as_deref().is_some_and(|d| suffix_match(d, s)) =>
-                {
-                    if rule.policy != Policy::Pass {
-                        return false;
-                    }
-                }
-                Matcher::DomainKeyword(k)
-                    if ctx.domain.as_deref().is_some_and(|d| d.contains(k)) =>
-                {
-                    if rule.policy != Policy::Pass {
-                        return false;
-                    }
-                }
-                Matcher::DomainWildcard(w)
-                    if ctx.domain.as_deref().is_some_and(|d| glob_match(w, d)) =>
-                {
-                    if rule.policy != Policy::Pass {
-                        return false;
-                    }
-                }
-                Matcher::DomainRegex(r)
-                    if ctx
-                        .domain
-                        .as_deref()
-                        .is_some_and(|d| r.as_ref().is_some_and(|r| r.is_match(d))) =>
-                {
-                    if rule.policy != Policy::Pass {
-                        return false;
-                    }
-                }
-                Matcher::IpCidr(_) | Matcher::GeoIp(_) | Matcher::IpAsn(_) if !rule.no_resolve => {
-                    return true
-                }
-                // 规则集按内容判断：含 IP 类条目才需要解析；纯域名集合现在就能判断。
-                // 尚未加载的集合不命中任何连接，也不需要解析。
-                Matcher::RuleSet(i) => {
-                    let set = self.rule_sets.slot(*i).and_then(|s| s.get());
-                    if !rule.no_resolve && set.as_ref().is_some_and(|s| s.needs_ip()) {
-                        return true;
-                    }
-                    if rule.policy != Policy::Pass && self.matches(rule, ctx) {
-                        return false;
-                    }
-                }
-                // 逻辑规则：含需要真实 IP 的子规则就先解析；否则现在就能判断，命中即决定策略。
-                Matcher::Logic(..) => {
-                    if rule.matcher.needs_ip(rule.no_resolve) {
-                        return true;
-                    }
-                    if rule.policy != Policy::Pass && self.matches(rule, ctx) {
-                        return false;
-                    }
-                }
-                Matcher::Final => return false,
-                _ => {}
+            if requires(rule) {
+                return true;
+            }
+            if rule.policy != Policy::Pass
+                && rule
+                    .matcher
+                    .eval(&env, ctx, ctx.destination, rule.no_resolve, fake)
+            {
+                return false;
             }
         }
         false
     }
 
+    /// Fake-IP Flow 在进入 IP / GEOIP / IP 规则集前是否需要一次真实解析。
+    /// 域名、端口、网络、源地址等前置规则已经决定策略时不解析，避免代理域名泄漏到本地 DNS。
+    pub fn needs_ip_resolution(&self, ctx: &FlowContext) -> bool {
+        self.needs_before_decision(ctx, |rule| {
+            rule.matcher.needs_ip(rule.no_resolve, Some(&self.rule_sets))
+        })
+    }
+
     /// 路由前是否要先读首包（TCP 首批数据 / UDP 首个数据报）填入 `is_tls`、`http`、`is_quic`。
-    /// 在第一条需要首包的规则之前已有规则决定策略时不读，避免服务器先说话的协议白等。
+    /// 按连接网络类型区分：仅配置 `PROTOCOL,QUIC` 时绝不拖慢 TCP，仅配置 HTTP 规则时不拖慢 UDP。
     pub fn needs_payload(&self, ctx: &FlowContext) -> bool {
         if self.mode() != Mode::Rule {
             return false;
         }
-        let dynamic_payload = self.referenced_rule_sets.iter().any(|&i| {
-            self.rule_sets
+        let bit = payload_bit(ctx.network);
+        let dynamic_mask = self.referenced_rule_sets.iter().fold(0u8, |acc, &i| {
+            acc | self
+                .rule_sets
                 .slot(i)
-                .is_some_and(|slot| slot.needs_payload())
+                .map_or(0, |slot| slot.payload_mask())
         });
-        if !self.static_payload_rules && !dynamic_payload {
+        if (self.static_payload_mask | dynamic_mask) & bit == 0 {
             return false;
         }
-        for rule in &self.rules {
-            if rule.matcher.needs_payload(Some(&self.rule_sets)) {
-                return true;
-            }
-            if rule.policy != Policy::Pass && self.matches(rule, ctx) {
-                return false;
-            }
-        }
-        false
+        self.needs_before_decision(ctx, |rule| {
+            rule.matcher.payload_mask(Some(&self.rule_sets)) & bit != 0
+        })
     }
 
     /// 路由前是否需要向平台查询连接所属应用包名（`PROCESS-NAME`）。
@@ -446,26 +410,11 @@ impl Router {
         if !self.static_package_rules && !dynamic_package {
             return false;
         }
-        for rule in &self.rules {
-            if rule.matcher.needs_package(Some(&self.rule_sets)) {
-                return true;
-            }
-            if rule.policy != Policy::Pass && self.matches(rule, ctx) {
-                return false;
-            }
-        }
-        false
+        self.needs_before_decision(ctx, |rule| rule.matcher.needs_package(Some(&self.rule_sets)))
     }
 
-    fn matches(&self, rule: &CompiledRule, ctx: &FlowContext) -> bool {
-        let env = Env {
-            geoip: &self.geoip,
-            asn: &self.asn,
-            rule_sets: Some(&self.rule_sets),
-        };
-        let fake = ctx.domain_source == DomainSource::FakeIp;
-        rule.matcher
-            .eval(&env, ctx, ctx.destination, rule.no_resolve, fake)
+    fn env(&self) -> Env<'_> {
+        Env::new(&self.geoip, &self.asn, Some(&self.rule_sets))
     }
 }
 
@@ -858,5 +807,20 @@ rules:
         let mut other_host = ctx("1.2.3.4:4483", Some("other.test"), Network::Udp);
         other_host.is_quic = true;
         assert_eq!(tag(&r, &cfg, &other_host), "DIRECT");
+    }
+
+    #[test]
+    fn needs_payload_respects_network_and_unspecified_v4_mapped() {
+        let cfg = parse_config(
+            "proxies: [{name: P, type: socks5, server: 1.2.3.4, port: 1080}]\nrules:\n  - PROTOCOL,QUIC,REJECT\n  - GEOIP,LAN,DIRECT\n  - MATCH,P\n",
+        )
+        .unwrap();
+        let store = Arc::new(RuleSetStore::new(&cfg.providers));
+        let r = Router::new(&cfg, store, Arc::new(GeoIp::default()));
+        // 仅含 PROTOCOL,QUIC 时绝不拖慢 TCP，但 UDP 仍需要嗅探
+        assert!(!r.needs_payload(&ctx("1.1.1.1:443", None, Network::Tcp)));
+        assert!(r.needs_payload(&ctx("1.1.1.1:443", None, Network::Udp)));
+        // ::ffff:0.0.0.0 视同未指定地址，不得误命中 GEOIP,LAN
+        assert_eq!(tag(&r, &cfg, &ctx("[::ffff:0.0.0.0]:443", None, Network::Tcp)), "P");
     }
 }

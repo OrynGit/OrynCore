@@ -53,6 +53,26 @@ pub struct QuicParams {
     pub keep_alive: Option<Duration>,
 }
 
+impl QuicParams {
+    /// 构建带默认参数的 `QuicParams`（BBR、无混淆、无端口跳跃、无 0-RTT、无保活）。
+    pub fn new(datagrams: Arc<dyn DatagramFactory>) -> Self {
+        Self {
+            datagrams,
+            alpn: Vec::new(),
+            skip_verify: false,
+            fingerprint: None,
+            disable_sni: false,
+            congestion: Congestion::Bbr,
+            brutal_rate: None,
+            obfs: None,
+            hop: None,
+            rendezvous: None,
+            zero_rtt: false,
+            keep_alive: None,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Rendezvous: Send + Sync {
     /// 打通到对端的路径，返回已打洞的数据报通道与对端的实际地址。
@@ -82,7 +102,8 @@ pub struct QuicClient {
     dial: AsyncMutex<()>,
     live: Mutex<Option<Live>>,
     epoch: AtomicU64,
-    asleep: AtomicBool,
+    epoch_tx: watch::Sender<u64>,
+    asleep: Arc<AtomicBool>,
     use_brutal: AtomicBool,
     hop_port: Arc<HopPort>,
     hop_task: Mutex<Option<JoinHandle<()>>>,
@@ -109,18 +130,21 @@ impl QuicClient {
         tls_config: Option<quinn::ClientConfig>,
         transport_override: Option<Arc<quinn::TransportConfig>>,
     ) -> Arc<Self> {
+        // 初始端口在区间集合内随机选取（与 Hysteria2 规范一致），避免冷启动固定打首个端口
         let initial = params
             .hop
             .as_ref()
-            .and_then(|hop| hop.ranges.first().map(|range| range.0))
+            .map(|hop| pick(&hop.ranges, hop.count, rand::random()))
             .unwrap_or(0);
         let use_brutal = params.brutal_rate.is_some();
+        let (epoch_tx, _) = watch::channel(0u64);
         let client = Arc::new(Self {
             params,
             dial: AsyncMutex::new(()),
             live: Mutex::new(None),
             epoch: AtomicU64::new(0),
-            asleep: AtomicBool::new(false),
+            epoch_tx,
+            asleep: Arc::new(AtomicBool::new(false)),
             use_brutal: AtomicBool::new(use_brutal),
             hop_port: Arc::new(HopPort(std::sync::atomic::AtomicU16::new(initial))),
             hop_task: Mutex::new(None),
@@ -130,30 +154,40 @@ impl QuicClient {
         if let Some(tls) = tls_config {
             let _ = client.tls.set(tls);
         }
-        if let Some(hop) = client.params.hop.as_ref() {
-            if hop.count > 1 {
-                let port = client.hop_port.clone();
-                let ranges = hop.ranges.clone();
-                let count = hop.count;
-                let min = hop.min;
-                let max = hop.max;
-                // 间隔与端口都随机取（与参考实现一致），确定性序列会成为可识别的流量特征
-                let task = tokio::spawn(async move {
-                    loop {
-                        let wait = hop_delay(min, max, rand::random());
-                        tokio::time::sleep(wait).await;
-                        let current = port.0.load(Ordering::Relaxed);
-                        let mut next = pick(&ranges, count, rand::random());
-                        if next == current {
-                            next = pick(&ranges, count, rand::random());
-                        }
-                        port.0.store(next, Ordering::Relaxed);
-                    }
-                });
-                *client.hop_task.lock().unwrap() = Some(task);
-            }
-        }
         client
+    }
+
+    /// 惰性启动端口跳跃任务（首次真正拨号时才启，不后台空转；休眠期间暂停换端口）。
+    fn ensure_hop_task(&self) {
+        let Some(hop) = self.params.hop.as_ref().filter(|h| h.count > 1) else {
+            return;
+        };
+        let mut slot = self.hop_task.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        let port = self.hop_port.clone();
+        let asleep = self.asleep.clone();
+        let ranges = hop.ranges.clone();
+        let count = hop.count;
+        let min = hop.min;
+        let max = hop.max;
+        let task = tokio::spawn(async move {
+            loop {
+                let wait = hop_delay(min, max, rand::random());
+                tokio::time::sleep(wait).await;
+                if asleep.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let current = port.0.load(Ordering::Relaxed);
+                let mut next = pick(&ranges, count, rand::random());
+                if next == current {
+                    next = pick(&ranges, count, rand::random());
+                }
+                port.0.store(next, Ordering::Relaxed);
+            }
+        });
+        *slot = Some(task);
     }
 
     pub fn on_network_changed(&self) {
@@ -162,6 +196,10 @@ impl QuicClient {
 
     pub fn on_sleep(&self) {
         self.asleep.store(true, Ordering::Relaxed);
+        // 启用了 QUIC keep-alive 的连接若不关闭，quinn 在休眠期间会持续发 PING 唤醒射频
+        if self.params.keep_alive.is_some() {
+            self.bump_and_close(b"sleep");
+        }
     }
 
     pub fn on_wake(&self) {
@@ -207,10 +245,47 @@ impl QuicClient {
     }
 
     fn bump_and_close(&self, reason: &[u8]) {
-        self.epoch.fetch_add(1, Ordering::Relaxed);
+        let next = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        // send_replace 在当前无订阅者时也会更新最新代次，避免后续新订阅者读到旧代次而误判取消
+        self.epoch_tx.send_replace(next);
         if let Some(live) = self.live.lock().unwrap().take() {
             live.conn.close(0u32.into(), reason);
         }
+    }
+
+    /// 同步快路径：已有未关闭且属于当前 epoch 的连接时直接返回，无需 DNS 解析或异步拨号锁。
+    pub fn live_connection(&self) -> Option<quinn::Connection> {
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        let live = self.live.lock().unwrap();
+        let live = live.as_ref()?;
+        (live.epoch == epoch && live.conn.close_reason().is_none()).then(|| live.conn.clone())
+    }
+
+    /// 复用现有连接；只有无可用连接时才调用 `resolve` 解析服务器地址并拨号。
+    pub async fn connection_with<F, Fut>(
+        &self,
+        resolve: F,
+    ) -> std::io::Result<quinn::Connection>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<(IpAddr, String, u16)>>,
+    {
+        if let Some(conn) = self.live_connection() {
+            return Ok(conn);
+        }
+        let _guard = self.dial.lock().await;
+        if let Some(conn) = self.live_connection() {
+            return Ok(conn);
+        }
+        let (peer_ip, server_name, stable_port) = resolve().await?;
+        let peer = SocketAddr::new(peer_ip, stable_port);
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        if let Some(live) = self.live.lock().unwrap().as_ref() {
+            if live.epoch == epoch && live.conn.close_reason().is_none() {
+                return Ok(live.conn.clone());
+            }
+        }
+        self.dial_loop(peer, &server_name, epoch).await
     }
 
     /// 复用现有连接；连接已关闭或经历了网络变化 / 唤醒（epoch 变化）才重新拨号。
@@ -223,6 +298,9 @@ impl QuicClient {
         server_name: &str,
         stable_port: u16,
     ) -> std::io::Result<quinn::Connection> {
+        if let Some(conn) = self.live_connection() {
+            return Ok(conn);
+        }
         let _guard = self.dial.lock().await;
         let peer = SocketAddr::new(peer_ip, stable_port);
         let epoch = self.epoch.load(Ordering::Relaxed);
@@ -231,20 +309,44 @@ impl QuicClient {
                 return Ok(live.conn.clone());
             }
         }
+        self.dial_loop(peer, server_name, epoch).await
+    }
+
+    async fn dial_loop(
+        &self,
+        peer: SocketAddr,
+        server_name: &str,
+        epoch: u64,
+    ) -> std::io::Result<quinn::Connection> {
+        let mut epoch_rx = self.epoch_tx.subscribe();
         let mut delay = Duration::from_secs(1);
         let mut last = std::io::Error::other("quic connect failed");
         for attempt in 0..3 {
             if self.epoch.load(Ordering::Relaxed) != epoch {
                 return Err(std::io::Error::other("quic connect cancelled"));
             }
-            match self.dial_once(peer, server_name, epoch).await {
+            let dial = self.dial_once(peer, server_name, epoch);
+            let outcome = tokio::select! {
+                biased;
+                _ = epoch_rx.wait_for(|e| *e != epoch) => {
+                    return Err(std::io::Error::other("quic connect cancelled"));
+                }
+                res = dial => res,
+            };
+            match outcome {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
                     last = err;
                     if attempt == 2 {
                         break;
                     }
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        biased;
+                        _ = epoch_rx.wait_for(|e| *e != epoch) => {
+                            return Err(std::io::Error::other("quic connect cancelled"));
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                     delay = (delay * 2).min(Duration::from_secs(4));
                 }
             }
@@ -258,31 +360,61 @@ impl QuicClient {
         server_name: &str,
         epoch: u64,
     ) -> std::io::Result<quinn::Connection> {
+        self.ensure_hop_task();
         if self.hop_port.0.load(Ordering::Relaxed) == 0 {
             self.hop_port.0.store(peer.port(), Ordering::Relaxed);
         }
-        let (udp, remote) = match &self.params.rendezvous {
-            Some(rendezvous) => rendezvous.establish().await?,
-            None => (self.params.datagrams.bind(peer).await?, peer),
-        };
-        // 打洞得到的对端端口不能被跳跃端口改写
-        let hop = match &self.params.rendezvous {
-            Some(_) => Arc::new(HopPort(std::sync::atomic::AtomicU16::new(0))),
-            None => self.hop_port.clone(),
-        };
         // Brutal 是否生效在建连时确定（模式切换会重建连接），速率本身可在认证后调低
         let pace = self
             .params
             .brutal_rate
             .clone()
             .filter(|_| self.use_brutal.load(Ordering::Relaxed));
-        let socket = QuicSocket::bind(udp, remote, hop, self.params.obfs.clone(), pace)?;
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            None,
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )?;
+        // 直连且无混淆 / 无端口跳跃 / 无 Brutal 步调 / 无打洞时，直接把 OS UDP 套接字交给 quinn：
+        // 绕开 QuicSocket 的双任务、双 channel 与多次拷贝，并开启 quinn 原生 recvmmsg/sendmmsg/GSO/PMTUD。
+        let (endpoint, remote) = if self.params.rendezvous.is_none()
+            && self.params.obfs.is_none()
+            && self.params.hop.is_none()
+            && pace.is_none()
+        {
+            if let Some(std_udp) = self.params.datagrams.bind_std_udp(peer) {
+                let endpoint = quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    std_udp?,
+                    Arc::new(quinn::TokioRuntime),
+                )?;
+                (endpoint, peer)
+            } else {
+                let udp = self.params.datagrams.bind(peer).await?;
+                let socket = QuicSocket::bind(udp, peer, self.hop_port.clone(), None, None)?;
+                let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    socket,
+                    Arc::new(quinn::TokioRuntime),
+                )?;
+                (endpoint, peer)
+            }
+        } else {
+            let (udp, remote) = match &self.params.rendezvous {
+                Some(rendezvous) => rendezvous.establish().await?,
+                None => (self.params.datagrams.bind(peer).await?, peer),
+            };
+            // 打洞得到的对端端口不能被跳跃端口改写
+            let hop = match &self.params.rendezvous {
+                Some(_) => Arc::new(HopPort(std::sync::atomic::AtomicU16::new(0))),
+                None => self.hop_port.clone(),
+            };
+            let socket = QuicSocket::bind(udp, remote, hop, self.params.obfs.clone(), pace)?;
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )?;
+            (endpoint, remote)
+        };
         let alpn = self
             .params
             .alpn

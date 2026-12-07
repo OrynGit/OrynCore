@@ -99,40 +99,54 @@ impl Client {
             return Err(io::Error::other("invalid DNS query"));
         }
         let id = [query[0], query[1]];
+        let zero_id = matches!(
+            self.spec.proto,
+            DnsProto::Https | DnsProto::H3 | DnsProto::Quic
+        );
         // 发往上游的事务 ID 随机化，不沿用客户端的 ID（防止可预测 ID 被伪造应答命中）；
-        // 应答还要求问题段与查询一致。
-        let wire_id = random_id();
-        let query = &with_id(query, wire_id);
+        // DoH / DoH3 / DoQ 按 RFC 8484 / 9250 固定使用 0，避免多余拷贝。
+        let wire_id = if zero_id { [0, 0] } else { random_id() };
+        let wire_query = with_id(query, wire_id);
         let mut resp = match (self.spec.proto, &self.via()) {
             (DnsProto::Tailscale, _) => {
                 return Err(io::Error::other(
                     "identity DNS must be queried through its outbound",
                 ))
             }
-            (DnsProto::Udp, Via::Direct) => self.udp(query).await?,
+            (DnsProto::Udp, Via::Direct) => {
+                let r = self.udp(&wire_query).await?;
+                // TC=1 截断应答按 RFC 1035 回退 TCP 重试完整报文。
+                if r.len() >= 12 && r[2] & 0x02 != 0 {
+                    if let Ok(mut s) = self.tcp().await {
+                        if let Ok(tcp_r) = framed(&mut s, &wire_query).await {
+                            tcp_r
+                        } else {
+                            r
+                        }
+                    } else {
+                        r
+                    }
+                } else {
+                    r
+                }
+            }
             // 经代理时 UDP 改用 TCP（HTTP 代理不支持 UDP）
             (DnsProto::Udp | DnsProto::Tcp, _) => {
                 let mut s = self.tcp().await?;
-                framed(&mut s, query).await?
+                framed(&mut s, &wire_query).await?
             }
-            (DnsProto::Tls, _) => self.dot(query).await?,
-            (DnsProto::Https, _) => self.doh(&with_id(query, [0, 0])).await?,
-            (DnsProto::H3, _) => self.doh3(&with_id(query, [0, 0])).await?,
-            (DnsProto::Quic, _) => self.doq(&with_id(query, [0, 0])).await?,
+            (DnsProto::Tls, _) => self.dot(&wire_query).await?,
+            (DnsProto::Https, _) => self.doh(&wire_query).await?,
+            (DnsProto::H3, _) => self.doh3(&wire_query).await?,
+            (DnsProto::Quic, _) => self.doq(&wire_query).await?,
         };
         if resp.len() < 12 {
             return Err(io::Error::other("DNS response too short"));
         }
-        if matches!(
-            self.spec.proto,
-            DnsProto::Https | DnsProto::H3 | DnsProto::Quic
-        ) {
-            resp[0] = id[0];
-            resp[1] = id[1];
-        } else if resp[..2] != wire_id {
+        if !zero_id && resp[..2] != wire_id {
             return Err(io::Error::other("DNS response ID mismatch"));
         }
-        if !same_question(query, &resp) {
+        if !same_question(&wire_query, &resp) {
             return Err(io::Error::other("DNS response question mismatch"));
         }
         resp[0] = id[0];
@@ -310,72 +324,101 @@ impl Client {
             .map_err(io_err)?
             .await
             .map_err(io_err)?;
-        *self.quic.lock().unwrap() = Some((endpoint, conn.clone()));
+        let mut slot = self.quic.lock().unwrap();
+        if let Some((old_ep, _)) = slot.replace((endpoint, conn.clone())) {
+            old_ep.close(0u32.into(), b"replaced");
+        }
         Ok(conn)
     }
 
-    async fn doq(&self, query: &[u8]) -> io::Result<Vec<u8>> {
-        let conn = self.quic_conn(oryn_tls::ALPN_DOQ).await?;
-        let r = doq_exchange(&conn, query).await;
-        if r.is_err() {
-            *self.quic.lock().unwrap() = None;
+    fn clear_quic(&self) {
+        *self.h3.lock().unwrap() = None;
+        if let Some((ep, _)) = self.quic.lock().unwrap().take() {
+            ep.close(0u32.into(), b"reset");
         }
-        r
+    }
+
+    async fn doq(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+        let had_pooled = self.quic.lock().unwrap().is_some();
+        let conn = self.quic_conn(oryn_tls::ALPN_DOQ).await?;
+        match doq_exchange(&conn, query).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.clear_quic();
+                if !had_pooled {
+                    return Err(e);
+                }
+                let conn = self.quic_conn(oryn_tls::ALPN_DOQ).await?;
+                let r = doq_exchange(&conn, query).await;
+                if r.is_err() {
+                    self.clear_quic();
+                }
+                r
+            }
+        }
+    }
+
+    async fn doh3_on(&self, mut send: H3Send, query: &[u8]) -> io::Result<Vec<u8>> {
+        let mut stream = send
+            .send_request(self.doh_request()?)
+            .await
+            .map_err(io_err)?;
+        stream
+            .send_data(Bytes::copy_from_slice(query))
+            .await
+            .map_err(io_err)?;
+        stream.finish().await.map_err(io_err)?;
+        let resp = stream.recv_response().await.map_err(io_err)?;
+        if !resp.status().is_success() {
+            return Err(io::Error::other(format!(
+                "DoH3 server returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.map_err(io_err)? {
+            while chunk.has_remaining() {
+                let c = chunk.chunk();
+                if body.len().saturating_add(c.len()) > MAX_MESSAGE {
+                    return Err(io::Error::other("DoH3 response too large"));
+                }
+                body.extend_from_slice(c);
+                let n = c.len();
+                chunk.advance(n);
+            }
+        }
+        Ok(body)
     }
 
     async fn doh3(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         let pooled = self.h3.lock().unwrap().clone();
-        let mut send = match pooled {
-            Some(s) => s,
-            None => {
-                let conn = self.quic_conn(oryn_tls::ALPN_H3).await?;
-                let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
-                    .await
-                    .map_err(io_err)?;
-                tokio::spawn(async move {
-                    let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-                });
-                *self.h3.lock().unwrap() = Some(send.clone());
-                send
+        if let Some(send) = pooled {
+            if let Ok(r) = self.doh3_on(send, query).await {
+                return Ok(r);
             }
-        };
-        let r: io::Result<Vec<u8>> = async {
-            let mut stream = send
-                .send_request(self.doh_request()?)
-                .await
-                .map_err(io_err)?;
-            stream
-                .send_data(Bytes::copy_from_slice(query))
-                .await
-                .map_err(io_err)?;
-            stream.finish().await.map_err(io_err)?;
-            let resp = stream.recv_response().await.map_err(io_err)?;
-            if !resp.status().is_success() {
-                return Err(io::Error::other(format!(
-                    "DoH3 server returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            let mut body = Vec::new();
-            while let Some(mut chunk) = stream.recv_data().await.map_err(io_err)? {
-                while chunk.has_remaining() {
-                    let c = chunk.chunk();
-                    body.extend_from_slice(c);
-                    let n = c.len();
-                    chunk.advance(n);
-                }
-                if body.len() > MAX_MESSAGE {
-                    return Err(io::Error::other("DoH3 response too large"));
-                }
-            }
-            Ok(body)
+            self.clear_quic();
         }
-        .await;
+        let conn = self.quic_conn(oryn_tls::ALPN_H3).await?;
+        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .map_err(io_err)?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        *self.h3.lock().unwrap() = Some(send.clone());
+        let r = self.doh3_on(send, query).await;
         if r.is_err() {
-            *self.h3.lock().unwrap() = None;
-            *self.quic.lock().unwrap() = None;
+            self.clear_quic();
         }
         r
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some((ep, _)) = self.quic.get_mut().unwrap().take() {
+            ep.close(0u32.into(), b"dropped");
+        }
     }
 }
 
@@ -450,10 +493,10 @@ async fn h2_post(
     while let Some(chunk) = body.data().await {
         let chunk = chunk.map_err(io_err)?;
         let _ = body.flow_control().release_capacity(chunk.len());
-        out.extend_from_slice(&chunk);
-        if out.len() > MAX_MESSAGE {
+        if out.len().saturating_add(chunk.len()) > MAX_MESSAGE {
             return Err(io::Error::other("DoH response too large"));
         }
+        out.extend_from_slice(&chunk);
     }
     Ok(out)
 }

@@ -13,7 +13,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{AsyncReadExt, ReadHalf, WriteHalf},
     sync::{Mutex, Notify, OwnedSemaphorePermit},
     task::JoinHandle,
 };
@@ -48,6 +48,31 @@ fn put_number(mode: SshUdpMode, value: u16, out: &mut Vec<u8>) {
         SshUdpMode::Tun2Proxy => value.to_be_bytes(),
     });
 }
+fn validate_frame_size(mode: SshUdpMode, target: &TargetAddr, data_len: usize) -> io::Result<()> {
+    if data_len > MAX_PAYLOAD {
+        return Err(input_error("SSH UDP payload exceeds 65507 bytes"));
+    }
+    let addr_len = match (mode, target) {
+        (SshUdpMode::BadVpn, TargetAddr::Ip(SocketAddr::V4(_))) => 6,
+        (SshUdpMode::BadVpn, TargetAddr::Ip(SocketAddr::V6(_))) => 18,
+        (SshUdpMode::BadVpn, TargetAddr::Domain(..)) => {
+            return Err(input_error("BadVPN requires an IP destination"));
+        }
+        (SshUdpMode::Tun2Proxy, TargetAddr::Ip(SocketAddr::V4(_))) => 7,
+        (SshUdpMode::Tun2Proxy, TargetAddr::Ip(SocketAddr::V6(_))) => 19,
+        (SshUdpMode::Tun2Proxy, TargetAddr::Domain(host, _)) => {
+            if host.is_empty() || host.len() > 255 {
+                return Err(input_error("invalid SSH UDP destination host"));
+            }
+            4 + host.len()
+        }
+    };
+    if 3 + addr_len + data_len > MAX_FRAME {
+        return Err(input_error("SSH UDP gateway frame exceeds 65535 bytes"));
+    }
+    Ok(())
+}
+
 fn encode(
     mode: SshUdpMode,
     id: u16,
@@ -55,10 +80,8 @@ fn encode(
     data: &[u8],
     fresh: bool,
 ) -> io::Result<Vec<u8>> {
-    if data.len() > MAX_PAYLOAD {
-        return Err(input_error("SSH UDP payload exceeds 65507 bytes"));
-    }
-    let mut frame = Vec::with_capacity(data.len() + 265);
+    validate_frame_size(mode, target, data.len())?;
+    let mut frame = Vec::with_capacity(data.len() + 32);
     frame.extend_from_slice(&[0, 0]);
     let flags = match mode {
         SshUdpMode::BadVpn => {
@@ -164,7 +187,7 @@ struct Shared {
 impl Shared {
     fn fail(&self) {
         self.failed.store(true, Ordering::Release);
-        self.failure.notify_one();
+        self.failure.notify_waiters();
     }
     fn check(&self) -> io::Result<()> {
         if self.failed.load(Ordering::Acquire) {
@@ -218,34 +241,12 @@ impl Reader {
         Ok(&self.body)
     }
 }
-struct Writer {
-    io: WriteHalf<BoxStream>,
-    pending: Vec<u8>,
-    sent: usize,
-}
-impl Writer {
-    /// 保留已发送进度，取消 send_to 不会使下一帧插入上一帧中间。
-    async fn drain(&mut self) -> io::Result<()> {
-        while self.sent < self.pending.len() {
-            let n = self.io.write(&self.pending[self.sent..]).await?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            self.sent += n;
-        }
-        self.io.flush().await?;
-        self.pending.clear();
-        self.sent = 0;
-        Ok(())
-    }
-}
-
 pub(super) struct Gateway {
     mode: SshUdpMode,
     resolver: Arc<dyn crate::Resolver>,
     shared: Arc<Shared>,
     reader: Mutex<Reader>,
-    writer: Arc<Mutex<Writer>>,
+    writer: Arc<Mutex<crate::FrameWriter<WriteHalf<BoxStream>>>>,
     keeper: JoinHandle<()>,
     _slot: OwnedSemaphorePermit,
 }
@@ -263,11 +264,7 @@ impl Gateway {
     ) -> Self {
         let (r, w) = tokio::io::split(stream);
         let shared = Arc::new(Shared::default());
-        let writer = Arc::new(Mutex::new(Writer {
-            io: w,
-            pending: Vec::new(),
-            sent: 0,
-        }));
+        let writer = Arc::new(Mutex::new(crate::FrameWriter::new(w)));
         let task_writer = writer.clone();
         let task_shared = shared.clone();
         let keeper = tokio::spawn(async move {
@@ -278,9 +275,7 @@ impl Gateway {
                 }
                 let result = tokio::time::timeout(WRITE_TIMEOUT, async {
                     let mut w = task_writer.lock().await;
-                    w.drain().await?;
-                    w.pending = keepalive(mode);
-                    w.drain().await
+                    w.send(keepalive(mode)).await
                 })
                 .await;
                 if !matches!(result, Ok(Ok(()))) {
@@ -327,8 +322,20 @@ impl Gateway {
                     let peer = peers
                         .get(id as usize - 1)
                         .ok_or_else(|| bad("unknown SSH UDP gateway connection id"))?;
-                    // 编号被淘汰重用后，旧目标迟到的回包对不上：丢掉这一个包
-                    if peer.wire != target {
+                    // 编号被淘汰重用后，旧目标迟到的回包对不上：丢掉这一个包。
+                    // Tun2Proxy 发送域名目标时网关会按解析后的 IP 回包，按端口放行；IP 比较规范化 IPv4-mapped IPv6。
+                    let matches_peer = match (&peer.wire, &target) {
+                        (TargetAddr::Ip(a), TargetAddr::Ip(b)) => {
+                            a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port()
+                        }
+                        (TargetAddr::Domain(_, p), TargetAddr::Ip(b))
+                            if self.mode == SshUdpMode::Tun2Proxy =>
+                        {
+                            b.port() == *p
+                        }
+                        (a, b) => a == b,
+                    };
+                    if !matches_peer {
                         log::debug!("ssh udpgw: dropped late response for a reused connection id");
                         continue;
                     }
@@ -367,8 +374,8 @@ impl PacketConn for Gateway {
             }
             None => target.clone(),
         };
-        // 预先校验，不让无效参数消耗目标 ID。
-        encode(self.mode, 1, &wire, data, false)?;
+        // 零分配预先校验，不让无效参数消耗目标 ID，也不重复编码整个数据报。
+        validate_frame_size(self.mode, &wire, data.len())?;
         let result = tokio::time::timeout(WRITE_TIMEOUT, async {
             let mut w = self.writer.lock().await;
             self.shared.check()?;
@@ -402,8 +409,8 @@ impl PacketConn for Gateway {
                     (peers.len() as u16, true, wire)
                 }
             };
-            w.pending = encode(self.mode, id, &wire, data, fresh)?;
-            w.drain().await
+            let frame = encode(self.mode, id, &wire, data, fresh)?;
+            w.send(frame).await
         })
         .await
         .unwrap_or_else(|_| {
@@ -425,8 +432,12 @@ impl PacketConn for Gateway {
         result
     }
     async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
+        // 先登记失败通知再检查 failed，避免 check 与 select! 之间丢失唤醒。
+        let failed = self.shared.failure.notified();
+        tokio::pin!(failed);
+        failed.as_mut().enable();
         self.shared.check()?;
-        let result = tokio::select! { value=self.receive(out)=>value, _=self.shared.failure.notified()=>Err(closed()) };
+        let result = tokio::select! { value = self.receive(out) => value, _ = failed => Err(closed()) };
         if result.is_err() {
             self.shared.fail();
         }
@@ -437,6 +448,7 @@ impl PacketConn for Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
     struct Resolver;
     #[async_trait]
     impl crate::Resolver for Resolver {
@@ -601,5 +613,23 @@ mod tests {
             g.recv_from(&mut [0; 9]).await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[tokio::test]
+    async fn tun2proxy_domain_target_matches_ip_reply() {
+        let mode = SshUdpMode::Tun2Proxy;
+        let (g, mut peer) = gateway(mode, 1024);
+        let domain = TargetAddr::Domain("dns.example".into(), 53);
+        g.send_to(b"query", &domain).await.unwrap();
+        let req = raw_frame(&mut peer, mode).await;
+        assert!(matches!(decode(mode, &req).unwrap(), Frame::Data(1, ref t, b"query") if *t == domain));
+        // tun2proxy 回包带解析后的 IP，而非原始域名
+        let reply_ip = TargetAddr::Ip("1.1.1.1:53".parse().unwrap());
+        peer.write_all(&encode(mode, 1, &reply_ip, b"ans", false).unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0; 16];
+        let (n, from) = g.recv_from(&mut buf).await.unwrap();
+        assert_eq!((&buf[..n], from), (&b"ans"[..], domain));
     }
 }

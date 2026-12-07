@@ -24,7 +24,7 @@ mod discovery;
 mod meter;
 use discovery::Server;
 use meter::Meter;
-use oryn_outbound::{resolve, BoxStream, Outbound, PickMeta};
+use oryn_outbound::{BoxStream, Outbound};
 use oryn_router::{FlowContext, Network};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -103,6 +103,10 @@ struct Metered<C> {
 impl<C: Connector> Connector for Metered<C> {
     async fn connect(&self, host: &str, port: u16) -> io::Result<BoxStream> {
         let stream = self.inner.connect(host, port).await?;
+        // 上传以服务端确认记账，不读 counter，无需多包一层流代理。
+        if self.upload {
+            return Ok(stream);
+        }
         Ok(Box::new(MeteredStream {
             stream,
             upload: self.upload,
@@ -195,13 +199,16 @@ impl AsyncRead for PacedStream {
         if self.ready(cx).is_pending() {
             return Poll::Pending;
         }
-        let mut bytes = [0u8; 16 * 1024];
-        let len = out.remaining().min(bytes.len());
-        let mut part = ReadBuf::new(&mut bytes[..len]);
+        let len = out.remaining().min(16 * 1024);
+        let mut part = out.take(len);
         match Pin::new(&mut self.stream).poll_read(cx, &mut part) {
             Poll::Ready(Ok(())) => {
-                self.account(part.filled().len());
-                out.put_slice(part.filled());
+                let n = part.filled().len();
+                let init = part.initialized().len();
+                // SAFETY: `part` 指向 `out` 的未填充前缀，已在 `poll_read` 中初始化了 `init` 字节并写入 `n` 字节。
+                unsafe { out.assume_init(init) };
+                out.advance(n);
+                self.account(n);
                 Poll::Ready(Ok(()))
             }
             other => other,
@@ -390,6 +397,12 @@ pub struct Manager {
     list_task: RefCell<Option<JoinHandle<()>>>,
 }
 
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.cancel("engine stopped");
+    }
+}
+
 impl Manager {
     pub fn cancel(&self, reason: &str) {
         self.cancel_list(reason);
@@ -469,7 +482,7 @@ fn info(ctx: &Rc<EngineCtx>) -> Value {
         .find(|o| {
             matches!(
                 o.kind.type_name(),
-                "select" | "url-test" | "fallback" | "load-balance"
+                "select" | "url-test" | "fallback" | "load-balance" | "smart"
             )
         })
         .map(|o| o.name.clone())
@@ -581,39 +594,17 @@ fn prepare(
     outbound_name: &str,
 ) -> Result<(TestConnector, Vec<String>), String> {
     let state = ctx.state();
-    let Some(index) = state.config.outbound_index(outbound_name) else {
-        return Err(format!("unknown outbound `{outbound_name}`"));
-    };
     let target = match source {
         Source::Cloudflare => TargetAddr::from_host("speed.cloudflare.com", 443),
         Source::Ookla => TargetAddr::from_host("www.speedtest.net", 443),
         Source::China => TargetAddr::from_host("myip.ipip.net", 443),
     };
-    let destination = "0.0.0.0:443"
-        .parse()
-        .map_err(|_| "invalid network test destination".to_string())?;
-    let mut flow = FlowContext::new(0, Network::Tcp, "0.0.0.0:0".parse().unwrap(), destination);
-    let unavailable = || "selected outbound is unavailable".to_string();
-    let decision = state
-        .router()
-        .route_explicit(&mut flow, index)
-        .ok_or_else(unavailable)?;
-    let start_outbound = state
-        .routing
-        .outbounds
-        .get(decision.outbound)
-        .cloned()
-        .ok_or_else(unavailable)?;
-    let meta = PickMeta {
-        source: None,
-        target: &target,
-        network: Network::Tcp,
-    };
-    let rejected = || "selected outbound rejected the network test".to_string();
-    let resolved = resolve(&start_outbound, &meta).ok_or_else(rejected)?;
-    if resolved.leaf.is_reject() {
-        return Err(rejected());
-    }
+    let (index, resolved) = crate::download::resolve_explicit_outbound(
+        &state,
+        outbound_name,
+        &target,
+        "selected outbound rejected the network test",
+    )?;
     Ok((
         TestConnector {
             routing: state.routing.clone(),
@@ -868,6 +859,7 @@ async fn run_phase<C: Connector + Clone + 'static>(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut counted = 0u64;
     let mut counted_at = 0.0;
+    let mut last_confirmed = 0.0_f64;
     let since = |t: Instant| t.saturating_duration_since(phase_start).as_secs_f64();
     loop {
         ticker.tick().await;
@@ -903,7 +895,9 @@ async fn run_phase<C: Connector + Clone + 'static>(
                 let mut ledger = ledger.borrow_mut();
                 let mut delta = 0;
                 for (bytes, from, to) in ledger.done.drain(..) {
-                    meter.record(bytes, since(from), since(to));
+                    let to_s = since(to);
+                    last_confirmed = last_confirmed.max(to_s);
+                    meter.record(bytes, since(from), to_s);
                     delta += bytes;
                 }
                 let oldest = ledger.inflight.iter().flatten().min().copied();
@@ -927,6 +921,19 @@ async fn run_phase<C: Connector + Clone + 'static>(
         }
         while workers.0.len() < step.connections {
             spawn(&mut workers);
+        }
+    }
+    // 阶段结束中止剩余在途请求，并把已确认但被个别卡住连接拖延结算的时间片结算出来。
+    drop(workers);
+    if let Some(ledger) = &ledger {
+        let mut ledger = ledger.borrow_mut();
+        for (bytes, from, to) in ledger.done.drain(..) {
+            let to_s = since(to);
+            last_confirmed = last_confirmed.max(to_s);
+            meter.record(bytes, since(from), to_s);
+        }
+        if last_confirmed > 0.0 {
+            meter.settle(last_confirmed.max(phase.tick.as_secs_f64()));
         }
     }
     let result = meter.result();
@@ -1138,7 +1145,7 @@ mod tests {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             if self
                 .refuse
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
                 return Err(io::ErrorKind::ConnectionReset.into());

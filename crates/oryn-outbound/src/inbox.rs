@@ -51,14 +51,20 @@ impl<T> Inbox<T> {
 
     /// `bytes` 是这个包占用的字节数。超过包数或字节上限就丢弃（空队列时总是收下，保证大包不会永远进不来）。
     pub fn try_send_sized(&self, item: T, bytes: usize) -> bool {
-        let mut queue = self.queue.lock().unwrap();
-        if queue.items.len() >= self.cap
-            || (!queue.items.is_empty() && queue.bytes.saturating_add(bytes) > self.max_bytes)
-        {
+        if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        queue.bytes += bytes;
-        queue.items.push_back((item, bytes));
+        {
+            let mut queue = self.queue.lock().unwrap();
+            if queue.items.len() >= self.cap
+                || (!queue.items.is_empty() && queue.bytes.saturating_add(bytes) > self.max_bytes)
+            {
+                return false;
+            }
+            queue.bytes += bytes;
+            queue.items.push_back((item, bytes));
+        }
+        // 释放队列锁后再唤醒消费者，避免刚醒来就在锁上争用
         self.notify.notify_one();
         true
     }

@@ -6,7 +6,7 @@
 //! 第一个写出就是目的地址（协议插件把认证信息和地址一起打包），所以混淆的握手在连接时完成。
 
 mod obfs;
-mod protocol;
+pub(crate) mod protocol;
 mod util;
 
 use std::io;
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use async_trait::async_trait;
+use bytes::BytesMut;
 use oryn_config::{SsrSpec, TargetAddr};
 use oryn_udp::{DatagramFactory, Datagrams};
 use shadowsocks_crypto::v1::Cipher;
@@ -23,12 +24,9 @@ use shadowsocks_crypto::CipherKind;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{
-    resolve_target, unsupported, with_timeout, BoxStream, Dialer, Outbound, PacketConn, Resolver,
+    invalid, resolve_target, unsupported, with_timeout, BoxStream, Dialer, Outbound, PacketConn,
+    Resolver,
 };
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
-}
 
 /// 读写缓冲上限：未解码的密文最多两个协议块（每块小于 8 KiB），解码后的明文按块交出。
 const MAX_UNDECODED: usize = 64 * 1024;
@@ -134,42 +132,8 @@ fn socks_addr(target: &TargetAddr) -> io::Result<Vec<u8>> {
 }
 
 fn parse_socks_addr(data: &[u8]) -> io::Result<(TargetAddr, usize)> {
-    let bad = || invalid("ShadowsocksR bad address");
-    let atyp = *data.first().ok_or_else(bad)?;
-    // 服务端回包只用 1 / 3 / 4；高位标志（Python 版的 0x10 等）只出现在客户端请求里。
-    // 不做掩码：origin / auth_sha1_v4 的 UDP 没有认证，伪造的首字节必须被拒，而不是被错误解析。
-    match atyp {
-        1 => {
-            let b = data.get(1..7).ok_or_else(bad)?;
-            let ip = std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-            Ok((
-                TargetAddr::Ip(SocketAddr::new(ip.into(), u16::from_be_bytes([b[4], b[5]]))),
-                7,
-            ))
-        }
-        4 => {
-            let b = data.get(1..19).ok_or_else(bad)?;
-            let ip: [u8; 16] = b[..16].try_into().unwrap();
-            let ip = std::net::Ipv6Addr::from(ip);
-            Ok((
-                TargetAddr::Ip(SocketAddr::new(
-                    ip.into(),
-                    u16::from_be_bytes([b[16], b[17]]),
-                )),
-                19,
-            ))
-        }
-        3 => {
-            let n = *data.get(1).ok_or_else(bad)? as usize;
-            let b = data.get(2..2 + n + 2).ok_or_else(bad)?;
-            let host = String::from_utf8_lossy(&b[..n]).into_owned();
-            Ok((
-                TargetAddr::Domain(host, u16::from_be_bytes([b[n], b[n + 1]])),
-                2 + n + 2,
-            ))
-        }
-        _ => Err(bad()),
-    }
+    // 服务端回包只用 1 / 3 / 4，不掩码高位标志；复用 socks5::decode_addr。
+    oryn_protocol::socks5::decode_addr(data).ok_or_else(|| invalid("ShadowsocksR bad address"))
 }
 
 #[async_trait]
@@ -206,7 +170,7 @@ impl Outbound for SsrOutbound {
                     iv_len: self.iv_len(),
                     read_iv: Vec::new(),
                     codec,
-                    undecoded: Vec::new(),
+                    undecoded: BytesMut::new(),
                     decoded: Vec::new(),
                     decoded_pos: 0,
                     out: Vec::new(),
@@ -255,7 +219,7 @@ struct SsrStream {
     iv_len: usize,
     read_iv: Vec<u8>,
     codec: Box<dyn protocol::StreamCodec>,
-    undecoded: Vec<u8>,
+    undecoded: BytesMut,
     decoded: Vec<u8>,
     decoded_pos: usize,
     out: Vec<u8>,
@@ -269,11 +233,17 @@ impl SsrStream {
             return Poll::Ready(Err(invalid("ShadowsocksR stream failed")));
         }
         while self.out_pos < self.out.len() {
-            let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.out[self.out_pos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            match ready!(Pin::new(&mut self.io).poll_write(cx, &self.out[self.out_pos..])) {
+                Ok(0) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Ok(n) => self.out_pos += n,
+                Err(e) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(e));
+                }
             }
-            self.out_pos += n;
         }
         self.out.clear();
         self.out_pos = 0;
@@ -299,14 +269,21 @@ impl SsrStream {
                 }
                 return Poll::Ready(Ok(()));
             }
-            // 直接读进待解码缓冲的尾部并原地解密，不经栈缓冲中转、不另分配
+            // 直接读进 BytesMut 尾部未初始化空闲空间并原地解密，零清零、零 O(N) drain
             let start = this.undecoded.len();
-            this.undecoded.resize(start + 8192, 0);
-            let mut rb = ReadBuf::new(&mut this.undecoded[start..]);
-            let polled = Pin::new(&mut this.io).poll_read(cx, &mut rb);
-            let n = rb.filled().len();
-            this.undecoded.truncate(start + n);
-            ready!(polled)?;
+            this.undecoded.reserve(16 * 1024);
+            let n = {
+                let spare = this.undecoded.spare_capacity_mut();
+                let limit = spare.len().min(16 * 1024);
+                let mut rb = ReadBuf::uninit(&mut spare[..limit]);
+                ready!(Pin::new(&mut this.io).poll_read(cx, &mut rb))?;
+                let n = rb.filled().len();
+                // SAFETY: poll_read 已向 spare[..n] 写入 n 字节有效数据
+                unsafe {
+                    this.undecoded.set_len(start + n);
+                }
+                n
+            };
             if n == 0 {
                 if !this.undecoded.is_empty()
                     || (!this.read_iv.is_empty() && this.read_iv.len() < this.iv_len)
@@ -324,7 +301,9 @@ impl SsrStream {
                 let take = need.min(n);
                 this.read_iv
                     .extend_from_slice(&this.undecoded[start..start + take]);
-                this.undecoded.drain(start..start + take);
+                // IV 只在流开头出现一次（start == 0）
+                debug_assert_eq!(start, 0);
+                let _ = this.undecoded.split_to(take);
                 if this.read_iv.len() < this.iv_len {
                     continue;
                 }
@@ -393,12 +372,20 @@ impl AsyncWrite for SsrStream {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        let res = Pin::new(&mut this.io).poll_flush(cx);
+        if matches!(res, Poll::Ready(Err(_))) {
+            this.failed = true;
+        }
+        res
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         ready!(this.poll_drain(cx))?;
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        let res = Pin::new(&mut this.io).poll_shutdown(cx);
+        if matches!(res, Poll::Ready(Err(_))) {
+            this.failed = true;
+        }
+        res
     }
 }
 

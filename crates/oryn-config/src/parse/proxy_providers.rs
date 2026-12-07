@@ -82,12 +82,7 @@ pub(super) fn parse(
         };
         let health = get(p, "health-check")
             .filter(|h| bool_of(h, "enable").unwrap_or(false))
-            .map(|h| HealthSpec {
-                url: str_of(h, "url").unwrap_or_else(|| DEFAULT_TEST_URL.to_string()),
-                interval_secs: int_of(h, "interval").filter(|v| *v > 0).unwrap_or(300) as u64,
-                timeout_ms: int_of(h, "timeout").filter(|v| *v > 0).unwrap_or(5000) as u64,
-                lazy: bool_of(h, "lazy").unwrap_or(true),
-            });
+            .map(super::parse_health_spec);
         let index = b.proxy_providers.len();
         b.proxy_providers.push(ProxyProviderSpec {
             name: name.clone(),
@@ -184,7 +179,7 @@ pub fn content(text: &str) -> Result<Content, String> {
 
 fn regex(p: &Yaml, key: &str, provider: &str, b: &mut Builder) -> Option<regex::Regex> {
     let pattern = str_of(p, key)?;
-    match regex::Regex::new(&pattern) {
+    match super::bounded_regex(&pattern) {
         Ok(r) => Some(r),
         Err(_) => {
             b.warn(format!(
@@ -220,7 +215,7 @@ fn add_nodes(p: &Yaml, provider: &str, index: usize, list: Vec<Yaml>, b: &mut Bu
     if let Some(Yaml::Array(rules)) = ov.and_then(|o| get(o, "proxy-name")) {
         for r in rules {
             if let Some(pattern) = str_of(r, "pattern") {
-                match regex::Regex::new(&pattern) {
+                match super::bounded_regex(&pattern) {
                     Ok(re) => renames.push((re, str_of(r, "target").unwrap_or_default())),
                     Err(_) => b.warn(format!(
                         "proxy provider `{provider}`: invalid override proxy-name pattern"
@@ -296,20 +291,12 @@ fn add_nodes(p: &Yaml, provider: &str, index: usize, list: Vec<Yaml>, b: &mut Bu
         for (k, v) in &extra {
             h.insert(k.clone(), v.clone());
         }
-        let mut wrapper = yaml_rust2::yaml::Hash::new();
-        wrapper.insert(
-            Yaml::String("proxies".into()),
-            Yaml::Array(vec![Yaml::Hash(h)]),
-        );
         let warnings_before = b.warnings.len();
-        let result = super::proxies::parse(&Yaml::Hash(wrapper), b);
+        let result = super::proxies::parse_one(&Yaml::Hash(h), &name, b, None);
         node_warnings.extend(b.warnings.drain(warnings_before..));
         match result {
-            Ok(()) => {
-                if let Some(&i) = b.names.get(&name) {
-                    b.proxy_providers[index].members.push(i);
-                }
-            }
+            Ok(Some(i)) => b.proxy_providers[index].members.push(i),
+            Ok(None) => {}
             Err(e) => node_warnings.push(format!("proxy `{name}` skipped: {e}")),
         }
     }

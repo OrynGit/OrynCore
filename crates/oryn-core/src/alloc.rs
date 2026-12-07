@@ -79,9 +79,13 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let p = self.0.realloc(ptr, layout, new_size);
         if !p.is_null() {
-            // 先加后减，免得并发读到下溢的值
-            Self::add(new_size);
-            LIVE.fetch_sub(layout.size(), Relaxed);
+            match new_size.cmp(&layout.size()) {
+                std::cmp::Ordering::Greater => Self::add(new_size - layout.size()),
+                std::cmp::Ordering::Less => {
+                    LIVE.fetch_sub(layout.size() - new_size, Relaxed);
+                }
+                std::cmp::Ordering::Equal => {}
+            }
         }
         p
     }

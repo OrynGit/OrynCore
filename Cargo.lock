@@ -2436,7 +2436,6 @@ dependencies = [
  "oryn-config",
  "oryn-core",
  "oryn-host",
- "oryn-udp",
  "serde_json",
 ]
 
@@ -2552,7 +2551,6 @@ name = "oryn-http"
 version = "0.0.1"
 dependencies = [
  "async-trait",
- "log",
  "oryn-config",
  "oryn-outbound",
  "oryn-tls",
@@ -2572,7 +2570,6 @@ dependencies = [
  "oryn-jq",
  "oryn-module",
  "oryn-script",
- "regex",
  "serde_json",
 ]
 
@@ -2591,13 +2588,10 @@ dependencies = [
 name = "oryn-mitm"
 version = "0.0.1"
 dependencies = [
- "base64 0.22.1",
  "oryn-tls",
  "rcgen",
  "rustls",
  "time",
- "tokio",
- "tokio-rustls",
  "x509-parser",
  "zeroize",
 ]
@@ -2606,7 +2600,6 @@ dependencies = [
 name = "oryn-module"
 version = "0.0.1"
 dependencies = [
- "regex",
  "regex-automata",
  "serde",
  "serde_json",
@@ -2737,6 +2730,7 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "ring",
  "rquickjs",
  "serde_json",
  "sha2 0.10.9",

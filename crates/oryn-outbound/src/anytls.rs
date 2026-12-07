@@ -7,11 +7,22 @@ use tokio::io::AsyncWriteExt;
 pub(crate) struct AnyCarrier {
     tag: String,
     spec: AnyTlsSpec,
+    auth: [u8; 64],
     dialer: Arc<dyn Dialer>,
 }
 impl AnyCarrier {
     pub(crate) fn new(tag: String, spec: AnyTlsSpec, dialer: Arc<dyn Dialer>) -> Self {
-        Self { tag, spec, dialer }
+        let mut auth = [0u8; 64];
+        auth[..32].copy_from_slice(
+            ring::digest::digest(&ring::digest::SHA256, spec.password.as_bytes()).as_ref(),
+        );
+        auth[32..34].copy_from_slice(&30u16.to_be_bytes());
+        Self {
+            tag,
+            spec,
+            auth,
+            dialer,
+        }
     }
 }
 #[async_trait]
@@ -27,13 +38,7 @@ impl Outbound for AnyCarrier {
             async {
                 let s = self.dialer.dial_tcp(&self.spec.server).await?;
                 let mut s = wrap_tls(s, &Some(self.spec.tls.clone()), &self.spec.server).await?;
-                let mut auth =
-                    ring::digest::digest(&ring::digest::SHA256, self.spec.password.as_bytes())
-                        .as_ref()
-                        .to_vec();
-                auth.extend(30u16.to_be_bytes());
-                auth.extend([0; 30]);
-                s.write_all(&auth).await?;
+                s.write_all(&self.auth).await?;
                 s.flush().await?;
                 Ok(s)
             },

@@ -27,30 +27,23 @@ impl std::fmt::Debug for CaMaterial {
         f.write_str("CaMaterial { private_key: REDACTED }")
     }
 }
-#[derive(Clone, PartialEq, Eq)]
-pub struct LeafMaterial {
-    pub certificate_der: Vec<u8>,
-    pub private_key_der: Vec<u8>,
-}
-impl Drop for LeafMaterial {
-    fn drop(&mut self) {
-        self.private_key_der.zeroize();
-    }
-}
-impl std::fmt::Debug for LeafMaterial {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LeafMaterial { private_key: REDACTED }")
-    }
-}
 pub struct CertificateAuthority {
     material: CaMaterial,
     issuer: Issuer<'static, KeyPair>,
+    leaf_key: KeyPair,
+    leaf_key_der: Vec<u8>,
+    not_before: OffsetDateTime,
     expires: OffsetDateTime,
     leaves: VecDeque<Leaf>,
 }
+impl Drop for CertificateAuthority {
+    fn drop(&mut self) {
+        self.leaf_key_der.zeroize();
+    }
+}
 struct Leaf {
     host: String,
-    material: LeafMaterial,
+    certificate_der: Vec<u8>,
     expires: OffsetDateTime,
     /// 按是否允许 h2 缓存的 rustls 配置，避免每条连接重建。
     configs: [Option<Arc<ServerConfig>>; 2],
@@ -65,8 +58,9 @@ impl CertificateAuthority {
         p.distinguished_name.push(DnType::CommonName, common_name);
         p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        p.not_before = OffsetDateTime::now_utc() - Duration::days(1);
-        p.not_after = OffsetDateTime::now_utc() + Duration::days(3650);
+        let now = OffsetDateTime::now_utc();
+        p.not_before = now - Duration::days(1);
+        p.not_after = now + Duration::days(3650);
         let c = p.self_signed(&key).map_err(error)?;
         Self::from_material(CaMaterial {
             certificate_der: c.der().to_vec(),
@@ -93,6 +87,9 @@ impl CertificateAuthority {
         if cert.public_key().raw != key.subject_public_key_info() {
             return Err(error("CA private key does not match certificate"));
         }
+        let not_before =
+            OffsetDateTime::from_unix_timestamp(cert.validity().not_before.timestamp())
+                .map_err(error)?;
         let expires = OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp())
             .map_err(error)?;
         let issuer = Issuer::from_ca_cert_der(
@@ -100,9 +97,15 @@ impl CertificateAuthority {
             key,
         )
         .map_err(error)?;
+        // 每个 CA 复用同一组叶证书密钥对，避免每次缓存未命中都重新生成 ECDSA 密钥且省去缓存内 128 份私钥副本。
+        let leaf_key = KeyPair::generate().map_err(error)?;
+        let leaf_key_der = leaf_key.serialize_der();
         Ok(Self {
             material,
             issuer,
+            leaf_key,
+            leaf_key_der,
+            not_before,
             expires,
             leaves: VecDeque::new(),
         })
@@ -110,44 +113,44 @@ impl CertificateAuthority {
     pub fn material(&self) -> &CaMaterial {
         &self.material
     }
-    pub fn leaf(&mut self, host: &str) -> io::Result<LeafMaterial> {
+    #[cfg(test)]
+    fn leaf_der(&mut self, host: &str) -> io::Result<Vec<u8>> {
         let i = self.leaf_index(host)?;
-        Ok(self.leaves[i].material.clone())
+        Ok(self.leaves[i].certificate_der.clone())
     }
     /// 取得（或生成）主机的叶证书，移到最近使用的位置并返回其下标。
     fn leaf_index(&mut self, host: &str) -> io::Result<usize> {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
         // IP 主机（无 SNI 时回退为目的地址）由 rcgen 写成 iPAddress SAN，不是 dNSName。
-        rustls::pki_types::ServerName::try_from(h.clone()).map_err(error)?;
+        rustls::pki_types::ServerName::try_from(h.as_str()).map_err(error)?;
         if h.is_empty() || h.contains('*') {
             return Err(error("invalid MITM hostname"));
         }
+        let now = OffsetDateTime::now_utc();
+        let renew_before = (now + Duration::hours(1)).min(self.expires);
         if let Some(i) = self
             .leaves
             .iter()
-            .position(|l| l.host == h && l.expires > OffsetDateTime::now_utc())
+            .position(|l| l.host == h && l.expires > now && l.expires >= renew_before)
         {
             let v = self.leaves.remove(i).unwrap();
             self.leaves.push_back(v);
             return Ok(self.leaves.len() - 1);
         }
-        if self.expires <= OffsetDateTime::now_utc() {
+        if self.expires <= now {
             return Err(error("MITM CA expired"));
         }
-        let key = KeyPair::generate().map_err(error)?;
         let mut p = CertificateParams::new(vec![h.clone()]).map_err(error)?;
-        p.distinguished_name.push(DnType::CommonName, &h);
+        // RFC 5280 规定 CommonName 上限 64 字节；超长主机名清空默认 CN，仅保留 SAN。
+        p.distinguished_name = rcgen::DistinguishedName::new();
+        if h.len() <= 64 {
+            p.distinguished_name.push(DnType::CommonName, &h);
+        }
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        p.not_before = OffsetDateTime::now_utc() - Duration::days(1);
-        p.not_after = self
-            .expires
-            .min(OffsetDateTime::now_utc() + Duration::days(90));
-        let cert = p.signed_by(&key, &self.issuer).map_err(error)?;
-        let material = LeafMaterial {
-            certificate_der: cert.der().to_vec(),
-            private_key_der: key.serialize_der(),
-        };
+        p.not_before = (now - Duration::days(1)).max(self.not_before).min(now);
+        p.not_after = self.expires.min(now + Duration::days(90));
+        let cert = p.signed_by(&self.leaf_key, &self.issuer).map_err(error)?;
         // 同名但已过期的旧条目一并去掉。
         self.leaves.retain(|l| l.host != h);
         if self.leaves.len() >= MAX_LEAF_CACHE {
@@ -155,7 +158,7 @@ impl CertificateAuthority {
         }
         self.leaves.push_back(Leaf {
             host: h,
-            material,
+            certificate_der: cert.der().to_vec(),
             expires: p.not_after,
             configs: [None, None],
         });
@@ -166,14 +169,13 @@ impl CertificateAuthority {
         if let Some(config) = &self.leaves[i].configs[usize::from(http2)] {
             return Ok(config.clone());
         }
-        let leaf = &self.leaves[i].material;
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.private_key_der.clone()));
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key_der.clone()));
         let mut config = ServerConfig::builder_with_provider(oryn_tls::aws_lc_provider())
             .with_safe_default_protocol_versions()
             .map_err(error)?
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from(leaf.certificate_der.clone())],
+                vec![CertificateDer::from(self.leaves[i].certificate_der.clone())],
                 key,
             )
             .map_err(error)?;
@@ -195,20 +197,25 @@ mod tests {
     fn reload_and_sign() {
         let ca = CertificateAuthority::generate("Oryn MITM CA").unwrap();
         let mut ca = CertificateAuthority::from_material(ca.material().clone()).unwrap();
-        let a = ca.leaf("api.example.com").unwrap();
-        assert_eq!(a, ca.leaf("api.example.com").unwrap());
+        let a = ca.leaf_der("api.example.com").unwrap();
+        assert_eq!(a, ca.leaf_der("api.example.com").unwrap());
         assert!(ca
             .server_config("api.example.com", true)
             .unwrap()
             .alpn_protocols
             .contains(&b"h2".to_vec()));
+        // 超 64 字节主机名不写入 CN，但 SAN 完整保留
+        let long_host = format!("{}.example.com", "a".repeat(60));
+        let der = ca.leaf_der(&long_host).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+        assert_eq!(cert.subject().iter_common_name().count(), 0);
     }
     #[test]
     fn ip_hosts_get_ip_address_san_and_configs_are_cached() {
         let mut ca = CertificateAuthority::generate("IP fixture").unwrap();
         for host in ["1.2.3.4", "2001:db8::1"] {
-            let leaf = ca.leaf(host).unwrap();
-            let (_, cert) = x509_parser::parse_x509_certificate(&leaf.certificate_der).unwrap();
+            let der = ca.leaf_der(host).unwrap();
+            let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
             let san = cert.subject_alternative_name().unwrap().unwrap();
             assert!(san
                 .value
@@ -232,15 +239,15 @@ mod tests {
     #[test]
     fn leaf_cache_expiry_and_capacity() {
         let mut ca = CertificateAuthority::generate("Cache fixture").unwrap();
-        let old = ca.leaf("fixture.test").unwrap();
+        let old = ca.leaf_der("fixture.test").unwrap();
         ca.leaves.front_mut().unwrap().expires = OffsetDateTime::now_utc() - Duration::seconds(1);
-        assert_ne!(old, ca.leaf("fixture.test").unwrap());
+        assert_ne!(old, ca.leaf_der("fixture.test").unwrap());
         for n in 0..MAX_LEAF_CACHE + 3 {
-            ca.leaf(&format!("host{n}.test")).unwrap();
+            ca.leaf_der(&format!("host{n}.test")).unwrap();
         }
         assert_eq!(ca.leaves.len(), MAX_LEAF_CACHE);
         ca.leaves.clear();
         ca.expires = OffsetDateTime::now_utc() - Duration::seconds(1);
-        assert!(ca.leaf("fixture.test").is_err());
+        assert!(ca.leaf_der("fixture.test").is_err());
     }
 }

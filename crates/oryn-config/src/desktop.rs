@@ -116,22 +116,12 @@ pub fn parse_dns_hijack(text: &str) -> Result<DnsHijack, String> {
         (true, true, lower.as_str())
     };
     // `any:53`、`1.2.3.4:53`、`[::1]:53`；只写主机时端口为 53
-    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
-        let (h, tail) = inner.split_once(']').ok_or_else(invalid)?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p,
-            None if tail.is_empty() => "53",
-            None => return Err(invalid()),
-        };
-        (h, port)
+    let (host, port) = if let Some(p) = rest.strip_prefix(':') {
+        let port = p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(invalid)?;
+        ("", port)
     } else {
-        match rest.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') => (h, p),
-            Some(_) => (rest, "53"),
-            None => (rest, "53"),
-        }
+        crate::addr::split_host_port(rest, Some(53)).ok_or_else(invalid)?
     };
-    let port: u16 = port.parse().ok().filter(|p| *p != 0).ok_or_else(invalid)?;
     let ip = match host {
         "any" | "" | "0.0.0.0" | "::" => None,
         h => Some(h.parse::<IpAddr>().map_err(|_| invalid())?),
@@ -243,10 +233,10 @@ fn parse_tun(tun: &Yaml, warnings: &mut Vec<String>) -> Result<TunSettings, Conf
                 settings.rule_index = p;
             }
             "route-address" | "inet4-route-address" | "inet6-route-address" => {
-                settings.route_address.extend(cidrs(value, k)?)
+                settings.route_address.extend(route_cidrs(value, k)?)
             }
             "route-exclude-address" | "inet4-route-exclude-address" | "inet6-route-exclude-address" => {
-                settings.route_exclude_address.extend(cidrs(value, k)?)
+                settings.route_exclude_address.extend(route_cidrs(value, k)?)
             }
             "dns-hijack" => {
                 for item in bounded(list_value(value), k)? {
@@ -297,6 +287,18 @@ fn cidrs(value: &Yaml, key: &str) -> Result<Vec<IpCidr>, ConfigError> {
             IpCidr::parse(s).ok_or_else(|| ConfigError(format!("tun.{key}: `{s}` is not a valid IP or CIDR")))
         })
         .collect()
+}
+
+fn route_cidrs(value: &Yaml, key: &str) -> Result<Vec<IpCidr>, ConfigError> {
+    let list = cidrs(value, key)?;
+    let want_v4 = key.starts_with("inet4-");
+    let want_v6 = key.starts_with("inet6-");
+    if (want_v4 && list.iter().any(|c| !c.is_ipv4()))
+        || (want_v6 && list.iter().any(|c| c.is_ipv4()))
+    {
+        return Err(ConfigError(format!("tun.{key}: wrong address family")));
+    }
+    Ok(list)
 }
 
 fn interface_name(value: &Yaml, key: &str) -> Result<String, ConfigError> {

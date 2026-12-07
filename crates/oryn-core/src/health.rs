@@ -75,11 +75,11 @@ async fn provider_loop(state: Weak<RuntimeState>, index: usize) {
             .filter_map(|&m| st.routing.outbounds.get(m).cloned())
             .collect();
         // lazy：引用这些节点的策略组近期都没有被使用时跳过（首次除外）
-        let tags: Vec<&str> = members.iter().map(|m| m.tag()).collect();
+        let tags: std::collections::HashSet<&str> = members.iter().map(|m| m.tag()).collect();
         let used = st.routing.outbounds.iter().any(|o| {
             o.as_group().is_some_and(|g| {
                 g.idle_secs().is_some_and(|s| s < spec.interval_secs)
-                    && g.members().iter().any(|m| tags.contains(&m.tag()))
+                    && g.members().iter().any(|m| tags.contains(m.tag()))
             })
         });
         if first || !spec.lazy || used {
@@ -158,6 +158,23 @@ pub async fn test_group_member(
     test_members(state, members, &spec).await;
 }
 
+async fn probe_members_bounded<F, Fut>(members: Vec<Arc<dyn Outbound>>, mut run: F)
+where
+    F: FnMut(Arc<dyn Outbound>) -> Fut,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    let mut set = JoinSet::new();
+    for member in members {
+        if set.len() >= probe_task_limit() {
+            set.join_next().await;
+        }
+        set.spawn_local(run(member));
+        #[cfg(test)]
+        scheduling_tests::observe(set.len());
+    }
+    while set.join_next().await.is_some() {}
+}
+
 async fn test_members(
     state: &RuntimeState,
     members: Vec<Arc<dyn Outbound>>,
@@ -167,19 +184,13 @@ async fn test_members(
         Ok(u) => TargetAddr::from_host(&u.host, u.port),
         Err(_) => return,
     };
-    let mut set = JoinSet::new();
-    for member in members {
-        if member.is_reject() {
-            continue;
-        }
-        if set.len() >= probe_task_limit() {
-            set.join_next().await;
-        }
+    let members: Vec<_> = members.into_iter().filter(|m| !m.is_reject()).collect();
+    let timeout = Duration::from_millis(spec.timeout_ms);
+    probe_members_bounded(members, |member| {
         let health = state.health.clone();
         let url = spec.url.clone();
         let target = target.clone();
-        let timeout = Duration::from_millis(spec.timeout_ms);
-        set.spawn_local(async move {
+        async move {
             // 超时从拿到名额后才开始计，排队时间不算进延迟
             let Ok(_permit) = PROBE_LIMIT.acquire().await else {
                 return;
@@ -197,11 +208,9 @@ async fn test_members(
                 None => None,
             };
             health.record(member.tag(), delay);
-        });
-        #[cfg(test)]
-        scheduling_tests::observe(set.len());
-    }
-    while set.join_next().await.is_some() {}
+        }
+    })
+    .await;
 }
 
 /// 最近一次「经代理」探测的结果；只有一份，覆盖写入。
@@ -210,15 +219,19 @@ struct ProxyProbe {
     delay_ms: Option<u32>,
     checked_at_ms: Option<u64>,
     running: bool,
-    started_at_ms: u64,
+    started_at: Option<Instant>,
+    generation: u64,
 }
 
 static PROXY_PROBE: std::sync::Mutex<ProxyProbe> = std::sync::Mutex::new(ProxyProbe {
     delay_ms: None,
     checked_at_ms: None,
     running: false,
-    started_at_ms: 0,
+    started_at: None,
+    generation: 0,
 });
+
+const PROXY_PROBE_STALE: Duration = Duration::from_millis(*MANUAL_TIMEOUT_MS.end() + 5_000);
 
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -227,23 +240,54 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 开始一次「经代理」探测：测试地址按分流规则选出口，与普通流量走同一条路。
-/// 已有探测在进行时返回 false，不重复发起；超过最长超时仍未结束的（例如任务随重载被取消）视为已结束。
-pub fn begin_proxy_probe() -> bool {
-    let mut probe = PROXY_PROBE.lock().unwrap();
-    let now = unix_ms();
-    let stale = now.saturating_sub(probe.started_at_ms) > MANUAL_TIMEOUT_MS.end() + 5_000;
-    if probe.running && !stale {
-        return false;
-    }
-    probe.running = true;
-    probe.started_at_ms = now;
-    true
+fn proxy_probe_active(probe: &ProxyProbe) -> bool {
+    probe.running && probe.started_at.is_some_and(|t| t.elapsed() <= PROXY_PROBE_STALE)
 }
 
-/// 执行 [`begin_proxy_probe`] 登记的探测并写回结果。
-pub async fn run_proxy_probe(routing: Arc<oryn_dns::Routing>, url: String, timeout: Duration) {
-    let connector = crate::download::RulesConnector(routing);
+/// 开始一次「经代理」探测：测试地址按分流规则选出口，与普通流量走同一条路。
+/// 已有探测在进行时返回 None，不重复发起；超过最长超时仍未结束的视为已过期，分配新代际。
+pub fn begin_proxy_probe() -> Option<u64> {
+    let mut probe = PROXY_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    if proxy_probe_active(&probe) {
+        return None;
+    }
+    probe.generation = probe.generation.wrapping_add(1);
+    probe.running = true;
+    probe.started_at = Some(Instant::now());
+    Some(probe.generation)
+}
+
+struct ProxyProbeGuard {
+    generation: u64,
+    finished: bool,
+}
+
+impl Drop for ProxyProbeGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut probe = PROXY_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+        if probe.generation == self.generation {
+            probe.running = false;
+            probe.started_at = None;
+        }
+    }
+}
+
+/// 执行 [`begin_proxy_probe`] 登记的探测并写回结果；被取消时由 Drop 守卫及时清掉 running 状态。
+pub async fn run_proxy_probe(
+    routing: Arc<oryn_dns::Routing>,
+    dns: Arc<oryn_dns::DnsEngine>,
+    url: String,
+    timeout: Duration,
+    generation: u64,
+) {
+    let mut guard = ProxyProbeGuard {
+        generation,
+        finished: false,
+    };
+    let connector = crate::download::RulesConnector::with_dns(routing, dns);
     let delay = match PROBE_LIMIT.acquire().await {
         Ok(_permit) => probe_unified(&connector, &url, timeout, false)
             .await
@@ -251,22 +295,23 @@ pub async fn run_proxy_probe(routing: Arc<oryn_dns::Routing>, url: String, timeo
             .map(|d| d.as_millis().min(u32::MAX as u128) as u32),
         Err(_) => None,
     };
-    *PROXY_PROBE.lock().unwrap() = ProxyProbe {
-        delay_ms: delay,
-        checked_at_ms: Some(unix_ms()),
-        running: false,
-        started_at_ms: 0,
-    };
+    let mut probe = PROXY_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    if probe.generation == generation {
+        probe.delay_ms = delay;
+        probe.checked_at_ms = Some(unix_ms());
+        probe.running = false;
+        probe.started_at = None;
+    }
+    guard.finished = true;
 }
 
 /// `proxy_probe` 命令的返回：`delay` 为毫秒（null 表示失败或未测），`checked_at` 为 Unix 毫秒。
 pub fn proxy_probe_status() -> serde_json::Value {
-    let mut probe = *PROXY_PROBE.lock().unwrap();
-    probe.running &= unix_ms().saturating_sub(probe.started_at_ms) <= MANUAL_TIMEOUT_MS.end() + 5_000;
+    let probe = *PROXY_PROBE.lock().unwrap_or_else(|e| e.into_inner());
     serde_json::json!({
         "delay": probe.delay_ms,
         "checked_at": probe.checked_at_ms,
-        "testing": probe.running,
+        "testing": proxy_probe_active(&probe),
     })
 }
 
@@ -281,14 +326,33 @@ pub fn parse_udp_test(address: &str) -> Option<(String, TargetAddr)> {
         return None;
     }
     let target = match server.parse::<std::net::SocketAddr>() {
-        Ok(addr) => TargetAddr::from(addr),
-        Err(_) => match server.parse::<std::net::IpAddr>() {
-            Ok(ip) => TargetAddr::from(std::net::SocketAddr::new(ip, 53)),
-            Err(_) => match server.rsplit_once(':') {
-                Some((host, port)) => TargetAddr::from_host(host, port.parse().ok()?),
-                None => TargetAddr::from_host(server, 53),
-            },
-        },
+        Ok(addr) if addr.port() != 0 => TargetAddr::from(addr),
+        Ok(_) => return None,
+        Err(_) => {
+            let unbracketed = server
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(server);
+            match unbracketed.parse::<std::net::IpAddr>() {
+                Ok(ip) => TargetAddr::from(std::net::SocketAddr::new(ip, 53)),
+                Err(_) => {
+                    if server.starts_with('[') || server.ends_with(']') {
+                        return None;
+                    }
+                    match server.rsplit_once(':') {
+                        Some((host, port)) => {
+                            let host = host.trim();
+                            let port: u16 = port.parse().ok()?;
+                            if host.is_empty() || port == 0 {
+                                return None;
+                            }
+                            TargetAddr::from_host(host, port)
+                        }
+                        None => TargetAddr::from_host(server, 53),
+                    }
+                }
+            }
+        }
     };
     Some((domain.to_string(), target))
 }
@@ -306,17 +370,16 @@ pub async fn test_group_udp(
     let Some((domain, target)) = parse_udp_test(address) else {
         return;
     };
-    let mut set = JoinSet::new();
-    for member in g.members().to_vec() {
-        if member.is_reject() || only.is_some_and(|name| member.tag() != name) {
-            continue;
-        }
-        if set.len() >= probe_task_limit() {
-            set.join_next().await;
-        }
+    let members: Vec<_> = g
+        .members()
+        .iter()
+        .filter(|m| !m.is_reject() && only.is_none_or(|name| m.tag() == name))
+        .cloned()
+        .collect();
+    probe_members_bounded(members, |member| {
         let health = state.health.clone();
         let (domain, target) = (domain.clone(), target.clone());
-        set.spawn_local(async move {
+        async move {
             let Ok(_permit) = PROBE_LIMIT.acquire().await else {
                 return;
             };
@@ -330,11 +393,9 @@ pub async fn test_group_udp(
                 None => None,
             };
             health.record_udp(member.tag(), delay);
-        });
-        #[cfg(test)]
-        scheduling_tests::observe(set.len());
-    }
-    while set.join_next().await.is_some() {}
+        }
+    })
+    .await;
 }
 
 /// 绑定 UDP、发一个 A 查询并等待同一事务号的应答；连接建立时间计入延迟。
@@ -429,8 +490,15 @@ mod tests {
         assert_eq!(target.to_string(), "1.1.1.1:53");
         let (_, target) = parse_udp_test("a.com@dns.example:5353").unwrap();
         assert_eq!(target.to_string(), "dns.example:5353");
+        let (_, target) = parse_udp_test("a.com@[2001:db8::1]").unwrap();
+        assert_eq!(target.to_string(), "[2001:db8::1]:53");
+        let (_, target) = parse_udp_test("a.com@[2001:db8::1]:5353").unwrap();
+        assert_eq!(target.to_string(), "[2001:db8::1]:5353");
         assert!(parse_udp_test("apple.com").is_none());
         assert!(parse_udp_test("@1.1.1.1").is_none());
+        assert!(parse_udp_test("apple.com@:53").is_none());
+        assert!(parse_udp_test("apple.com@1.1.1.1:0").is_none());
+        assert!(parse_udp_test("apple.com@dns.example:0").is_none());
     }
 
     #[test]

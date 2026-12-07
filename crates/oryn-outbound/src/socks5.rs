@@ -86,9 +86,9 @@ impl Outbound for Socks5Outbound {
             return Err(unsupported("UDP is not enabled for this SOCKS5 proxy"));
         }
         // 先自行解析服务器地址，UDP ASSOCIATE 回复未指定地址时需要用到服务器 IP
-        let server = resolve_target(&*self.resolver, &self.server).await?[0];
         let (control, relay) = with_timeout(
             async {
+                let server = resolve_target(&*self.resolver, &self.server).await?[0];
                 let control = self.dialer.dial_tcp(&TargetAddr::Ip(server)).await?;
                 let mut control = wrap_tls(control, &self.tls, &self.server).await?;
                 socks5::handshake(&mut control, self.auth()).await?;
@@ -116,6 +116,7 @@ impl Outbound for Socks5Outbound {
             relay,
             closed,
             watcher,
+            scratch: crate::RecvScratch::new(),
         }))
     }
 }
@@ -135,6 +136,7 @@ struct SocksPacketConn {
     closed: CancellationToken,
     /// 持有控制连接的后台任务；Drop 时 abort，控制连接随之关闭，服务端结束关联。
     watcher: tokio::task::JoinHandle<()>,
+    scratch: crate::RecvScratch,
 }
 
 impl Drop for SocksPacketConn {
@@ -154,7 +156,7 @@ impl PacketConn for SocksPacketConn {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        let mut raw = vec![0u8; buf.len() + 262];
+        let mut raw = self.scratch.take();
         loop {
             let (n, from) = tokio::select! {
                 r = self.socket.recv_from(&mut raw) => r?,

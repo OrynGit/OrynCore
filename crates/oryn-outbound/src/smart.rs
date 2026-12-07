@@ -122,15 +122,19 @@ impl Default for Evidence {
 }
 impl Evidence {
     fn values(&self, now: Instant, t: &SmartTuning) -> (f64, f64) {
-        let decay = 2f64.powf(-now.duration_since(self.at).as_secs_f64() / t.half_life_secs);
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        if dt == 0.0 {
+            return (self.success, self.failure);
+        }
+        let decay = (-dt / t.half_life_secs).exp2();
         (self.success * decay, self.failure * decay)
     }
-    fn reliability(&self, now: Instant, t: &SmartTuning) -> f64 {
-        self.reliability_with(now, t, 0.9)
-    }
-    fn reliability_with(&self, now: Instant, t: &SmartTuning, prior: f64) -> f64 {
-        let (s, f) = self.values(now, t);
+    fn reliability_from(s: f64, f: f64, prior: f64, t: &SmartTuning) -> f64 {
         (s + prior * t.prior_strength) / (s + f + t.prior_strength)
+    }
+    fn reliability(&self, now: Instant, t: &SmartTuning) -> f64 {
+        let (s, f) = self.values(now, t);
+        Self::reliability_from(s, f, 0.9, t)
     }
     fn record(&mut self, success: bool, delay: Option<f64>, now: Instant, t: &SmartTuning) {
         let (s, f) = self.values(now, t);
@@ -167,6 +171,7 @@ impl PathHealth {
         self.recovering = false;
         if success {
             self.failures = 0;
+            self.last_failure = None;
             self.open_until = None;
             self.cooldown = 0;
         } else {
@@ -188,6 +193,153 @@ impl PathHealth {
 struct PathKey(String, Family);
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TargetKey(String, bool, PathKey);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct EndpointKey(PathKey, SocketAddr);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LeaseKey(IpAddr, String, bool);
+
+// 借用查找键：热路径在 HashMap 查询时不克隆节点 ID 或目标摘要字符串。
+trait PathLookup {
+    fn as_parts(&self) -> (&str, Family);
+}
+impl PathLookup for PathKey {
+    fn as_parts(&self) -> (&str, Family) {
+        (&self.0, self.1)
+    }
+}
+struct PathRef<'a>(&'a str, Family);
+impl PathLookup for PathRef<'_> {
+    fn as_parts(&self) -> (&str, Family) {
+        (self.0, self.1)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn PathLookup + 'a> for PathKey {
+    fn borrow(&self) -> &(dyn PathLookup + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn PathLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+impl Eq for dyn PathLookup + '_ {}
+impl std::hash::Hash for dyn PathLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (n, f) = self.as_parts();
+        n.hash(state);
+        f.hash(state);
+    }
+}
+
+trait TargetLookup {
+    fn as_parts(&self) -> (&str, bool, &str, Family);
+}
+impl TargetLookup for TargetKey {
+    fn as_parts(&self) -> (&str, bool, &str, Family) {
+        (&self.0, self.1, &self.2 .0, self.2 .1)
+    }
+}
+struct TargetRef<'a>(&'a str, bool, &'a str, Family);
+impl TargetLookup for TargetRef<'_> {
+    fn as_parts(&self) -> (&str, bool, &str, Family) {
+        (self.0, self.1, self.2, self.3)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn TargetLookup + 'a> for TargetKey {
+    fn borrow(&self) -> &(dyn TargetLookup + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn TargetLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+impl Eq for dyn TargetLookup + '_ {}
+impl std::hash::Hash for dyn TargetLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (t, u, n, f) = self.as_parts();
+        t.hash(state);
+        u.hash(state);
+        n.hash(state);
+        f.hash(state);
+    }
+}
+
+trait EndpointLookup {
+    fn as_parts(&self) -> (&str, Family, SocketAddr);
+}
+impl EndpointLookup for EndpointKey {
+    fn as_parts(&self) -> (&str, Family, SocketAddr) {
+        (&self.0 .0, self.0 .1, self.1)
+    }
+}
+struct EndpointRef<'a>(&'a str, Family, SocketAddr);
+impl EndpointLookup for EndpointRef<'_> {
+    fn as_parts(&self) -> (&str, Family, SocketAddr) {
+        (self.0, self.1, self.2)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn EndpointLookup + 'a> for EndpointKey {
+    fn borrow(&self) -> &(dyn EndpointLookup + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn EndpointLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+impl Eq for dyn EndpointLookup + '_ {}
+impl std::hash::Hash for dyn EndpointLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (n, f, a) = self.as_parts();
+        n.hash(state);
+        f.hash(state);
+        a.hash(state);
+    }
+}
+
+trait LeaseLookup {
+    fn as_parts(&self) -> (IpAddr, &str, bool);
+}
+impl LeaseLookup for LeaseKey {
+    fn as_parts(&self) -> (IpAddr, &str, bool) {
+        (self.0, &self.1, self.2)
+    }
+}
+struct LeaseRef<'a>(IpAddr, &'a str, bool);
+impl LeaseLookup for LeaseRef<'_> {
+    fn as_parts(&self) -> (IpAddr, &str, bool) {
+        (self.0, self.1, self.2)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn LeaseLookup + 'a> for LeaseKey {
+    fn borrow(&self) -> &(dyn LeaseLookup + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn LeaseLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+impl Eq for dyn LeaseLookup + '_ {}
+impl std::hash::Hash for dyn LeaseLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (c, t, u) = self.as_parts();
+        c.hash(state);
+        t.hash(state);
+        u.hash(state);
+    }
+}
+
+struct CachedHmac {
+    salt: [u8; 16],
+    key: ring::hmac::Key,
+}
+
 struct Lease {
     path: PathKey,
     created: Instant,
@@ -202,6 +354,7 @@ pub struct State {
     tuning: SmartTuning,
     /// 目标键的 HMAC 密钥；只有摘要进入统计与磁盘。
     salt: [u8; 16],
+    hmac_cache: Option<CachedHmac>,
     loaded: bool,
     dirty: bool,
     store: Option<std::path::PathBuf>,
@@ -209,10 +362,21 @@ pub struct State {
     new_leases: u64,
     paths: HashMap<PathKey, PathHealth>,
     targets: HashMap<TargetKey, Evidence>,
-    endpoints: HashMap<(PathKey, SocketAddr), PathHealth>,
-    leases: HashMap<(IpAddr, String), Lease>,
+    endpoints: HashMap<EndpointKey, PathHealth>,
+    leases: HashMap<LeaseKey, Lease>,
     /// 每条路径的近期尝试量（成功 + 失败，衰减），只用于使用状态标签。键来自本组候选，天然有界。
     usage: HashMap<PathKey, Evidence>,
+}
+impl State {
+    fn hmac_key(&mut self) -> ring::hmac::Key {
+        if !self.hmac_cache.as_ref().is_some_and(|c| c.salt == self.salt) {
+            self.hmac_cache = Some(CachedHmac {
+                salt: self.salt,
+                key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.salt),
+            });
+        }
+        self.hmac_cache.as_ref().unwrap().key.clone()
+    }
 }
 #[derive(Default)]
 pub struct Registry {
@@ -258,7 +422,7 @@ fn host(target: &TargetAddr) -> String {
     }
 }
 impl Smart {
-    fn target_key(&self, target: &TargetAddr) -> String {
+    fn target_and_site_key(&self, target: &TargetAddr) -> (String, Option<String>) {
         let host = host(target);
         if matches!(target, TargetAddr::Domain(_, _)) {
             if let Some((id, _)) =
@@ -266,31 +430,33 @@ impl Smart {
                     patterns.iter().any(|p| oryn_config::glob_match(p, &host))
                 })
             {
-                return format!("service:{id}");
+                return (format!("service:{id}"), None);
             }
+            let site = if self.spec.tuning.site_prior {
+                psl::domain_str(&host)
+                    .filter(|site| *site != host)
+                    .map(|site| format!("site:{site}"))
+            } else {
+                None
+            };
+            return (host, site);
         }
-        host
+        (host, None)
+    }
+
+    fn target_key(&self, target: &TargetAddr) -> String {
+        self.target_and_site_key(target).0
     }
 
     /// 可注册域名（公共后缀列表）；本身就是可注册域名、IP 或显式服务时没有站点先验。
+    #[cfg(test)]
     fn site_key(&self, target: &TargetAddr) -> Option<String> {
-        if !self.spec.tuning.site_prior {
-            return None;
-        }
-        let TargetAddr::Domain(_, _) = target else {
-            return None;
-        };
-        let host = host(target);
-        if self.target_key(target) != host {
-            return None;
-        }
-        psl::domain_str(&host)
-            .filter(|site| *site != host)
-            .map(|site| format!("site:{site}"))
+        self.target_and_site_key(target).1
     }
 
     pub fn pick(self: &Arc<Self>, meta: &PickMeta) -> Option<Arc<dyn Outbound>> {
-        let plain = self.target_key(meta.target);
+        // 域名规范化与 PSL 解析移出组锁；HMAC 使用预计算密钥并在栈上格式化十六进制摘要。
+        let (plain, site_plain) = self.target_and_site_key(meta.target);
         let udp = meta.network == Network::Udp;
         let client = meta
             .source
@@ -298,100 +464,94 @@ impl Smart {
             .unwrap_or(IpAddr::from([0, 0, 0, 0]));
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
-        let target = digest(&state.salt, &plain);
-        let site = self.site_key(meta.target).map(|s| digest(&state.salt, &s));
+        let hmac = state.hmac_key();
+        let target_buf = digest_buf(&hmac, &plain);
+        let target = std::str::from_utf8(&target_buf).unwrap();
+        let site_buf = site_plain.as_deref().map(|s| digest_buf(&hmac, s));
+        let site = site_buf.as_ref().map(|b| std::str::from_utf8(b).unwrap());
         let t = state.tuning;
         let idle = Duration::from_secs(t.idle_timeout_secs);
-        // 每个候选的路径键与目标键只构造一次：原来打分、两轮可靠性过滤、探索与租约比较
-        // 各自克隆节点名和目标摘要，全部发生在组锁内。
-        let keys: Vec<(PathKey, TargetKey)> = self
-            .candidates
-            .iter()
-            .map(|c| {
-                let path = PathKey(c.node.clone(), c.family);
-                let key = TargetKey(target.clone(), udp, path.clone());
-                (path, key)
-            })
-            .collect();
-        let mut scored: Vec<(usize, f64)> = self
-            .candidates
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| {
-                !c.outbound.is_reject()
-                    && !(!udp && c.udp_only)
-                    && !(udp && (c.tcp_only || !c.supports_udp))
-                    && !(udp && c.outbound.kind() == "http")
-                    && !(udp
-                        && (self.spec.require_family_control
-                            || matches!(
-                                self.spec.server_strategy,
-                                ServerStrategy::V4Only | ServerStrategy::V6Only
-                            )))
-                    && state.paths.get(&keys[*i].0).is_none_or(|p| p.eligible(now))
-            })
-            .map(|(i, c)| {
-                let path = &keys[i].0;
-                let carrier = state.paths.get(path).map(|p| &p.evidence);
-                let target_stats = state.targets.get(&keys[i].1);
-                // 未观测路径只有一份端到端证据，不重复相乘。
-                // 站点先验只取兄弟主机的证据（站点总量减去本主机），避免同一批样本重复计数。
-                let prior = site
-                    .as_ref()
-                    .and_then(|site| {
-                        state
-                            .targets
-                            .get(&TargetKey(site.clone(), udp, path.clone()))
-                    })
-                    .map_or(0.9, |p| {
-                        let (ps, pf) = p.values(now, &t);
-                        let (hs, hf) = target_stats.map_or((0.0, 0.0), |h| h.values(now, &t));
-                        let (s, f) = ((ps - hs).max(0.0), (pf - hf).max(0.0));
-                        (s + 0.9 * t.prior_strength) / (s + f + t.prior_strength)
-                    });
-                let r = target_stats.map_or(prior, |s| s.reliability_with(now, &t, prior))
-                    * if c.family == Family::Unknown {
-                        1.0
-                    } else {
-                        carrier.map_or(0.9, |s| s.reliability(now, &t))
-                    };
-                let (d, _) = delay_of(target_stats, carrier, state.probes.get(path));
-                let j = carrier.map_or(0.0, |s| s.jitter);
-                let preferred = matches!(
-                    (self.spec.server_strategy, c.family),
-                    (ServerStrategy::PreferV4, Family::V4) | (ServerStrategy::PreferV6, Family::V6)
-                );
-                (
-                    i,
-                    quality(r, d, j)
-                        * c.factor
-                        * if preferred { 1.03 } else { 1.0 }
-                        * match c.family {
-                            Family::V4 => t.family_v4,
-                            Family::V6 => t.family_v6,
-                            Family::Unknown => 1.0,
-                        },
-                )
-            })
-            .collect();
-        // 有足够证据且显著不可靠时，名称权重不得让其回到正常池。
-        // 每个候选只算一次，下面的下界与过滤两轮共用
-        let mut reliabilities = vec![None; self.candidates.len()];
-        for &(i, _) in &scored {
-            reliabilities[i] = state.targets.get(&keys[i].1).map(|s| {
-                let (a, b) = s.values(now, &t);
-                (s.reliability(now, &t), a + b)
-            });
+        let udp_blocked_by_family = udp
+            && (self.spec.require_family_control
+                || matches!(
+                    self.spec.server_strategy,
+                    ServerStrategy::V4Only | ServerStrategy::V6Only
+                ));
+        // 单遍扫描完成资格过滤、评分和目标可靠性计算；借用查找零堆分配。
+        let mut scored = Vec::with_capacity(self.candidates.len());
+        for (i, c) in self.candidates.iter().enumerate() {
+            if c.outbound.is_reject()
+                || (!udp && c.udp_only)
+                || (udp && (c.tcp_only || !c.supports_udp || c.outbound.kind() == "http"))
+                || udp_blocked_by_family
+            {
+                continue;
+            }
+            let path_ref = PathRef(&c.node, c.family);
+            let path_health = state.paths.get(&path_ref as &dyn PathLookup);
+            if path_health.is_some_and(|p| !p.eligible(now)) {
+                continue;
+            }
+            let carrier = path_health.map(|p| &p.evidence);
+            let target_ref = TargetRef(target, udp, &c.node, c.family);
+            let target_stats = state.targets.get(&target_ref as &dyn TargetLookup);
+            let target_vals = target_stats.map(|s| s.values(now, &t));
+            // 站点先验只取兄弟主机的证据（站点总量减去本主机），避免同一批样本重复计数。
+            let prior = site
+                .and_then(|site| {
+                    state
+                        .targets
+                        .get(&TargetRef(site, udp, &c.node, c.family) as &dyn TargetLookup)
+                })
+                .map_or(0.9, |p| {
+                    let (ps, pf) = p.values(now, &t);
+                    let (hs, hf) = target_vals.unwrap_or((0.0, 0.0));
+                    let (s, f) = ((ps - hs).max(0.0), (pf - hf).max(0.0));
+                    Evidence::reliability_from(s, f, 0.9, &t)
+                });
+            let (target_r, target_rel) = match target_vals {
+                Some((hs, hf)) => (
+                    Evidence::reliability_from(hs, hf, prior, &t),
+                    Some((Evidence::reliability_from(hs, hf, 0.9, &t), hs + hf)),
+                ),
+                None => (prior, None),
+            };
+            // 未观测路径只有一份端到端证据，不重复相乘。
+            let r = target_r
+                * if c.family == Family::Unknown {
+                    1.0
+                } else {
+                    carrier.map_or(0.9, |s| s.reliability(now, &t))
+                };
+            let (d, _) = delay_of(
+                target_stats,
+                carrier,
+                state.probes.get(&path_ref as &dyn PathLookup),
+            );
+            let j = carrier.map_or(0.0, |s| s.jitter);
+            let preferred = matches!(
+                (self.spec.server_strategy, c.family),
+                (ServerStrategy::PreferV4, Family::V4) | (ServerStrategy::PreferV6, Family::V6)
+            );
+            let score = quality(r, d, j)
+                * c.factor
+                * if preferred { 1.03 } else { 1.0 }
+                * match c.family {
+                    Family::V4 => t.family_v4,
+                    Family::V6 => t.family_v6,
+                    Family::Unknown => 1.0,
+                };
+            scored.push((i, score, target_rel));
         }
-        let reliability = |i: usize| reliabilities[i];
+        // 有足够证据且显著不可靠时，名称权重不得让其回到正常池。
         let best_lower = scored
             .iter()
-            .filter_map(|(i, _)| reliability(*i))
-            .filter(|(_, n)| *n >= t.min_samples)
+            .filter_map(|&(_, _, rel)| rel)
+            .filter(|&(_, n)| n >= t.min_samples)
             .map(|(p, n)| p - 2.0 * (p * (1.0 - p) / (n + t.prior_strength)).sqrt())
             .fold(0.0, f64::max);
-        scored.retain(|(i, _)| {
-            reliability(*i).is_none_or(|(p, n)| {
+        scored.retain(|&(_, _, rel)| {
+            rel.is_none_or(|(p, n)| {
                 n < t.min_samples
                     || p + 2.0 * (p * (1.0 - p) / (n + t.prior_strength)).sqrt()
                         >= best_lower - 0.05
@@ -404,12 +564,13 @@ impl Smart {
                 .cmp(&score_bucket(a.1))
                 .then(a.0.cmp(&b.0))
         });
-        let &(mut chosen, best) = scored.first()?;
-        if !state
+        let &(mut chosen, best, _) = scored.first()?;
+        let lease_ref = LeaseRef(client, target, udp);
+        let active_lease = state
             .leases
-            .get(&(client, target.clone()))
-            .is_some_and(|l| now.duration_since(l.used) < idle)
-        {
+            .get(&lease_ref as &dyn LeaseLookup)
+            .is_some_and(|l| now.duration_since(l.used) < idle);
+        if !active_lease {
             state.new_leases = state.new_leases.wrapping_add(1);
             if t.explore_ratio > 0.0
                 && state
@@ -418,59 +579,56 @@ impl Smart {
             {
                 chosen = scored
                     .iter()
-                    .min_by(|(a, _), (b, _)| {
-                        let evidence = |i: usize| {
-                            state.targets.get(&keys[i].1).map_or(0.0, |s| {
-                                let (a, b) = s.values(now, &t);
-                                a + b
-                            })
-                        };
-                        evidence(*a).total_cmp(&evidence(*b))
+                    .min_by(|a, b| {
+                        let na = a.2.map_or(0.0, |(_, n)| n);
+                        let nb = b.2.map_or(0.0, |(_, n)| n);
+                        na.total_cmp(&nb)
                     })
-                    .map_or(chosen, |(i, _)| *i);
+                    .map_or(chosen, |&(i, _, _)| i);
             }
         }
-        let lease_key = (client, target.clone());
         // 租约路径在 failure-window 内有可归因失败（承载或本目标）时，新连接暂时绕开它，
         // 但不改写租约：偶发失败不让出口漂移，持续失败经评分与确认门迁移（OrynCore#52）。
         let window = Duration::from_secs(t.failure_window_secs);
         let recent = |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < window);
-        let suspended = |path: &PathKey| {
-            state
-                .paths
-                .get(path)
-                .is_some_and(|p| p.failures > 0 && recent(p.last_failure))
-                || state
-                    .targets
-                    .get(&TargetKey(target.clone(), udp, path.clone()))
-                    .is_some_and(|e| recent(e.last_failure))
-        };
-        let lease_path = state
+        let held_suspended = state
             .leases
-            .get(&lease_key)
+            .get(&lease_ref as &dyn LeaseLookup)
             .filter(|l| now.duration_since(l.used) < idle)
-            .map(|l| l.path.clone());
-        let held_suspended = lease_path.as_ref().is_some_and(suspended);
+            .is_some_and(|l| {
+                let p = &l.path;
+                state
+                    .paths
+                    .get(p)
+                    .is_some_and(|ph| ph.failures > 0 && recent(ph.last_failure))
+                    || state
+                        .targets
+                        .get(&TargetRef(target, udp, &p.0, p.1) as &dyn TargetLookup)
+                        .is_some_and(|e| recent(e.last_failure))
+            });
         let mut bypass = false;
-        if let Some(lease) = state.leases.get_mut(&lease_key) {
+        if let Some(lease) = state.leases.get_mut(&lease_ref as &dyn LeaseLookup) {
             if now.duration_since(lease.used) < idle {
-                if let Some(&(current, score)) =
-                    scored.iter().find(|(i, _)| lease.path == keys[*i].0)
-                {
+                if let Some(&(current, score, _)) = scored.iter().find(|&&(i, _, _)| {
+                    let c = &self.candidates[i];
+                    lease.path.0 == c.node && lease.path.1 == c.family
+                }) {
                     if now.duration_since(lease.created) < Duration::from_secs(t.min_hold_secs)
                         || best <= score * (1.0 + t.switch_margin)
                     {
                         chosen = current;
                         lease.confirmations = 0;
                     } else {
-                        let key = keys[chosen].0.clone();
+                        let c = &self.candidates[chosen];
                         if now.duration_since(lease.evaluated) >= Duration::from_secs(10) {
-                            lease.confirmations = if lease.challenger.as_ref() == Some(&key) {
-                                lease.confirmations + 1
-                            } else {
-                                1
-                            };
-                            lease.challenger = Some(key);
+                            let same = lease
+                                .challenger
+                                .as_ref()
+                                .is_some_and(|ch| ch.0 == c.node && ch.1 == c.family);
+                            lease.confirmations = if same { lease.confirmations + 1 } else { 1 };
+                            if !same {
+                                lease.challenger = Some(PathKey(c.node.clone(), c.family));
+                            }
                             lease.evaluated = now;
                         }
                         if lease.confirmations < t.switch_confirmations {
@@ -479,9 +637,10 @@ impl Smart {
                     }
                     lease.used = now;
                     if chosen == current && held_suspended {
-                        if let Some(&(other, _)) =
-                            scored.iter().find(|(i, _)| keys[*i].0 != lease.path)
-                        {
+                        if let Some(&(other, _, _)) = scored.iter().find(|&&(i, _, _)| {
+                            let c = &self.candidates[i];
+                            lease.path.0 != c.node || lease.path.1 != c.family
+                        }) {
                             chosen = other;
                             bypass = true;
                         }
@@ -490,27 +649,32 @@ impl Smart {
             }
         }
         let candidate = &self.candidates[chosen];
-        let path = keys[chosen].0.clone();
-        if state.leases.len() >= MAX_LEASES && !state.leases.contains_key(&lease_key) {
-            if let Some(old) = state
-                .leases
-                .iter()
-                .min_by_key(|(_, v)| v.used)
-                .map(|(k, _)| k.clone())
-            {
-                state.leases.remove(&old);
-            }
-        }
-        if !bypass
+        let need_insert = !bypass
             && state
                 .leases
-                .get(&lease_key)
-                .is_none_or(|l| l.path != path || now.duration_since(l.used) >= idle)
-        {
+                .get(&lease_ref as &dyn LeaseLookup)
+                .is_none_or(|l| {
+                    l.path.0 != candidate.node
+                        || l.path.1 != candidate.family
+                        || now.duration_since(l.used) >= idle
+                });
+        if need_insert {
+            if state.leases.len() >= MAX_LEASES
+                && !state.leases.contains_key(&lease_ref as &dyn LeaseLookup)
+            {
+                if let Some(old) = state
+                    .leases
+                    .iter()
+                    .min_by_key(|(_, v)| v.used)
+                    .map(|(k, _)| k.clone())
+                {
+                    state.leases.remove(&old);
+                }
+            }
             state.leases.insert(
-                lease_key,
+                LeaseKey(client, target.to_owned(), udp),
                 Lease {
-                    path,
+                    path: PathKey(candidate.node.clone(), candidate.family),
                     created: now,
                     used: now,
                     challenger: None,
@@ -522,72 +686,98 @@ impl Smart {
         let epoch = state.epoch;
         drop(state);
         // 以节点最佳路径排序；地址数量不产生额外抽签机会。
-        let mut order = vec![chosen];
+        let mut order = Vec::with_capacity(scored.len().max(usize::from(t.max_attempts)));
+        order.push(chosen);
         order.extend(
             scored
                 .iter()
-                .map(|(i, _)| *i)
-                .filter(|i| *i != chosen && self.candidates[*i].node == candidate.node),
+                .map(|&(i, _, _)| i)
+                .filter(|&i| i != chosen && self.candidates[i].node == candidate.node),
         );
         order.extend(
             scored
                 .iter()
-                .map(|(i, _)| *i)
-                .filter(|i| self.candidates[*i].node != candidate.node),
+                .map(|&(i, _, _)| i)
+                .filter(|&i| self.candidates[i].node != candidate.node),
         );
         if order.len() < usize::from(t.max_attempts) {
             let repeat: Vec<_> = order
                 .iter()
                 .copied()
-                .filter(|i| self.candidates[*i].family != Family::Unknown)
+                .filter(|&i| self.candidates[i].family != Family::Unknown)
                 .collect();
             order.extend(repeat);
         }
-        log::debug!(
-            "smart select node={} family={} target={} network={:?} score={:.4}",
-            candidate.outbound.tag(),
-            candidate.family.name(),
-            plain,
-            meta.network,
-            scored
-                .iter()
-                .find(|(i, _)| *i == chosen)
-                .map_or(0.0, |(_, s)| *s)
-        );
+        if log::log_enabled!(log::Level::Debug) {
+            log::debug!(
+                "smart select node={} family={} target={} network={:?} score={:.4}",
+                candidate.outbound.tag(),
+                candidate.family.name(),
+                plain,
+                meta.network,
+                scored
+                    .iter()
+                    .find(|&&(i, _, _)| i == chosen)
+                    .map_or(0.0, |&(_, s, _)| s)
+            );
+        }
         Some(Arc::new(Plan {
             smart: self.clone(),
             order,
-            target,
-            site,
+            target: target.to_owned(),
+            site: site.map(str::to_owned),
             udp,
             epoch,
             client,
             winner: Mutex::new(None),
         }))
     }
+
+    fn forward_control(&self, f: impl Fn(&dyn SessionControl)) {
+        // 仅转发给 Smart 私有构造的地址族变体；Unknown 共享主出站列表，已由外层直接通知。
+        for c in &self.candidates {
+            if c.family != Family::Unknown {
+                if let Some(ctrl) = c.outbound.session_control() {
+                    f(&*ctrl);
+                }
+            }
+        }
+    }
 }
 impl SessionControl for Smart {
-    fn on_network_changed(&self) {
-        let mut s = self.state.lock().unwrap();
-        let epoch = s.epoch.wrapping_add(1);
-        // 学习状态清空，但密钥与存储位置保留。标记为脏：下一次保存写出空快照覆盖磁盘上的旧证据，
-        // 否则在新网络积累到证据之前重启，会把已失效网络的路径经验读回来。
-        let store = s.store.take();
-        *s = State {
-            epoch,
-            salt: s.salt,
-            loaded: true,
-            store,
-            tuning: s.tuning,
-            dirty: true,
-            ..State::default()
-        };
+    fn on_config_replaced(&self) {
+        self.forward_control(|c| c.on_config_replaced());
     }
-    fn on_sleep(&self) {}
+    fn on_network_changed(&self) {
+        {
+            let mut s = self.state.lock().unwrap();
+            let epoch = s.epoch.wrapping_add(1);
+            // 学习状态清空，但密钥与存储位置保留。标记为脏：下一次保存写出空快照覆盖磁盘上的旧证据，
+            // 否则在新网络积累到证据之前重启，会把已失效网络的路径经验读回来。
+            let store = s.store.take();
+            let hmac_cache = s.hmac_cache.take();
+            *s = State {
+                epoch,
+                salt: s.salt,
+                hmac_cache,
+                loaded: true,
+                store,
+                tuning: s.tuning,
+                dirty: true,
+                ..State::default()
+            };
+        }
+        self.forward_control(|c| c.on_network_changed());
+    }
+    fn on_sleep(&self) {
+        self.forward_control(|c| c.on_sleep());
+    }
     /// 唤醒不等于换网：iOS 会在亮屏使用中每十几秒让扩展休眠 / 唤醒一次。若在此清空学习状态
     /// 并递增 epoch，Smart 永远积累不到证据，在途 Plan 也会全部报「network context changed」。
     /// 真正的网络切换由平台的路径监测经 `on_network_changed` 通知；旧证据靠时间衰减淘汰。
-    fn on_wake(&self) {}
+    fn on_wake(&self) {
+        self.forward_control(|c| c.on_wake());
+    }
 }
 struct Plan {
     smart: Arc<Smart>,
@@ -604,7 +794,6 @@ struct Trace {
     state: Arc<Mutex<State>>,
     path: PathKey,
     epoch: u64,
-    endpoint: Arc<Mutex<Option<SocketAddr>>>,
     carrier_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 tokio::task_local! { static TRACE: Trace; }
@@ -622,7 +811,7 @@ impl Dialer for FamilyDialer {
             .into_iter()
             .filter(|a| a.is_ipv6() == (self.family == Family::V6))
             .collect();
-        // 排序与挑选在同一次加锁里完成，每个地址只查一次记录（原来每次比较、每个候选各加锁并克隆路径键）
+        // 排序与挑选在同一次加锁里完成，每个地址只查一次记录（借用查找零克隆）
         let addr = match &trace {
             None => addrs.first().copied(),
             Some(t) => {
@@ -631,7 +820,9 @@ impl Dialer for FamilyDialer {
                 let mut ranked: Vec<_> = addrs
                     .iter()
                     .map(|addr| {
-                        let record = state.endpoints.get(&(t.path.clone(), *addr));
+                        let record = state
+                            .endpoints
+                            .get(&EndpointRef(&t.path.0, t.path.1, *addr) as &dyn EndpointLookup);
                         (
                             record.and_then(|e| e.last_failure),
                             record.is_none_or(|e| e.eligible(now)),
@@ -664,54 +855,58 @@ impl Dialer for FamilyDialer {
                     ))
                 });
         if let Some(t) = trace {
-            *t.endpoint.lock().unwrap() = Some(addr);
             t.carrier_ready
                 .store(result.is_ok(), std::sync::atomic::Ordering::Relaxed);
             let mut state = t.state.lock().unwrap();
             let tn = state.tuning;
             if state.epoch == t.epoch {
-                if state.endpoints.len() >= MAX_RECORDS {
-                    state.endpoints.retain(|_, v| {
-                        v.last_failure
-                            .is_some_and(|at| at.elapsed() < Duration::from_secs(600))
-                    });
+                let now = Instant::now();
+                if result.is_err() {
                     if state.endpoints.len() >= MAX_RECORDS {
-                        state.endpoints.clear();
+                        state.endpoints.retain(|_, v| {
+                            v.last_failure
+                                .is_some_and(|at| at.elapsed() < Duration::from_secs(600))
+                        });
+                        if state.endpoints.len() >= MAX_RECORDS {
+                            state.endpoints.clear();
+                        }
                     }
-                }
-                state
+                    state
+                        .endpoints
+                        .entry(EndpointKey(t.path.clone(), addr))
+                        .or_default()
+                        .record(false, None, now, &tn);
+                } else if let Some(ep) = state
                     .endpoints
-                    .entry((t.path.clone(), addr))
-                    .or_default()
-                    .record(
-                        result.is_ok(),
-                        result
-                            .is_ok()
-                            .then(|| start.elapsed().as_secs_f64() * 1000.0),
-                        Instant::now(),
-                        &tn,
-                    );
+                    .get_mut(&EndpointRef(&t.path.0, t.path.1, addr) as &dyn EndpointLookup)
+                {
+                    // 只维护出现过失败的端点记录，避免健康端点占满表触发清空
+                    ep.record(true, Some(start.elapsed().as_secs_f64() * 1000.0), now, &tn);
+                }
                 // 单地址失败只作用于 Endpoint，成功可以作为路径级承载证据。
                 state.dirty = true;
                 if result.is_ok() {
                     state.paths.entry(t.path).or_default().record(
                         true,
                         Some(start.elapsed().as_secs_f64() * 1000.0),
-                        Instant::now(),
+                        now,
                         &tn,
                     );
                 } else if addrs.iter().all(|a| {
-                    state.endpoints.get(&(t.path.clone(), *a)).is_some_and(|e| {
-                        e.last_failure.is_some_and(|at| {
-                            at.elapsed() < Duration::from_secs(tn.failure_window_secs)
+                    state
+                        .endpoints
+                        .get(&EndpointRef(&t.path.0, t.path.1, *a) as &dyn EndpointLookup)
+                        .is_some_and(|e| {
+                            e.last_failure.is_some_and(|at| {
+                                at.elapsed() < Duration::from_secs(tn.failure_window_secs)
+                            })
                         })
-                    })
                 }) {
                     state
                         .paths
                         .entry(t.path)
                         .or_default()
-                        .record(false, None, Instant::now(), &tn);
+                        .record(false, None, now, &tn);
                 }
             }
         }
@@ -746,6 +941,7 @@ fn target_event(
     if state.epoch != epoch {
         return;
     }
+    let now = Instant::now();
     if state.targets.len() >= MAX_RECORDS && !state.targets.contains_key(&key) {
         if let Some(old) = state
             .targets
@@ -758,21 +954,21 @@ fn target_event(
     }
     state.dirty = true;
     let tn = state.tuning;
-    if let Some(site) = site {
-        let site_key = TargetKey(site, key.1, key.2.clone());
+    let site_key = site.map(|s| TargetKey(s, key.1, key.2.clone()));
+    state
+        .targets
+        .entry(key)
+        .or_default()
+        .record(success, delay, now, &tn);
+    if let Some(site_key) = site_key {
         if state.targets.len() < MAX_RECORDS || state.targets.contains_key(&site_key) {
             state
                 .targets
                 .entry(site_key)
                 .or_default()
-                .record(success, delay, Instant::now(), &tn);
+                .record(success, delay, now, &tn);
         }
     }
-    state
-        .targets
-        .entry(key)
-        .or_default()
-        .record(success, delay, Instant::now(), &tn);
 }
 #[async_trait]
 impl Outbound for Plan {
@@ -805,7 +1001,7 @@ impl Outbound for Plan {
             while cursor<self.order.len() && attempts<tn.max_attempts {
                 let a=self.order[cursor]; cursor+=1; attempts+=1;
                 let first=self.attempt(a,target); tokio::pin!(first);
-                let second=self.order.get(cursor).copied().filter(|b| self.smart.candidates[*b].node==self.smart.candidates[a].node && self.smart.candidates[*b].family!=Family::Unknown && attempts<tn.max_attempts);
+                let second=self.order.get(cursor).copied().filter(|b| *b!=a && self.smart.candidates[*b].node==self.smart.candidates[a].node && self.smart.candidates[*b].family!=Family::Unknown && attempts<tn.max_attempts);
                 if let Some(b)=second {
                     let early=tokio::select! {result=&mut first=>Some(result), _=tokio::time::sleep(Duration::from_millis(tn.fallback_delay_ms))=>None};
                     if let Some(result)=early {match result {Ok(stream)=>return Ok(stream),Err(e)=>last=e}}
@@ -818,8 +1014,6 @@ impl Outbound for Plan {
                         match result {Ok(stream)=>return Ok(stream),Err(e)=>last=e}
                     }
                 } else {match first.await {Ok(stream)=>return Ok(stream),Err(e)=>last=e}}
-                // 未适配协议的内部尝试不可观测，不在外面再叠加重试。
-                if self.smart.candidates[a].family==Family::Unknown {break;}
             }
             Err(last)
         }).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Smart total connection budget exhausted"))?
@@ -979,7 +1173,7 @@ pub fn build(
         proxy_resolver: ctx.proxy_resolver.clone(),
         direct_resolver: ctx.direct_resolver.clone(),
         direct_dialer: Arc::new(crate::DirectDialer::new(ctx.direct_resolver.clone())),
-        data_dir: None,
+        data_dir,
         mieru_sessions: ctx.mieru_sessions,
     };
     let mut candidates = Vec::new();
@@ -1116,7 +1310,6 @@ impl Plan {
             state: self.smart.state.clone(),
             path: path.clone(),
             epoch: self.epoch,
-            endpoint: Arc::new(Mutex::new(None)),
             carrier_ready: ready.clone(),
         };
         let result = TRACE.scope(trace, c.outbound.connect_tcp(target)).await;
@@ -1131,7 +1324,10 @@ impl Plan {
                 if state.epoch == self.epoch {
                     // 回退成功不改写租约（OrynCore#52）：失败已记入证据，租约路径在
                     // failure-window 内被旁路；是否迁移交给评分与确认门。
-                    if let Some(lease) = state.leases.get_mut(&(self.client, self.target.clone())) {
+                    if let Some(lease) = state
+                        .leases
+                        .get_mut(&LeaseRef(self.client, &self.target, false) as &dyn LeaseLookup)
+                    {
                         if lease.path == path {
                             lease.used = Instant::now();
                         }
@@ -1154,7 +1350,9 @@ impl Plan {
                 }))
             }
             Err(e) => {
-                if ready.load(std::sync::atomic::Ordering::Relaxed)
+                // Unknown 协议不经过 FamilyDialer，其连接失败同样记为可归因目标失败以驱动学习与租约旁路
+                if (ready.load(std::sync::atomic::Ordering::Relaxed)
+                    || c.family == Family::Unknown)
                     && !matches!(
                         e.kind(),
                         io::ErrorKind::Unsupported
@@ -1181,23 +1379,32 @@ impl Smart {
     pub fn explain(&self, target: &TargetAddr, network: Network) -> serde_json::Value {
         let target = self.target_key(target);
         let now = Instant::now();
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        let hmac = s.hmac_key();
+        let hashed_buf = digest_buf(&hmac, &target);
+        let hashed = std::str::from_utf8(&hashed_buf).unwrap();
         let labels = self.labels(&s, now);
-        let hashed = digest(&s.salt, &target);
         let udp = network == Network::Udp;
         let paths = self
             .candidates
             .iter()
             .filter(|c| if udp { !c.tcp_only } else { !c.udp_only })
             .map(|c| {
-                let key = PathKey(c.node.clone(), c.family);
-                let p = s.paths.get(&key);
-                let t = s.targets.get(&TargetKey(hashed.clone(), udp, key.clone()));
+                let path_ref = PathRef(&c.node, c.family);
+                let p = s.paths.get(&path_ref as &dyn PathLookup);
+                let t = s
+                    .targets
+                    .get(&TargetRef(hashed, udp, &c.node, c.family) as &dyn TargetLookup);
                 let (success, failure) = t.map_or((0.0, 0.0), |t| t.values(now, &s.tuning));
                 let carrier = p.map_or(0.9, |p| p.evidence.reliability(now, &s.tuning));
-                let response = t.map_or(0.9, |t| t.reliability(now, &s.tuning));
-                let (delay, source) =
-                    delay_of(t, p.map(|p| &p.evidence), s.probes.get(&key));
+                let response = t.map_or(0.9, |_| {
+                    Evidence::reliability_from(success, failure, 0.9, &s.tuning)
+                });
+                let (delay, source) = delay_of(
+                    t,
+                    p.map(|p| &p.evidence),
+                    s.probes.get(&path_ref as &dyn PathLookup),
+                );
                 let jitter = p.map_or(0.0, |p| p.evidence.jitter);
                 let r = response * if c.family == Family::Unknown { 1.0 } else { carrier };
                 let q = quality(r, delay, jitter);
@@ -1222,9 +1429,9 @@ impl Smart {
                     } else {
                         "closed"
                     }),
-                    "endpoints": s.endpoints.iter().filter(|((path, _), _)| path == &key).take(16)
-                        .map(|((_, addr), e)| serde_json::json!({
-                            "address": addr.to_string(),
+                    "endpoints": s.endpoints.iter().filter(|(ep, _)| ep.0.0 == c.node && ep.0.1 == c.family).take(16)
+                        .map(|(ep, e)| serde_json::json!({
+                            "address": ep.1.to_string(),
                             "eligible": e.eligible(now),
                             "recent_failures": e.failures,
                         }))
@@ -1252,7 +1459,7 @@ impl Smart {
         for c in &self.candidates {
             let attempts = s
                 .usage
-                .get(&PathKey(c.node.clone(), c.family))
+                .get(&PathRef(&c.node, c.family) as &dyn PathLookup)
                 .map_or(0.0, |e| {
                     let (a, b) = e.values(now, &s.tuning);
                     a + b
@@ -1310,13 +1517,23 @@ impl Smart {
 const RETENTION_SECS: u64 = 7 * 24 * 3600;
 const MAX_PERSISTED_TARGETS: usize = 4096;
 
+/// 栈上生成 24 字节十六进制 HMAC-SHA256 截断摘要，零堆分配。
+fn digest_buf(key: &ring::hmac::Key, text: &str) -> [u8; 24] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let tag = ring::hmac::sign(key, text.as_bytes());
+    let mut out = [0u8; 24];
+    for (i, &b) in tag.as_ref()[..12].iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
 /// 目标键的带密钥摘要：磁盘上只有它，不出现明文域名（仅防随手翻看，不防拿到整个文件的字典攻击）。
 fn digest(salt: &[u8; 16], text: &str) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, salt);
-    ring::hmac::sign(&key, text.as_bytes()).as_ref()[..12]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let buf = digest_buf(&key, text);
+    std::str::from_utf8(&buf).unwrap().to_owned()
 }
 fn family_of(name: &str) -> Option<Family> {
     match name {
@@ -1327,9 +1544,7 @@ fn family_of(name: &str) -> Option<Family> {
     }
 }
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    crate::group::now_secs()
 }
 fn snapshot(e: &Evidence, now: Instant, t: &SmartTuning) -> serde_json::Value {
     let (s, f) = e.values(now, t);
@@ -1355,10 +1570,7 @@ fn restore(v: &serde_json::Value, gap: f64, now: Instant, t: &SmartTuning) -> Op
     })
 }
 fn load(state: &mut State, path: &std::path::Path) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    // 顺手清理同目录里长期不用的旧快照（成员变化会换文件名）。
+    // 即使新成员集合尚无快照文件，也清理同目录里长期不用的旧快照（成员变化会换文件名）。
     if let Some(dir) = path.parent() {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let old = entry
@@ -1372,6 +1584,9 @@ fn load(state: &mut State, path: &std::path::Path) {
             }
         }
     }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
     if meta.len() > 8 << 20 {
         return;
     }
@@ -2156,9 +2371,10 @@ mod tests {
         let target = target();
         assert_eq!(smart.pick(&meta(&target)).unwrap().tag(), "a");
         let lease = |smart: &Smart| {
-            smart.state.lock().unwrap().leases[&(
+            smart.state.lock().unwrap().leases[&LeaseKey(
                 IpAddr::from([0, 0, 0, 0]),
                 digest(&[0; 16], "api.example.com"),
+                false,
             )]
                 .path
                 .0
@@ -2360,7 +2576,6 @@ mod integration {
                 state: state.clone(),
                 path: path.clone(),
                 epoch: 0,
-                endpoint: Arc::new(Mutex::new(None)),
                 carrier_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             TRACE.scope(trace, dialer.dial_tcp(&target))
@@ -2369,7 +2584,7 @@ mod integration {
         {
             let s = state.lock().unwrap();
             let bad: SocketAddr = format!("127.0.0.2:{port}").parse().unwrap();
-            assert_eq!(s.endpoints[&(path.clone(), bad)].failures, 1);
+            assert_eq!(s.endpoints[&EndpointKey(path.clone(), bad)].failures, 1);
             assert!(
                 !s.paths.contains_key(&path),
                 "one bad address must not mark the whole path"
@@ -2831,6 +3046,8 @@ impl Smart {
             );
             if let Some(p) = state.paths.get_mut(&path) {
                 p.failures = 0;
+                p.last_failure = None;
+                p.cooldown = 0;
                 p.open_until = None;
                 p.recovering = false;
             }
@@ -2841,7 +3058,8 @@ fn udp_capable(kind: &oryn_config::OutboundKind) -> bool {
     use oryn_config::OutboundKind::*;
     match kind {
         Direct | Sudoku(_) | ShadowQuic(_) => true,
-        Reject | Http { .. } | Group(_) => false,
+        Reject | Http { .. } => false,
+        Group(g) => !g.disable_udp,
         Socks5 { udp, .. } | Shadowsocks { udp, .. } => *udp,
         Trojan { stream, .. } | Vless { stream, .. } | Vmess { stream, .. } => stream.udp,
         AnyTls(s) => s.udp,

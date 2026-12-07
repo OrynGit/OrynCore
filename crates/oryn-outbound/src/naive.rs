@@ -7,23 +7,27 @@
 //! 同一出站的 Flow 共享有界的 h2 连接池（与 gRPC / `network: h2` 相同）。SETTINGS 的首部表大小与首部列表上限按 Chrome 取值，
 //! 窗口仍用有界的值（Chrome 的 6 / 15 MiB 窗口超出 Extension 的内存预算），h2 crate 也不能调整伪首部顺序：
 //! 这两点使它的 HTTP/2 指纹与 Chrome 不完全一致，见 docs/protocols/naive.md。
+use std::cell::RefCell;
+#[cfg(feature = "hysteria2")]
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use async_trait::async_trait;
 use base64::Engine;
+#[cfg(feature = "hysteria2")]
 use bytes::{Buf, Bytes};
 use oryn_config::{NaiveSpec, TargetAddr};
-use ring::rand::{SecureRandom, SystemRandom};
+use rand::rngs::SmallRng;
+use rand::{RngCore, SeedableRng};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(feature = "hysteria2")]
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 #[cfg(feature = "hysteria2")]
-use oryn_quic::{Congestion, QuicClient, QuicParams};
+use oryn_quic::{Congestion, QuicClient, QuicParams, MAX_BIDI};
 
 use crate::{wrap_tls, BoxStream, Dialer, Outbound, PacketConn};
 
@@ -32,9 +36,11 @@ const PADDING_FRAMES: u8 = 8;
 const MAX_FRAME: usize = 65535;
 
 fn random_bytes<const N: usize>() -> [u8; N] {
+    thread_local! {
+        static RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+    }
     let mut out = [0u8; N];
-    // 填充只用来扰乱长度，系统随机源失败时退回全零不影响正确性
-    let _ = SystemRandom::new().fill(&mut out);
+    RNG.with(|rng| rng.borrow_mut().fill_bytes(&mut out));
     out
 }
 
@@ -56,12 +62,16 @@ fn padding_header() -> String {
 pub(crate) struct NaiveOutbound {
     name: String,
     spec: NaiveSpec,
+    auth_header: Option<String>,
     dialer: Arc<dyn Dialer>,
+    #[cfg(feature = "hysteria2")]
     resolver: Arc<dyn crate::Resolver>,
     #[cfg(feature = "hysteria2")]
     quic: Option<Arc<QuicClient>>,
     #[cfg(feature = "hysteria2")]
     h3: AsyncMutex<Option<H3Client>>,
+    #[cfg(feature = "hysteria2")]
+    streams: crate::slots::Slots,
     pool: oryn_transport::GrpcPool,
 }
 
@@ -73,34 +83,35 @@ impl NaiveOutbound {
         resolver: Arc<dyn crate::Resolver>,
         datagrams: Arc<dyn oryn_udp::DatagramFactory>,
     ) -> Arc<Self> {
+        let auth_header = (!spec.username.is_empty() || !spec.password.is_empty()).then(|| {
+            let token = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", spec.username, spec.password));
+            format!("Basic {token}")
+        });
         #[cfg(feature = "hysteria2")]
         let quic = spec.quic.then(|| {
-            QuicClient::new(QuicParams {
-                datagrams,
-                alpn: vec![b"h3".to_vec()],
-                skip_verify: spec.tls.skip_cert_verify,
-                fingerprint: spec.tls.fingerprint,
-                disable_sni: false,
-                congestion: Congestion::Bbr,
-                brutal_rate: None,
-                obfs: None,
-                hop: None,
-                rendezvous: None,
-                zero_rtt: false,
-                keep_alive: None,
-            })
+            let mut params = QuicParams::new(datagrams);
+            params.alpn = vec![b"h3".to_vec()];
+            params.skip_verify = spec.tls.skip_cert_verify;
+            params.fingerprint = spec.tls.fingerprint;
+            params.congestion = Congestion::Bbr;
+            QuicClient::new(params)
         });
         #[cfg(not(feature = "hysteria2"))]
-        let _ = datagrams;
+        let _ = (resolver, datagrams);
         Arc::new(Self {
             name,
             spec,
+            auth_header,
             dialer,
+            #[cfg(feature = "hysteria2")]
             resolver,
             #[cfg(feature = "hysteria2")]
             quic,
             #[cfg(feature = "hysteria2")]
             h3: AsyncMutex::new(None),
+            #[cfg(feature = "hysteria2")]
+            streams: crate::slots::Slots::default(),
             pool: oryn_transport::GrpcPool::chrome(),
         })
     }
@@ -111,14 +122,24 @@ impl NaiveOutbound {
         authority: &str,
         headers: &[(String, String)],
     ) -> io::Result<BoxStream> {
-        let (peer, port, server_name) = self.proxy_peer().await?;
+        let slot = self
+            .streams
+            .acquire(MAX_BIDI)
+            .ok_or_else(|| io::Error::other("naive HTTP/3 stream limit reached"))?;
         let quic = self.quic.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "naive HTTP/3 is not compiled in",
             )
         })?;
-        let conn = quic.connection(peer, &server_name, port).await?;
+        let conn = crate::quic_connection(
+            quic,
+            self.resolver.as_ref(),
+            &self.spec.server,
+            self.spec.tls.sni.as_deref(),
+            "cannot resolve naive server",
+        )
+        .await?;
         let mut send = {
             let mut cached = self.h3.lock().await;
             if cached
@@ -127,14 +148,18 @@ impl NaiveOutbound {
             {
                 cached.as_ref().expect("checked above").send.clone()
             } else {
+                // 初始化 h3 客户端期间被超时取消会残留半套控制流，必须关闭底层 QUIC 连接避免后续触发 H3_STREAM_CREATION_ERROR
+                let mut guard = crate::QuicAuthGuard::new(conn.clone(), 0, b"h3 init incomplete");
                 let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
                     .await
                     .map_err(io::Error::other)?;
                 tokio::spawn(async move {
                     let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
                 });
+                guard.disarm();
                 *cached = Some(H3Client {
                     id: conn.stable_id(),
+                    conn: conn.clone(),
                     send: send.clone(),
                 });
                 send
@@ -170,40 +195,19 @@ impl NaiveOutbound {
         }
         let (send, recv) = stream.split();
         Ok(crate::slots::HeldStream::boxed(
-            Box::new(H3Stream::new(send, recv)),
-            (quic.clone(), keep_send),
+            H3Stream::new(send, recv),
+            (slot, quic.clone(), keep_send),
         ))
-    }
-
-    #[cfg(feature = "hysteria2")]
-    async fn proxy_peer(&self) -> io::Result<(IpAddr, u16, String)> {
-        let port = self.spec.server.port();
-        let server_name = self
-            .spec
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| match &self.spec.server {
-                TargetAddr::Domain(host, _) => host.clone(),
-                TargetAddr::Ip(addr) => addr.ip().to_string(),
-            });
-        let peer = match &self.spec.server {
-            TargetAddr::Ip(addr) => addr.ip(),
-            TargetAddr::Domain(host, _) => *self
-                .resolver
-                .resolve(host)
-                .await?
-                .first()
-                .ok_or_else(|| io::Error::other("cannot resolve naive server"))?,
-        };
-        Ok((peer, port, server_name))
     }
 
     #[cfg(feature = "hysteria2")]
     async fn invalidate_h3(&self, id: usize) {
         let mut cached = self.h3.lock().await;
         if cached.as_ref().is_some_and(|client| client.id == id) {
-            cached.take();
+            // 必须同时关闭底层 QUIC 连接：RFC 9114 不允许在同一连接上第二次 h3::client::new
+            if let Some(old) = cached.take() {
+                old.conn.close(0u32.into(), b"h3 reset");
+            }
         }
     }
 }
@@ -216,16 +220,24 @@ impl Outbound for NaiveOutbound {
     fn kind(&self) -> &'static str {
         "naive"
     }
+    fn session_control(&self) -> Option<Arc<dyn crate::SessionControl>> {
+        #[cfg(feature = "hysteria2")]
+        {
+            self.quic
+                .as_ref()
+                .map(|q| Arc::new(crate::QuicControl(q.clone())) as Arc<dyn crate::SessionControl>)
+        }
+        #[cfg(not(feature = "hysteria2"))]
+        None
+    }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
         let authority = match target {
             TargetAddr::Domain(host, port) => format!("{host}:{port}"),
             TargetAddr::Ip(addr) => addr.to_string(),
         };
         let mut headers = Vec::with_capacity(self.spec.headers.len() + 2);
-        if !self.spec.username.is_empty() || !self.spec.password.is_empty() {
-            let token = base64::engine::general_purpose::STANDARD
-                .encode(format!("{}:{}", self.spec.username, self.spec.password));
-            headers.push(("proxy-authorization".to_string(), format!("Basic {token}")));
+        if let Some(auth) = &self.auth_header {
+            headers.push(("proxy-authorization".to_string(), auth.clone()));
         }
         headers.push(("padding".to_string(), padding_header()));
         headers.extend(self.spec.headers.iter().cloned());
@@ -277,6 +289,7 @@ type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 #[cfg(feature = "hysteria2")]
 struct H3Client {
     id: usize,
+    conn: quinn::Connection,
     send: H3Sender,
 }
 
@@ -467,7 +480,7 @@ impl AsyncWrite for H3Writer {
             let data = Bytes::copy_from_slice(&buf[..buf.len().min(16 * 1024)]);
             let len = data.len();
             let commands = this.commands.clone();
-            this.pending_write = Some(Box::pin(async move {
+            let fut = this.pending_write.insert(Box::pin(async move {
                 let (ack_tx, ack_rx) = oneshot::channel();
                 commands
                     .send(H3Command::Data(data, ack_tx))
@@ -480,6 +493,14 @@ impl AsyncWrite for H3Writer {
                 })??;
                 Ok(len)
             }));
+            // 立即推进一次，把命令推进发送队列，避免小请求在无 flush 时卡死等待下次写入
+            if let Poll::Ready(result) = fut.as_mut().poll(cx) {
+                this.pending_write = None;
+                if let Err(err) = result {
+                    this.failed = true;
+                    return Poll::Ready(Err(err));
+                }
+            }
             // 一旦保存当前缓冲，就报告已接受。Pending 只等待此前已接受的数据，
             // 不能在取消后把旧缓冲的长度当作下一次写入的结果。
             Poll::Ready(Ok(len))
@@ -609,7 +630,12 @@ impl<S: AsyncWrite + Unpin> Padded<S> {
             }
             self.out_pos += n;
         }
-        self.out.clear();
+        if self.written_frames >= PADDING_FRAMES {
+            // 前 8 个填充帧结束后进入直通模式，立即释放可能达 64 KiB 的临时写缓冲
+            self.out = Vec::new();
+        } else {
+            self.out.clear();
+        }
         self.out_pos = 0;
         Poll::Ready(Ok(()))
     }

@@ -127,8 +127,15 @@ impl UtunRuntime {
                         wrote += 1;
                     }
                     Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
-                    // 内核发送缓冲满：丢弃这个包（TCP 会重传），不让一次拥塞终止整个隧道
-                    Ok(Err(e)) if oryn_netstack::utun::is_buffer_full(&e) => {
+                    // 内核发送缓冲满或单包瞬时错误（非描述符失效）：丢弃该包，不终止整个隧道
+                    Ok(Err(e))
+                        if oryn_netstack::utun::is_buffer_full(&e)
+                            || e.raw_os_error()
+                                .is_some_and(|c| !crate::utun_threads::fatal_errno(c)) =>
+                    {
+                        if let Some(code) = e.raw_os_error().filter(|&c| c != libc::ENOBUFS) {
+                            crate::utun_threads::note_error(code);
+                        }
                         let packet = self.pending.pop_front().unwrap().1;
                         self.pending_bytes -= packet.len();
                         stack.recycle_output_packet(packet);
@@ -236,5 +243,11 @@ impl UtunRuntime {
         }
         stack.recycle_output_batch(packets);
         Ok(())
+    }
+}
+
+impl Drop for UtunRuntime {
+    fn drop(&mut self) {
+        crate::perf::UTUN_FD.store(-1, std::sync::atomic::Ordering::Relaxed);
     }
 }

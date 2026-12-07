@@ -397,11 +397,18 @@ impl Pool {
         }
         match entry.as_ref().unwrap() {
             Connection::H2 { sender, .. } => {
+                let check = sender.clone();
                 let sender = sender.clone();
                 drop(entry);
                 let result = request_h2(sender, endpoint, body, tx, ready).await;
-                if result.is_err() {
-                    *slot.lock().await = None;
+                // 仅当连接本身已不可用（非单条流瞬时错且未被新连接替换）时清理槽位，避免误杀健康并发流。
+                if result.is_err() && check.ready().await.is_err() {
+                    let mut guard = slot.lock().await;
+                    if let Some(Connection::H2 { sender: cur, .. }) = guard.as_ref() {
+                        if cur.clone().ready().await.is_err() {
+                            *guard = None;
+                        }
+                    }
                 }
                 result
             }
@@ -428,34 +435,24 @@ struct MekyaIo {
     _worker: AbortTask,
 }
 impl crate::kcp::PacketIo for MekyaIo {
-    fn send<'a>(
-        &'a self,
-        packet: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            if packet.is_empty() || packet.len() > MAX_PACKET {
-                return Err(invalid("Mekya packet length invalid"));
-            }
-            self.tx
-                .send(packet.to_vec())
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Mekya writer closed"))
-        })
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        if packet.is_empty() || packet.len() > MAX_PACKET {
+            return Err(invalid("Mekya packet length invalid"));
+        }
+        self.tx
+            .send(packet.to_vec())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Mekya writer closed"))
     }
-    fn recv<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(async move {
-            let packet = self.rx.recv().await.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "Mekya reader closed")
-            })?;
-            if packet.len() > buf.len() {
-                return Err(invalid("Mekya packet exceeds mKCP MTU"));
-            }
-            buf[..packet.len()].copy_from_slice(&packet);
-            Ok(packet.len())
-        })
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let packet = self.rx.recv().await.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Mekya reader closed")
+        })?;
+        if packet.len() > buf.len() {
+            return Err(invalid("Mekya packet exceeds mKCP MTU"));
+        }
+        buf[..packet.len()].copy_from_slice(&packet);
+        Ok(packet.len())
     }
 }
 async fn collect_batch(

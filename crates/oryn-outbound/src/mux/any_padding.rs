@@ -3,7 +3,13 @@
 //! Copyright (C) 2025 anytls <github.com/anytls>
 //! SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
-use ring::rand::{SecureRandom, SystemRandom};
+use rand::{rngs::SmallRng, RngCore, SeedableRng};
+use std::cell::RefCell;
+
+thread_local! {
+    static ANY_PAD_RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+}
+
 pub(super) const DEFAULT:&str="stop=8\n0=30-30\n1=100-400\n2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n3=9-9,500-1000\n4=500-1000\n5=500-1000\n6=500-1000\n7=500-1000";
 pub(super) struct Scheme {
     stop: usize,
@@ -22,6 +28,7 @@ impl Scheme {
         let mut stop = None;
         let mut sizes = HashMap::new();
         for line in raw.split('\n') {
+            let line = line.trim_end_matches('\r');
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
@@ -61,15 +68,15 @@ impl Scheme {
     pub(super) fn stopped(&self, index: usize) -> bool {
         index >= self.stop
     }
-    pub(super) fn encode(&self, index: usize, wire: Vec<u8>) -> io::Result<Vec<Vec<u8>>> {
+    pub(super) fn encode(&self, index: usize, wire: &[u8]) -> Vec<Vec<u8>> {
         if index >= self.stop {
-            return Ok(vec![wire]);
+            return vec![wire.to_vec()];
         }
         let Some(sizes) = self.sizes.get(&index) else {
-            return Ok(vec![wire]);
+            return vec![wire.to_vec()];
         };
-        let mut out = Vec::new();
-        let mut wire = wire.as_slice();
+        let mut out = Vec::with_capacity(sizes.len() + 1);
+        let mut wire = wire;
         for size in sizes {
             let Some((min, max)) = size else {
                 if wire.is_empty() {
@@ -77,23 +84,25 @@ impl Scheme {
                 }
                 continue;
             };
-            let mut random = [0; 2];
-            SystemRandom::new()
-                .fill(&mut random)
-                .map_err(|_| err("random source failed"))?;
             // 与 sing-anytls `GenerateRecordPayloadSizes` 一致：rand.Int(max-min) + min，即 [min, max)；
             // 写入序号同样从 1 起（pktCounter.Add(1)），方案里的 0 号条目参考实现也不会用到
             let n = if max == min {
                 *min
             } else {
-                min + (u16::from_be_bytes(random) as usize % (max - min))
+                min + (ANY_PAD_RNG.with(|r| r.borrow_mut().next_u32()) as usize % (max - min))
             };
             let used = wire.len().min(n);
-            let mut record = wire[..used].to_vec();
-            wire = &wire[used..];
             let pad = n - used;
-            if pad >= 7 || used == 0 {
-                let payload = if used == 0 { n } else { pad - 7 };
+            let payload_len = if pad >= 7 || used == 0 {
+                Some(if used == 0 { n } else { pad - 7 })
+            } else {
+                None
+            };
+            let cap = used + payload_len.map_or(0, |p| 7 + p);
+            let mut record = Vec::with_capacity(cap);
+            record.extend_from_slice(&wire[..used]);
+            wire = &wire[used..];
+            if let Some(payload) = payload_len {
                 record.push(0);
                 record.extend([0; 4]);
                 record.extend((payload as u16).to_be_bytes());
@@ -104,7 +113,7 @@ impl Scheme {
         if !wire.is_empty() {
             out.push(wire.to_vec());
         }
-        Ok(out)
+        out
     }
 }
 
@@ -118,17 +127,17 @@ mod tests {
             assert!(Scheme::parse(raw.as_bytes()).is_none(), "{raw:?}");
         }
         assert!(Scheme::parse(&[b'a'; 4097]).is_none());
-        // 与 sing-anytls 一致的宽容：交换 min / max、忽略坏区间和没有 = 的行、不认识的键
-        let s = Scheme::parse(b"stop=65\n\nnoise\nx=1\n1=4-2,bad,0-5,3-3\n2=1-99999").unwrap();
+        // 与 sing-anytls 一致的宽容：交换 min / max、忽略坏区间和没有 = 的行、不认识的键、兼容 CRLF
+        let s = Scheme::parse(b"stop=65\r\n\nnoise\nx=1\n1=4-2,bad,0-5,3-3\r\n2=1-99999").unwrap();
         assert_eq!(s.stop, 64);
         assert_eq!(s.sizes[&1], vec![Some((2, 4)), Some((3, 3))]);
         assert_eq!(s.sizes[&2], vec![Some((1, 4096))]);
         let s = Scheme::parse(b"stop=2\n1=20-20,c,30-30").unwrap();
         let wire = vec![2, 0, 0, 0, 1, 0, 3, 1, 2, 3];
-        let records = s.encode(1, wire.clone()).unwrap();
+        let records = s.encode(1, &wire);
         assert_eq!(records.len(), 1);
         assert_eq!(&records[0][..wire.len()], wire);
         assert_eq!(records[0].len(), 20);
-        assert_eq!(s.encode(2, wire.clone()).unwrap(), vec![wire]);
+        assert_eq!(s.encode(2, &wire), vec![wire]);
     }
 }

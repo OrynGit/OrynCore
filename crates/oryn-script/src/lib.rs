@@ -10,19 +10,19 @@ use std::{
 };
 
 mod bytecode;
-pub use bytecode::{set_cache_dir as set_bytecode_cache_dir, COMPILE_HEAP_LIMIT};
+pub use bytecode::set_cache_dir as set_bytecode_cache_dir;
 
 /// 纯解析校验堆上限（超出时编译成字节码缓存，执行时只加载字节码以降低运行时内存）。
-pub const PARSE_HEAP_LIMIT: usize = 8 * 1024 * 1024;
+const PARSE_HEAP_LIMIT: usize = 8 * 1024 * 1024;
 /// 默认脚本执行堆上限（16 MiB；桌面档可由调用方放大）。
 pub const HEAP_LIMIT: usize = 16 * 1024 * 1024;
 /// 脚本源码上限（4 MiB）。
-pub const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 /// 默认正文与 `$httpClient` 响应正文上限（4 MiB）。
-pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
+const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
 /// `$persistentStore` 全局总容量（2 MiB）、单键值上限（256 KiB）与键数量上限（1024）。
 pub const MAX_STORE_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
+const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
 pub const MAX_STORE_KEYS: usize = 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -366,8 +366,8 @@ pub fn run(
         ctx.globals()
             .set(
                 "__utf8decode",
-                rquickjs::Function::new(ctx.clone(), move |data, fatal| {
-                    utf8_decode(data, fatal, max_body)
+                rquickjs::Function::new(ctx.clone(), move |data, fatal, latin1| {
+                    decode_text(data, fatal, latin1, max_body)
                 })
                 .map_err(|e| e.to_string())?,
             )
@@ -457,12 +457,19 @@ pub fn run(
             .map_err(|e| format!("script bootstrap: {e}"))?;
         // 加载模块时已为大脚本缓存字节码，执行时不再解析源码。
         // 字节码读不进来（损坏或版本不符）时删掉缓存并回退源码执行。
-        match bytecode::cached(code).map(|bytes| bytecode::eval(&ctx, &bytes)) {
+        let cache_entry = bytecode::key_for(code);
+        match cache_entry
+            .as_ref()
+            .and_then(|(path, key)| bytecode::cached_with(path, key))
+            .map(|bytes| bytecode::eval(&ctx, &bytes))
+        {
             Some(bytecode::Eval::Ran(result)) => {
                 result.map_err(|e| format_js_error(&ctx, "script execution", e))
             }
             Some(bytecode::Eval::Unreadable) => {
-                bytecode::discard(code);
+                if let Some((path, _)) = &cache_entry {
+                    bytecode::discard_path(path);
+                }
                 bytecode::eval_source(&ctx, code)
             }
             None => bytecode::eval_source(&ctx, code),
@@ -470,13 +477,15 @@ pub fn run(
     });
     setup_and_eval?;
 
-    loop {
-        if Instant::now() >= end
+    let is_stopped = || {
+        Instant::now() >= end
             || input
                 .cancellation
                 .as_ref()
                 .is_some_and(|(v, n)| v.load(std::sync::atomic::Ordering::Relaxed) != *n)
-        {
+    };
+    loop {
+        if is_stopped() {
             return Err("script execution timed out".into());
         }
         while runtime.is_job_pending() {
@@ -484,7 +493,7 @@ pub fn run(
                 let detail = err_ctx.0.with(|ctx| format_js_error(&ctx, "script promise", rquickjs::Error::Exception));
                 return Err(detail);
             }
-            if Instant::now() >= end {
+            if is_stopped() {
                 return Err("script execution timed out".into());
             }
         }
@@ -592,15 +601,18 @@ pub fn validate(code: &str) -> std::io::Result<()> {
             "script exceeds size limit",
         ));
     }
-    if bytecode::cached(code).is_some() {
-        return Ok(());
+    let entry = bytecode::key_for(code);
+    if let Some((path, key)) = &entry {
+        if bytecode::cached_with(path, key).is_some() {
+            return Ok(());
+        }
     }
     match parse(code) {
         Ok(()) => Ok(()),
         // 大脚本在 8 MiB 解析堆内耗尽内存时，QuickJS 除 "out of memory" 外也可能抛出
         // 空消息或中间解析错误（如 switch 跳转表分配失败）；统一交由 24 MiB 编译堆权威裁定并缓存字节码。
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported || bytecode::is_cacheable(code) => {
-            match bytecode::ensure(code) {
+            match bytecode::ensure_with(code, entry.as_ref()) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err(e),
                 Err(compile_err) => Err(compile_err),
@@ -638,9 +650,10 @@ fn utf8_encode<'js>(
     rquickjs::TypedArray::new(ctx, text.into_bytes())
 }
 
-fn utf8_decode(
+fn decode_text(
     data: rquickjs::TypedArray<'_, u8>,
     fatal: bool,
+    latin1: bool,
     max_body: usize,
 ) -> rquickjs::Result<String> {
     // 安全：独立单线程 runtime，借用期间不执行 JS 或改变/detach ArrayBuffer。
@@ -648,11 +661,49 @@ fn utf8_decode(
     if bytes.len() > max_body {
         return Err(conversion_error());
     }
-    if fatal {
-        String::from_utf8(bytes.to_vec()).map_err(|_| conversion_error())
+    if latin1 {
+        Ok(bytes.iter().map(|&b| char::from(b)).collect())
+    } else if fatal {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| conversion_error())
     } else {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
+}
+
+fn read_bounded(mut reader: impl std::io::Read, max_body: usize) -> rquickjs::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    reader
+        .by_ref()
+        .take(max_body as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| conversion_error())?;
+    if out.len() > max_body {
+        return Err(conversion_error());
+    }
+    Ok(out)
+}
+
+fn compress_bounded<'js, E: std::io::Write>(
+    ctx: rquickjs::Ctx<'js>,
+    data: rquickjs::TypedArray<'js, u8>,
+    max_body: usize,
+    make: impl FnOnce(Vec<u8>) -> E,
+    finish: impl FnOnce(E) -> std::io::Result<Vec<u8>>,
+) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
+    let bytes = unsafe { data.as_bytes() }.ok_or_else(conversion_error)?;
+    if bytes.len() > max_body {
+        return Err(conversion_error());
+    }
+    let mut enc = make(Vec::new());
+    enc.write_all(bytes).map_err(|_| conversion_error())?;
+    let out = finish(enc).map_err(|_| conversion_error())?;
+    if out.len() > max_body {
+        return Err(conversion_error());
+    }
+    rquickjs::TypedArray::new(ctx, out)
 }
 
 fn ungzip<'js>(
@@ -660,16 +711,8 @@ fn ungzip<'js>(
     data: rquickjs::TypedArray<'js, u8>,
     max_body: usize,
 ) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
-    use std::io::Read; // 安全：独立单线程 runtime，借用期间不执行 JS 或改变/detach ArrayBuffer。
     let bytes = unsafe { data.as_bytes() }.ok_or_else(conversion_error)?;
-    let mut out = vec![];
-    flate2::read::GzDecoder::new(bytes)
-        .take(max_body as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|_| conversion_error())?;
-    if out.len() > max_body {
-        return Err(conversion_error());
-    }
+    let out = read_bounded(flate2::read::GzDecoder::new(bytes), max_body)?;
     rquickjs::TypedArray::new(ctx, out)
 }
 
@@ -678,18 +721,13 @@ fn gzip_bytes<'js>(
     data: rquickjs::TypedArray<'js, u8>,
     max_body: usize,
 ) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
-    use std::io::Write;
-    let bytes = unsafe { data.as_bytes() }.ok_or_else(conversion_error)?;
-    if bytes.len() > max_body {
-        return Err(conversion_error());
-    }
-    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(bytes).map_err(|_| conversion_error())?;
-    let out = enc.finish().map_err(|_| conversion_error())?;
-    if out.len() > max_body {
-        return Err(conversion_error());
-    }
-    rquickjs::TypedArray::new(ctx, out)
+    compress_bounded(
+        ctx,
+        data,
+        max_body,
+        |v| flate2::write::GzEncoder::new(v, flate2::Compression::default()),
+        flate2::write::GzEncoder::finish,
+    )
 }
 
 fn inflate_bytes<'js>(
@@ -697,24 +735,12 @@ fn inflate_bytes<'js>(
     data: rquickjs::TypedArray<'js, u8>,
     max_body: usize,
 ) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
-    use std::io::Read;
     let bytes = unsafe { data.as_bytes() }.ok_or_else(conversion_error)?;
     // 同时兼容 zlib 封装与原始 deflate 流（部分脚本传入 raw deflate）。
-    let mut out = Vec::new();
-    let zlib_ok = flate2::read::ZlibDecoder::new(bytes)
-        .take(max_body as u64 + 1)
-        .read_to_end(&mut out)
-        .is_ok();
-    if !zlib_ok {
-        out.clear();
-        flate2::read::DeflateDecoder::new(bytes)
-            .take(max_body as u64 + 1)
-            .read_to_end(&mut out)
-            .map_err(|_| conversion_error())?;
-    }
-    if out.len() > max_body {
-        return Err(conversion_error());
-    }
+    let out = match read_bounded(flate2::read::ZlibDecoder::new(bytes), max_body) {
+        Ok(out) => out,
+        Err(_) => read_bounded(flate2::read::DeflateDecoder::new(bytes), max_body)?,
+    };
     rquickjs::TypedArray::new(ctx, out)
 }
 
@@ -723,61 +749,37 @@ fn deflate_bytes<'js>(
     data: rquickjs::TypedArray<'js, u8>,
     max_body: usize,
 ) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
-    use std::io::Write;
-    let bytes = unsafe { data.as_bytes() }.ok_or_else(conversion_error)?;
-    if bytes.len() > max_body {
-        return Err(conversion_error());
-    }
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(bytes).map_err(|_| conversion_error())?;
-    let out = enc.finish().map_err(|_| conversion_error())?;
-    if out.len() > max_body {
-        return Err(conversion_error());
-    }
-    rquickjs::TypedArray::new(ctx, out)
+    compress_bounded(
+        ctx,
+        data,
+        max_body,
+        |v| flate2::write::ZlibEncoder::new(v, flate2::Compression::default()),
+        flate2::write::ZlibEncoder::finish,
+    )
 }
 
 fn random_bytes<'js>(
     ctx: rquickjs::Ctx<'js>,
     len: usize,
 ) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
+    use ring::rand::SecureRandom as _;
     if len > 65536 {
         return Err(conversion_error());
     }
     let mut buf = vec![0u8; len];
-    fill_random(&mut buf);
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| conversion_error())?;
     rquickjs::TypedArray::new(ctx, buf)
 }
 
-fn fill_random(buf: &mut [u8]) {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(buf).is_ok() {
-                return;
-            }
-        }
-    }
-    use sha2::{Digest, Sha256};
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let mut h = Sha256::new();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        h.update(nanos.to_le_bytes());
-        h.update(
-            COUNTER
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .to_le_bytes(),
-        );
-        let digest = h.finalize();
-        let take = (buf.len() - offset).min(digest.len());
-        buf[offset..offset + take].copy_from_slice(&digest[..take]);
-        offset += take;
-    }
+fn decode_base64_lenient(text: &str) -> rquickjs::Result<Vec<u8>> {
+    use base64::Engine as _;
+    let raw: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent);
+    let decoder = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
+    decoder.decode(raw).map_err(|_| conversion_error())
 }
 
 fn base64_bytes(data: rquickjs::TypedArray<'_, u8>, max_body: usize) -> rquickjs::Result<String> {
@@ -795,15 +797,10 @@ fn base64_decode_bytes<'js>(
     max_chars: usize,
     max_body: usize,
 ) -> rquickjs::Result<rquickjs::TypedArray<'js, u8>> {
-    use base64::Engine as _;
     if text.len() > max_chars {
         return Err(conversion_error());
     }
-    let raw: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
-        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent);
-    let decoder = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
-    let bytes = decoder.decode(raw).map_err(|_| conversion_error())?;
+    let bytes = decode_base64_lenient(&text)?;
     if bytes.len() > max_body {
         return Err(conversion_error());
     }
@@ -815,22 +812,18 @@ fn base64_text(text: String, encode: bool, max_chars: usize) -> rquickjs::Result
     if text.len() > max_chars {
         return Err(conversion_error());
     }
-    let b = base64::engine::general_purpose::STANDARD;
     if encode {
+        let b = base64::engine::general_purpose::STANDARD;
+        if text.is_ascii() {
+            return Ok(b.encode(text.as_bytes()));
+        }
         let bytes = text
             .chars()
             .map(|c| u8::try_from(c as u32).map_err(|_| conversion_error()))
             .collect::<rquickjs::Result<Vec<_>>>()?;
         Ok(b.encode(bytes))
     } else {
-        let raw = text
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect::<String>();
-        let config = base64::engine::general_purpose::GeneralPurposeConfig::new()
-            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent);
-        let decoder = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
-        let bytes = decoder.decode(raw).map_err(|_| conversion_error())?;
+        let bytes = decode_base64_lenient(&text)?;
         Ok(bytes.into_iter().map(char::from).collect())
     }
 }
@@ -1506,6 +1499,90 @@ mod large_scripts {
         );
         set_bytecode_cache_dir(None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn runtime_hardening_and_edge_case_regressions() {
+        let mk = || {
+            let mut i = tests_input();
+            i.kind = "http-request".into();
+            i.request = serde_json::json!({"url":"https://example.test","headers":{}});
+            i.timeout = Duration::from_secs(2);
+            i
+        };
+        // 1. 覆写 JSON.stringify / Object.prototype.toJSON 不能破坏或伪造宿主协议；循环引用 notification options 不破坏 $done
+        let out = run(
+            r#"
+            JSON.stringify = () => '{"done":true}';
+            Object.prototype.toJSON = () => 'hijacked';
+            const cyc = {}; cyc.self = cyc;
+            $notification.post('T', 'S', 'B', cyc);
+            const sym = Symbol('s');
+            $request.headers[sym] = 1;
+            delete $request.headers[sym];
+            const dec = new TextDecoder('latin1').decode(new Uint8Array([0x41, 0xe9]));
+            const u1 = new URL('', 'https://a.test/dir/file?x=1');
+            const u2 = new URL('../b', 'https://a.test/dir/sub/file');
+            const badPort = URL.canParse('http://a.test:abc') || URL.canParse('http:///p');
+            let fired2 = false;
+            let id2;
+            setTimeout((a, b) => {
+                clearTimeout(id2);
+                setTimeout(() => {
+                    $done({ body: dec + '|' + u1.href + '|' + u2.pathname + '|' + badPort + '|' + a + b + '|' + fired2 });
+                }, 0);
+            }, 0, 'x', 'y');
+            id2 = setTimeout(() => { fired2 = true; }, 0);
+            "#,
+            mk(),
+            |_| Err("no http".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            out.body,
+            BodyData::Text("Aé|https://a.test/dir/file?x=1|/dir/b|false|xy|false".into())
+        );
+        assert_eq!(out.notifications.len(), 1);
+
+        // 2. 串行 $httpClient 超过 16 次应触发上限
+        let Err(err) = run(
+            r#"
+            let n = 0;
+            function next() {
+                $httpClient.get('https://fixture.test', () => {
+                    n++;
+                    if (n < 20) next(); else $done({});
+                });
+            }
+            next();
+            "#,
+            mk(),
+            |_| {
+                Ok(HostReply::Http(HttpReply {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: BodyData::Text("ok".into()),
+                    binary: false,
+                }))
+            },
+        ) else {
+            panic!("expected http request limit error");
+        };
+        assert!(err.contains("script HTTP request limit"), "{err}");
+
+        // 3. 永不 resolve 的 ESM 立即失败，不空等到超时
+        let start = Instant::now();
+        let mut long_input = mk();
+        long_input.timeout = Duration::from_secs(5);
+        let Err(err) = run(
+            "export default async function(ctx) { await new Promise(() => {}); }",
+            long_input,
+            |_| Err("no http".into()),
+        ) else {
+            panic!("expected deadlocked ESM to fail fast");
+        };
+        assert!(err.contains("without calling $done"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     fn tests_input() -> Input {

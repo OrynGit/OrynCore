@@ -120,7 +120,7 @@ fn valid_key(k: &[u8]) -> bool {
     match k.len() {
         32 => k.iter().any(|b| *b != 0),
         // FIPS 203 的公钥模数校验；最后 32 字节为 rho。
-        1184 => k[..1152].chunks_exact(3).all(|b| {
+        1184 => k[..1152].as_chunks::<3>().0.iter().all(|b| {
             (u16::from(b[0]) | u16::from(b[1] & 15) << 8) < 3329
                 && (u16::from(b[1] >> 4) | u16::from(b[2]) << 4) < 3329
         }),

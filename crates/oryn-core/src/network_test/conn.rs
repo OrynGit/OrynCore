@@ -113,10 +113,11 @@ impl SpeedConn {
             }
             stream.flush().await?;
             let sent = Instant::now();
+            let head = method == "HEAD";
             let (response, length) =
-                read_response(&mut stream, method == "HEAD", max_body, discard).await?;
+                read_response(&mut stream, head, max_body, discard).await?;
             let elapsed = sent.elapsed();
-            let keep = reusable(&response).then_some(stream);
+            let keep = reusable(&response, head).then_some(stream);
             Ok::<_, io::Error>((
                 Reply {
                     response,
@@ -145,12 +146,14 @@ async fn connect(connector: &dyn Connector, url: &Url) -> io::Result<BoxStream> 
     Ok(Box::new(tls))
 }
 
-/// 服务端没有声明关闭、且正文有明确长度（`Content-Length` 或分块）时连接可以继续用。
-fn reusable(response: &Response) -> bool {
+/// 服务端没有声明关闭、且响应无正文（HEAD / 204 / 304）或正文有明确长度时连接可以继续用。
+fn reusable(response: &Response, head: bool) -> bool {
     let closes = response
         .header("connection")
         .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-    let framed = response.header("content-length").is_some()
+    let framed = head
+        || matches!(response.status, 204 | 304)
+        || response.header("content-length").is_some()
         || response
             .header("transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
@@ -294,12 +297,16 @@ mod tests {
             headers: vec![("Content-Length".into(), "1".into())],
             body: Vec::new(),
         };
-        assert!(reusable(&r));
+        assert!(reusable(&r, false));
         r.headers.push(("Connection".into(), "Close".into()));
-        assert!(!reusable(&r));
+        assert!(!reusable(&r, false));
         r.headers = vec![];
-        assert!(!reusable(&r));
+        assert!(!reusable(&r, false));
+        assert!(reusable(&r, true));
+        r.status = 204;
+        assert!(reusable(&r, false));
+        r.status = 200;
         r.headers = vec![("Transfer-Encoding".into(), "chunked".into())];
-        assert!(reusable(&r));
+        assert!(reusable(&r, false));
     }
 }

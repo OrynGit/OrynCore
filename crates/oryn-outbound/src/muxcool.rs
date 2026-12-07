@@ -15,6 +15,8 @@ use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use crate::invalid;
+
 const STATUS_NEW: u8 = 1;
 const STATUS_KEEP: u8 = 2;
 const STATUS_END: u8 = 3;
@@ -26,12 +28,11 @@ const NETWORK_TCP: u8 = 1;
 const CHUNK: usize = 16 * 1024;
 /// 元数据（会话编号之后的部分）的合理上限，防止对端用巨大的元数据拖住读取。
 const MAX_METADATA: usize = 1024;
-const MUX_HOST: &str = "v1.mux.cool";
-const MUX_PORT: u16 = 666;
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
-}
+/// 首帧 New 静态头部：元数据长度 20 + 会话 0 + New + Data + TCP + 端口 666 + 域名 `v1.mux.cool`。
+const NEW_FRAME_HEADER: &[u8] = &[
+    0, 20, 0, 0, STATUS_NEW, OPTION_DATA, NETWORK_TCP, 2, 154, 0x02, 11, b'v', b'1', b'.', b'm',
+    b'u', b'x', b'.', b'c', b'o', b'o', b'l',
+];
 
 enum Read {
     /// 读 6 字节：元数据长度（2）+ 会话编号（2）+ 状态 + 选项。
@@ -53,6 +54,7 @@ pub(crate) struct MuxCool<S> {
     end_after_payload: bool,
     wrote_new: bool,
     wrote_end: bool,
+    write_failed: bool,
     pending: Vec<u8>,
     written: usize,
 }
@@ -67,6 +69,7 @@ impl<S> MuxCool<S> {
             end_after_payload: false,
             wrote_new: false,
             wrote_end: false,
+            write_failed: false,
             pending: Vec::new(),
             written: 0,
         }
@@ -239,13 +242,21 @@ impl<S: AsyncRead + Unpin> MuxCool<S> {
 
 impl<S: AsyncWrite + Unpin> MuxCool<S> {
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_failed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         while self.written < self.pending.len() {
-            let n =
-                ready!(Pin::new(&mut self.stream).poll_write(cx, &self.pending[self.written..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            match ready!(Pin::new(&mut self.stream).poll_write(cx, &self.pending[self.written..])) {
+                Ok(0) => {
+                    self.write_failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Ok(n) => self.written += n,
+                Err(err) => {
+                    self.write_failed = true;
+                    return Poll::Ready(Err(err));
+                }
             }
-            self.written += n;
         }
         self.pending.clear();
         self.written = 0;
@@ -259,7 +270,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MuxCool<S> {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.wrote_end {
+        if self.wrote_end || self.write_failed {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         ready!(self.drain(cx))?;
@@ -267,28 +278,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MuxCool<S> {
             return Poll::Ready(Ok(0));
         }
         let n = data.len().min(CHUNK);
-        let mut frame = Vec::with_capacity(n + 32);
-        if !self.wrote_new {
-            self.wrote_new = true;
-            let address = {
-                let mut a = Vec::new();
-                a.extend_from_slice(&MUX_PORT.to_be_bytes());
-                a.push(0x02);
-                a.push(MUX_HOST.len() as u8);
-                a.extend_from_slice(MUX_HOST.as_bytes());
-                a
-            };
-            frame.extend_from_slice(&((5 + address.len()) as u16).to_be_bytes());
-            frame.extend_from_slice(&[0, 0, STATUS_NEW, OPTION_DATA, NETWORK_TCP]);
-            frame.extend_from_slice(&address);
+        let this = &mut *self;
+        this.pending.clear();
+        this.pending.reserve(n + NEW_FRAME_HEADER.len() + 2);
+        if !this.wrote_new {
+            this.wrote_new = true;
+            this.pending.extend_from_slice(NEW_FRAME_HEADER);
         } else {
-            frame.extend_from_slice(&4u16.to_be_bytes());
-            frame.extend_from_slice(&[0, 0, STATUS_KEEP, OPTION_DATA]);
+            this.pending
+                .extend_from_slice(&[0, 4, 0, 0, STATUS_KEEP, OPTION_DATA]);
         }
-        frame.extend_from_slice(&(n as u16).to_be_bytes());
-        frame.extend_from_slice(&data[..n]);
-        self.pending = frame;
-        match self.drain(cx) {
+        this.pending.extend_from_slice(&(n as u16).to_be_bytes());
+        this.pending.extend_from_slice(&data[..n]);
+        match this.drain(cx) {
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             _ => Poll::Ready(Ok(n)),
         }
@@ -296,7 +298,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MuxCool<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.drain(cx))?;
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let res = Pin::new(&mut self.stream).poll_flush(cx);
+        if matches!(res, Poll::Ready(Err(_))) {
+            self.write_failed = true;
+        }
+        res
     }
 
     /// 写半关闭：向对端发送干净的 End 帧（不带 Error 选项），使 v2ray-plugin / v2ray-core
@@ -305,12 +311,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MuxCool<S> {
     /// 若调用底层 WebSocket 的 `poll_shutdown`，RFC 6455 Close 握手会双向拆断连接并丢失回应。
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.drain(cx))?;
-        if self.wrote_new && !self.wrote_end {
+        if !self.wrote_end {
             self.wrote_end = true;
-            self.pending = vec![0, 4, 0, 0, STATUS_END, 0];
-            ready!(self.drain(cx))?;
+            if self.wrote_new {
+                self.pending.clear();
+                self.pending
+                    .extend_from_slice(&[0, 4, 0, 0, STATUS_END, 0]);
+                ready!(self.drain(cx))?;
+            }
         }
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let res = Pin::new(&mut self.stream).poll_flush(cx);
+        if matches!(res, Poll::Ready(Err(_))) {
+            self.write_failed = true;
+        }
+        res
     }
 }
 

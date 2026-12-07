@@ -87,8 +87,10 @@ impl Pattern {
         }
     }
     pub fn nonce(&self, n: &mut [u8; 24]) -> io::Result<()> {
-        let min = self.nonce_min.min(self.nonce_max);
-        let len = usize::from(min + random::<1>()?[0] % (self.nonce_max - min + 1));
+        // 最后 4 字节（n[20..24]）用于用户校验和，非加密前缀长度限制在 0..=20 内。
+        let min = self.nonce_min.min(self.nonce_max).min(20);
+        let max = self.nonce_max.clamp(min, 20);
+        let len = usize::from(min + random::<1>()?[0] % (max - min + 1));
         match self.nonce_type {
             1 => {
                 for b in &mut n[..len] {
@@ -103,7 +105,8 @@ impl Pattern {
             }
             3 if !self.prefixes.is_empty() => {
                 let prefix = &self.prefixes[usize::from(random::<1>()?[0]) % self.prefixes.len()];
-                n[..prefix.len()].copy_from_slice(prefix);
+                let take = prefix.len().min(20);
+                n[..take].copy_from_slice(&prefix[..take]);
             }
             _ => {}
         }

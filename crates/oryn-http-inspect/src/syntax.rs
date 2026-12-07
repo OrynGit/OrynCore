@@ -82,12 +82,15 @@ pub fn lex(s: &str) -> io::Result<Vec<Token>> {
         if b[i] == b'$' && b.get(i + 1) == Some(&b'{') {
             let start = i + 2;
             i = start;
-            let mut quote = false;
+            let mut quote: Option<u8> = None;
             while i < b.len() {
-                if b[i] == b'\'' {
-                    quote = !quote;
-                }
-                if b[i] == b'}' && !quote {
+                if let Some(q) = quote {
+                    if b[i] == q {
+                        quote = None;
+                    }
+                } else if matches!(b[i], b'\'' | b'"') {
+                    quote = Some(b[i]);
+                } else if b[i] == b'}' {
                     break;
                 }
                 i += 1;
@@ -102,7 +105,9 @@ pub fn lex(s: &str) -> io::Result<Vec<Token>> {
         if b[i] == b'/' {
             i += 1;
             let mut p = String::new();
-            let mut class = false;
+            let mut class_depth = 0usize;
+            let mut class_start = false;
+            let mut class_negated = false;
             let mut closed = false;
             while i < b.len() {
                 let c = s[i..].chars().next().unwrap();
@@ -117,15 +122,32 @@ pub fn lex(s: &str) -> io::Result<Vec<Token>> {
                         p.push('\\')
                     }
                     p.push(n);
+                    class_start = false;
                     continue;
                 }
-                if c == '[' {
-                    class = true
-                }
-                if c == ']' {
-                    class = false
-                }
-                if c == '/' && !class {
+                if class_depth > 0 {
+                    if c == '^' && class_start && !class_negated {
+                        class_negated = true;
+                        p.push(c);
+                        continue;
+                    }
+                    if c == '[' {
+                        class_depth += 1;
+                        class_start = true;
+                        class_negated = false;
+                        p.push(c);
+                        continue;
+                    }
+                    if c == ']' && !class_start {
+                        class_depth -= 1;
+                        class_negated = false;
+                    }
+                    class_start = false;
+                } else if c == '[' {
+                    class_depth = 1;
+                    class_start = true;
+                    class_negated = false;
+                } else if c == '/' {
                     closed = true;
                     break;
                 }
@@ -159,9 +181,6 @@ pub fn lex(s: &str) -> io::Result<Vec<Token>> {
             return Err(invalid("invalid DSL token"));
         }
         out.push(Token::Word(s[start..i].into()));
-        if out.len() > 8192 {
-            return Err(invalid("DSL token limit exceeded"));
-        }
     }
     Ok(out)
 }

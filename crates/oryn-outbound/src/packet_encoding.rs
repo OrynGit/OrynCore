@@ -3,19 +3,20 @@
 //! commit 3a8da1e3baff96ba453501e0959863fec2c30977（v0.2.7）。
 //! Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
 //! SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{unsupported, BoxStream, PacketConn};
+use crate::{unsupported, BoxStream, FrameReader, PacketConn};
 use async_trait::async_trait;
+use bytes::Buf;
 use oryn_config::TargetAddr;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use tokio::{
-    io::{AsyncReadExt, ReadHalf, WriteHalf},
+    io::{ReadHalf, WriteHalf},
     sync::Mutex,
 };
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid packet encoding frame")
+    crate::invalid("invalid packet encoding frame")
 }
 pub struct PacketAddrConn {
     pub inner: Box<dyn PacketConn>,
@@ -30,7 +31,7 @@ impl PacketConn for PacketAddrConn {
                 "packetaddr does not support domain destinations",
             ));
         };
-        let mut wire = Vec::new();
+        let mut wire = Vec::with_capacity(data.len() + 19);
         match a.ip() {
             IpAddr::V4(ip) => {
                 wire.push(1);
@@ -71,20 +72,16 @@ pub struct XudpConn {
     write: Mutex<(crate::FrameWriter<WriteHalf<BoxStream>>, bool)>,
 }
 struct XudpReader {
-    stream: ReadHalf<BoxStream>,
-    pending: Vec<u8>,
+    reader: FrameReader<ReadHalf<BoxStream>>,
     target: TargetAddr,
-    failed: bool,
 }
 impl XudpConn {
     pub fn new(stream: BoxStream, target: TargetAddr) -> Self {
         let (read, write) = tokio::io::split(stream);
         Self {
             read: Mutex::new(XudpReader {
-                stream: read,
-                pending: Vec::new(),
+                reader: FrameReader::new(read),
                 target,
-                failed: false,
             }),
             write: Mutex::new((crate::FrameWriter::new(write), false)),
         }
@@ -104,91 +101,73 @@ fn addr(data: &[u8]) -> io::Result<TargetAddr> {
             IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&data[3..]).unwrap())),
             port,
         )),
-        2 if data.len() > 3 && data.len() == 4 + data[3] as usize => TargetAddr::Domain(
-            std::str::from_utf8(&data[4..])
-                .map_err(|_| invalid())?
-                .into(),
-            port,
-        ),
+        2 if data.len() > 3 && data[3] > 0 && data.len() == 4 + data[3] as usize => {
+            TargetAddr::Domain(
+                std::str::from_utf8(&data[4..])
+                    .map_err(|_| invalid())?
+                    .into(),
+                port,
+            )
+        }
         _ => return Err(invalid()),
     };
     Ok(target)
 }
 impl XudpReader {
     async fn receive(&mut self, out: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        // 读取次数不应限制为固定值：TCP 可以把一个合法的最大 UDP 帧
-        // （65507 字节）拆成远多于 256 次的小片。pending 有明确上限，
-        // 因此解析失败或超限时仍会有界退出。
-        loop {
-            if self.failed {
-                return Err(invalid());
-            }
-            if self.pending.len() >= 2 {
-                let h = u16::from_be_bytes(self.pending[..2].try_into().unwrap()) as usize;
+        let current_target = &mut self.target;
+        self.reader
+            .read_frame("XUDP stream closed", |pending| loop {
+                if pending.len() < 2 {
+                    return Ok(None);
+                }
+                let h = u16::from_be_bytes(pending[..2].try_into().unwrap()) as usize;
                 if !(4..=263).contains(&h) {
-                    self.failed = true;
                     return Err(invalid());
                 }
-                if self.pending.len() >= 2 + h {
-                    let header = &self.pending[2..2 + h];
-                    if header[..2] != [0, 0] || !matches!(header[2], 2..=4) || header[3] & 2 != 0 {
-                        self.failed = true;
+                if pending.len() < 2 + h {
+                    return Ok(None);
+                }
+                let header = &pending[2..2 + h];
+                if header[..2] != [0, 0] || !matches!(header[2], 2..=4) || header[3] & 2 != 0 {
+                    return Err(invalid());
+                }
+                if header[2] == 3 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if header[3] & 1 == 0 {
+                    pending.advance(2 + h);
+                    continue;
+                }
+                let discard = header[2] == 4;
+                let target = if discard || h == 4 {
+                    current_target.clone()
+                } else {
+                    if header[4] != 2 {
                         return Err(invalid());
                     }
-                    if header[2] == 3 {
-                        self.failed = true;
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
-                    if header[3] & 1 == 0 {
-                        self.pending.drain(..2 + h);
-                        continue;
-                    }
-                    let discard = header[2] == 4;
-                    let target = if discard || h == 4 {
-                        self.target.clone()
-                    } else {
-                        if header[4] != 2 {
-                            self.failed = true;
-                            return Err(invalid());
-                        }
-                        match addr(&header[5..]) {
-                            Ok(target) => target,
-                            // 与其他坏帧一样终态化：否则同一坏帧被反复解析、反复报错
-                            Err(e) => {
-                                self.failed = true;
-                                return Err(e);
-                            }
-                        }
-                    };
-                    if self.pending.len() >= h + 4 {
-                        let n = u16::from_be_bytes(self.pending[2 + h..4 + h].try_into().unwrap())
-                            as usize;
-                        if self.pending.len() >= 4 + h + n {
-                            if discard {
-                                self.pending.drain(..4 + h + n);
-                                continue;
-                            }
-                            let count =
-                                crate::copy_datagram(&self.pending[4 + h..4 + h + n], out, "XUDP");
-                            self.pending.drain(..4 + h + n);
-                            self.target = target.clone();
-                            return Ok((count, target));
-                        }
-                    }
+                    addr(&header[5..])?
+                };
+                if pending.len() < h + 4 {
+                    return Ok(None);
                 }
-            }
-            let mut scratch = [0; 4096];
-            let n = self.stream.read(&mut scratch).await?;
-            if n == 0 {
-                self.failed = true;
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            if self.pending.len() + n > 65535 + 267 + 4096 {
-                self.failed = true;
-                return Err(invalid());
-            }
-            self.pending.extend_from_slice(&scratch[..n]);
-        }
+                let n = u16::from_be_bytes(pending[2 + h..4 + h].try_into().unwrap()) as usize;
+                if pending.len() < 4 + h + n {
+                    if pending.len() > 65535 + 267 + 4096 {
+                        return Err(invalid());
+                    }
+                    return Ok(None);
+                }
+                if discard {
+                    pending.advance(4 + h + n);
+                    continue;
+                }
+                let count = crate::copy_datagram(&pending[4 + h..4 + h + n], out, "XUDP");
+                pending.advance(4 + h + n);
+                *current_target = target.clone();
+                return Ok(Some((count, target)));
+            })
+            .await
     }
 }
 #[async_trait]
@@ -197,7 +176,8 @@ impl PacketConn for XudpConn {
         let n = u16::try_from(data.len()).map_err(|_| invalid())?;
         let address = oryn_protocol::vmess::address(target)?;
         let mut write = self.write.lock().await;
-        let mut wire = ((5 + address.len()) as u16).to_be_bytes().to_vec();
+        let mut wire = Vec::with_capacity(9 + address.len() + data.len());
+        wire.extend_from_slice(&((5 + address.len()) as u16).to_be_bytes());
         wire.extend([0, 0, if write.1 { 2 } else { 1 }, 1, 2]);
         wire.extend(address);
         wire.extend(n.to_be_bytes());
@@ -272,7 +252,7 @@ mod tests {
                 let mut recv = Box::pin(c.recv_from(&mut out));
                 assert!(matches!(futures_util::poll!(recv.as_mut()), Poll::Pending));
             }
-            assert!(c.read.lock().await.pending.len() <= 65535 + 267 + 4096);
+            assert!(c.read.lock().await.reader.buffered().len() <= 65535 + 267 + 4096);
         }
         server
             .write_all(&[0, 4, 0, 0, 2, 1, 0, 2, b'o', b'k'])
@@ -281,7 +261,7 @@ mod tests {
         let (n, got) = c.recv_from(&mut out).await.unwrap();
         assert_eq!(&out[..n], b"ok");
         assert_eq!(got, target);
-        assert!(c.read.lock().await.pending.is_empty());
+        assert!(c.read.lock().await.reader.buffered().is_empty());
     }
 
     #[tokio::test]
@@ -297,10 +277,8 @@ mod tests {
         let (read, _) = tokio::io::split(stream);
         let target = TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 443)));
         let mut reader = XudpReader {
-            stream: read,
-            pending: Vec::new(),
+            reader: FrameReader::new(read),
             target: target.clone(),
-            failed: false,
         };
         let mut out = vec![0; payload.len()];
         let (n, got) = reader.receive(&mut out).await.unwrap();

@@ -2,7 +2,7 @@
 
 mod amnezia;
 mod device;
-mod dns;
+pub mod dns;
 mod engine;
 mod frag;
 pub mod resources;

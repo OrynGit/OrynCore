@@ -1,36 +1,64 @@
-//! S5：受控慢写下，取消 open / Drop 的 FIN 等待任务必须有数量上限。
+//! S5：受控慢写下，已打开流 Drop 的 FIN 等待任务必须有数量上限；未发出 SYN 就取消的 open 不应产生虚假 FIN。
 use super::*;
 
-async fn blocked(any: bool) -> (Session, BoxStream, tokio::io::DuplexStream) {
-    // 对端不读，写驱动卡在承载，而不是依赖计时制造背压。
-    let (carrier, peer) = tokio::io::duplex(1);
+async fn blocked_with(
+    any: bool,
+    extra_streams: usize,
+) -> (Session, BoxStream, Vec<BoxStream>, tokio::io::DuplexStream) {
+    // 先打开全部流（duplex 容量足够容纳全部初始设置、填充与 SYN 帧），再用大帧填满承载和写队列制造背压。
+    let (carrier, peer) = tokio::io::duplex(64 * 1024);
     let session = Session::new_mode(Box::new(carrier), any);
-    let flow = session.open().await.unwrap();
-    tokio::task::yield_now().await;
+    let healthy = session.open().await.unwrap();
+    let mut extras = Vec::with_capacity(extra_streams);
+    for _ in 0..extra_streams {
+        extras.push(session.open().await.unwrap());
+    }
+    // 推入超过 duplex 容量的帧并让写驱动消费它们、卡在 write_all 上，然后把命令通道填满。
+    for _ in 0..4 {
+        session
+            .tx
+            .send(Command::Frame(2, 1, Bytes::from(vec![b'x'; 32 * 1024])))
+            .await
+            .unwrap();
+    }
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
     while session
         .tx
         .try_send(Command::Frame(2, 1, Bytes::from_static(b"x")))
         .is_ok()
     {}
-    (session, flow, peer)
-}
-
-async fn cancel_open(session: &Session) {
-    let mut open = Box::pin(session.open());
-    assert!(futures_util::poll!(&mut open).is_pending());
-    drop(open);
+    (session, healthy, extras, peer)
 }
 
 #[tokio::test]
-async fn cancelled_opens_have_a_hard_keeper_limit() {
+async fn cancelled_opens_do_not_spawn_keepers_or_kill_session() {
     for any in [false, true] {
-        let (session, mut healthy, _peer) = blocked(any).await;
-        for _ in 0..32 {
-            cancel_open(&session).await;
-            // 一个满队列 Drop 不能立即杀共享会话；旧流仍登记。
-            assert_eq!(session.streams.lock().unwrap().len(), 1);
+        let (session, _healthy, _extras, _peer) = blocked_with(any, 0).await;
+        for _ in 0..MAX_FIN_KEEPERS * 2 {
+            let mut open = Box::pin(session.open());
+            assert!(futures_util::poll!(&mut open).is_pending());
+            drop(open);
         }
-        cancel_open(&session).await;
+        assert_eq!(session.fin_keepers.available_permits(), MAX_FIN_KEEPERS);
+        assert_eq!(session.streams.lock().unwrap().len(), 1);
+        assert!(!session.closed());
+    }
+}
+
+#[tokio::test]
+async fn dropped_streams_have_a_hard_keeper_limit() {
+    for any in [false, true] {
+        let (session, mut healthy, mut extras, _peer) =
+            blocked_with(any, MAX_FIN_KEEPERS + 1).await;
+        for _ in 0..MAX_FIN_KEEPERS {
+            drop(extras.pop().unwrap());
+            // 满队列 Drop 未耗尽预算前不能杀共享会话；healthy 仍在注册表中。
+            assert!(session.streams.lock().unwrap().contains_key(&1));
+        }
+        assert_eq!(session.fin_keepers.available_permits(), 0);
+        drop(extras.pop().unwrap());
         assert!(
             session.streams.lock().unwrap().is_empty(),
             "33rd pending FIN must fail closed, not spawn another unaccounted waiter"
@@ -42,10 +70,8 @@ async fn cancelled_opens_have_a_hard_keeper_limit() {
 #[tokio::test]
 async fn completed_keepers_release_slots_and_preserve_shared_session() {
     for any in [false, true] {
-        let (session, mut healthy, mut peer) = blocked(any).await;
-        for _ in 0..MAX_FIN_KEEPERS {
-            cancel_open(&session).await;
-        }
+        let (session, mut healthy, extras, mut peer) = blocked_with(any, MAX_FIN_KEEPERS).await;
+        drop(extras);
         assert_eq!(session.fin_keepers.available_permits(), 0);
         let drain = tokio::spawn(async move {
             let mut buf = [0; 4096];
@@ -78,10 +104,8 @@ fn runtime_cancellation_releases_keeper_slots() {
             .build()
             .unwrap();
         let (session, healthy, peer) = runtime.block_on(async {
-            let (session, healthy, peer) = blocked(false).await;
-            for _ in 0..MAX_FIN_KEEPERS {
-                cancel_open(&session).await;
-            }
+            let (session, healthy, extras, peer) = blocked_with(false, MAX_FIN_KEEPERS).await;
+            drop(extras);
             if polled {
                 tokio::task::yield_now().await;
             }

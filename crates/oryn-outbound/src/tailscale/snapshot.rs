@@ -267,58 +267,54 @@ fn compile_acl(filters: &BTreeMap<String, Value>) -> io::Result<Vec<AclRule>> {
     Ok(out)
 }
 fn compile_rule(rule: &Value) -> io::Result<Option<AclRule>> {
-    {
-        {
-            let src = selectors(&rule["SrcIPs"])?;
-            let protocols = match rule["IPProto"].as_array() {
-                None => Vec::new(),
-                Some(values) => values
-                    .iter()
-                    .map(|value| {
-                        let n = value
-                            .as_i64()
-                            .ok_or_else(|| err("invalid Tailscale protocol"))?;
-                        u8::try_from(n).map_err(|_| err("invalid Tailscale protocol"))
-                    })
-                    .collect::<io::Result<Vec<_>>>()?,
-            };
-            let Some(ports) = rule["DstPorts"].as_array() else {
-                // CapGrant is an application capability, not a network
-                // allow rule. Preserve the conservative network boundary by
-                // skipping it instead of turning it into allow-all.
-                if rule["CapGrant"].as_array().is_some_and(|v| !v.is_empty()) {
-                    return Ok(None);
-                }
-                return Err(err("Tailscale filter has no destination ports"));
-            };
-            if ports.is_empty() {
-                return Err(err("Tailscale filter destination is empty"));
-            }
-            let mut dst = Vec::with_capacity(ports.len());
-            for port in ports {
-                let cidrs = selector(port["IP"].as_str().unwrap_or(""))?;
-                let first = port["Ports"]["First"]
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .ok_or_else(|| err("invalid Tailscale destination port"))?;
-                let last = port["Ports"]["Last"]
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .ok_or_else(|| err("invalid Tailscale destination port"))?;
-                if first > last {
-                    return Err(err("invalid Tailscale destination port range"));
-                }
-                for cidr in cidrs {
-                    dst.push((cidr, first, last));
-                }
-            }
-            Ok(Some(AclRule {
-                src,
-                dst,
-                protocols,
-            }))
+    let src = selectors(&rule["SrcIPs"])?;
+    let protocols = match rule["IPProto"].as_array() {
+        None => Vec::new(),
+        Some(values) => values
+            .iter()
+            .map(|value| {
+                let n = value
+                    .as_i64()
+                    .ok_or_else(|| err("invalid Tailscale protocol"))?;
+                u8::try_from(n).map_err(|_| err("invalid Tailscale protocol"))
+            })
+            .collect::<io::Result<Vec<_>>>()?,
+    };
+    let Some(ports) = rule["DstPorts"].as_array() else {
+        // CapGrant is an application capability, not a network
+        // allow rule. Preserve the conservative network boundary by
+        // skipping it instead of turning it into allow-all.
+        if rule["CapGrant"].as_array().is_some_and(|v| !v.is_empty()) {
+            return Ok(None);
+        }
+        return Err(err("Tailscale filter has no destination ports"));
+    };
+    if ports.is_empty() {
+        return Err(err("Tailscale filter destination is empty"));
+    }
+    let mut dst = Vec::with_capacity(ports.len());
+    for port in ports {
+        let cidrs = selector(port["IP"].as_str().unwrap_or(""))?;
+        let first = port["Ports"]["First"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| err("invalid Tailscale destination port"))?;
+        let last = port["Ports"]["Last"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| err("invalid Tailscale destination port"))?;
+        if first > last {
+            return Err(err("invalid Tailscale destination port range"));
+        }
+        for cidr in cidrs {
+            dst.push((cidr, first, last));
         }
     }
+    Ok(Some(AclRule {
+        src,
+        dst,
+        protocols,
+    }))
 }
 fn dns_servers(value: &Value, key: &str) -> io::Result<Vec<std::net::SocketAddr>> {
     let Some(values) = value[key].as_array() else {
@@ -413,70 +409,48 @@ impl Snapshot {
             })
         })
     }
-    /// 影响 WireGuard 配置、DERP 或授权的部分（对端的 `online` 不算）。
-    #[allow(clippy::type_complexity)]
-    fn hard_state(
-        &self,
-    ) -> (
-        Vec<Peer>,
-        Vec<IpAddr>,
-        BTreeMap<u16, url::Url>,
-        BTreeMap<u16, Vec<url::Url>>,
-        BTreeMap<url::Url, String>,
-        std::collections::BTreeSet<url::Url>,
-        BTreeMap<url::Url, Vec<IpAddr>>,
-        Option<i64>,
-        bool,
-    ) {
-        let peers = self
-            .peers
-            .iter()
-            .cloned()
-            .map(|mut p| {
-                p.online = true;
-                p
+    /// 影响 WireGuard 配置、DERP 或授权的部分是否一致（对端的 `online` 不算）。
+    fn hard_eq(&self, other: &Snapshot) -> bool {
+        self.own_ips == other.own_ips
+            && self.regions == other.regions
+            && self.region_nodes == other.region_nodes
+            && self.derp_certs == other.derp_certs
+            && self.derp_insecure == other.derp_insecure
+            && self.derp_ips == other.derp_ips
+            && self.expiry == other.expiry
+            && self.authorized == other.authorized
+            && self.peers.len() == other.peers.len()
+            && self.peers.iter().zip(&other.peers).all(|(a, b)| {
+                a.id == b.id
+                    && a.key == b.key
+                    && a.name == b.name
+                    && a.ips == b.ips
+                    && a.derp == b.derp
+                    && a.expiry == b.expiry
+                    && a.routes == b.routes
+                    && a.endpoints == b.endpoints
             })
-            .collect();
-        (
-            peers,
-            self.own_ips.clone(),
-            self.regions.clone(),
-            self.region_nodes.clone(),
-            self.derp_certs.clone(),
-            self.derp_insecure.clone(),
-            self.derp_ips.clone(),
-            self.expiry,
-            self.authorized,
-        )
     }
-    #[allow(clippy::type_complexity)]
-    fn soft_state(
-        &self,
-    ) -> (
-        Vec<bool>,
-        BTreeMap<String, Vec<IpAddr>>,
-        Vec<std::net::SocketAddr>,
-        DnsRouteMap,
-        Vec<std::net::SocketAddr>,
-        BTreeMap<String, Value>,
-        Vec<AclRule>,
-    ) {
-        (
-            self.peers.iter().map(|p| p.online).collect(),
-            self.records.clone(),
-            self.dns_resolvers.clone(),
-            self.dns_routes.clone(),
-            self.dns_fallback.clone(),
+    fn soft_eq(&self, other: &Snapshot) -> bool {
+        self.peers.len() == other.peers.len()
+            && self
+                .peers
+                .iter()
+                .zip(&other.peers)
+                .all(|(a, b)| a.online == b.online)
+            && self.records == other.records
+            && self.dns_resolvers == other.dns_resolvers
+            && self.dns_routes == other.dns_routes
+            && self.dns_fallback == other.dns_fallback
             // 过滤器只影响入站判定，不改变隧道与出站，变化不必换代
-            self.filters.clone(),
-            self.acl.clone(),
-        )
+            && self.filters == other.filters
+            && self.acl == other.acl
     }
     /// 与另一份快照相比，切换过去需要的变化级别。
     pub fn change_from(&self, other: &Snapshot) -> Change {
-        if self.hard_state() != other.hard_state() {
+        if !self.hard_eq(other) {
             Change::Hard
-        } else if self.soft_state() != other.soft_state() {
+        } else if !self.soft_eq(other) {
             Change::Soft
         } else {
             Change::None
@@ -639,7 +613,7 @@ impl Snapshot {
             let ip = ips(node)?;
             let mut routes = cidr_list(node, "PrimaryRoutes")?;
             let allowed = cidr_list(node, "AllowedIPs")?;
-            if node.get("PrimaryRoutes").is_none() {
+            if node.get("PrimaryRoutes").is_none_or(Value::is_null) {
                 routes = allowed.clone();
             }
             // 控制面可能将 exit 默认路由仅放在 AllowedIPs。
@@ -1107,5 +1081,16 @@ mod tests {
             s.derp_ips[derp_999],
             vec!["172.18.0.9".parse::<IpAddr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn null_primary_routes_falls_back_to_allowed_ips() {
+        let mut s = Snapshot::default();
+        let mut peer = node(2, "router.example.ts.net.");
+        peer["AllowedIPs"] = json!(["100.64.0.2/32", "10.30.0.0/24"]);
+        peer["PrimaryRoutes"] = Value::Null;
+        s.apply(json!({"Node": node(1, "oryn.example.ts.net."), "Peers": [peer]}))
+            .unwrap();
+        assert!(s.subnet("10.30.0.5".parse().unwrap()));
     }
 }

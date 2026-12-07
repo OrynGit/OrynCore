@@ -72,15 +72,30 @@ impl Outbound for DirectOutbound {
     }
 
     async fn bind_udp(&self, first_target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
-        let first = resolve_target(&**self.dialer.resolver(), first_target).await?[0];
-        let socket = bind_udp_socket(first.is_ipv6()).await?;
-        socket.connect(first).await?;
+        let addrs = resolve_target(&**self.dialer.resolver(), first_target).await?;
+        let mut last = None;
+        let mut bound = None;
+        for addr in addrs {
+            match bind_udp_socket(addr.is_ipv6()).await {
+                Ok(socket) => match socket.connect(addr).await {
+                    Ok(()) => {
+                        bound = Some((addr, socket));
+                        break;
+                    }
+                    Err(e) => last = Some(e),
+                },
+                Err(e) => last = Some(e),
+            }
+        }
+        let (first, socket) =
+            bound.ok_or_else(|| last.unwrap_or_else(|| io::Error::other("no usable address")))?;
         let mut resolved = HashMap::new();
         if let TargetAddr::Domain(d, _) = first_target {
             resolved.insert(d.clone(), (first.ip(), Instant::now()));
         }
         Ok(Box::new(DirectPacketConn {
             sockets: Mutex::new(HashMap::from([(first, UdpPeer::new(Arc::new(socket)))])),
+            rr: std::sync::atomic::AtomicUsize::new(0),
             peers_changed: Notify::new(),
             resolver: self.dialer.resolver().clone(),
             resolved: Mutex::new(resolved),
@@ -95,6 +110,7 @@ pub(crate) async fn bind_udp_socket(v6: bool) -> io::Result<UdpSocket> {
 struct DirectPacketConn {
     // Apple PacketTunnel 出站先关联远端，避免未连接 send_to 的路由策略差异。
     sockets: Mutex<HashMap<SocketAddr, UdpPeer>>,
+    rr: std::sync::atomic::AtomicUsize,
     peers_changed: Notify,
     resolver: Arc<dyn Resolver>,
     /// 域名目标的解析结果与解析时刻（嗅探改写目标后，UDP 会话每个包都带同一个域名）。
@@ -165,8 +181,8 @@ impl DirectPacketConn {
 #[async_trait]
 impl PacketConn for DirectPacketConn {
     async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> io::Result<()> {
-        let addr = match target {
-            TargetAddr::Ip(a) => *a,
+        match target {
+            TargetAddr::Ip(a) => self.socket_for(*a).await?.send(buf).await.map(|_| ()),
             TargetAddr::Domain(d, port) => {
                 let cached = self
                     .resolved
@@ -175,24 +191,37 @@ impl PacketConn for DirectPacketConn {
                     .get(d)
                     .filter(|(_, at)| at.elapsed() < RESOLVED_TTL)
                     .map(|(ip, _)| *ip);
-                match cached {
-                    Some(ip) => SocketAddr::new(ip, *port),
-                    None => {
-                        let a = resolve_target(&*self.resolver, target).await?[0];
-                        let mut map = self.resolved.lock().unwrap();
-                        if map.len() >= MAX_RESOLVED && !map.contains_key(d) {
-                            map.retain(|_, (_, at)| at.elapsed() < RESOLVED_TTL);
-                            if map.len() >= MAX_RESOLVED {
-                                map.clear();
+                if let Some(ip) = cached {
+                    return self
+                        .socket_for(SocketAddr::new(ip, *port))
+                        .await?
+                        .send(buf)
+                        .await
+                        .map(|_| ());
+                }
+                let addrs = resolve_target(&*self.resolver, target).await?;
+                let mut last = None;
+                for a in addrs {
+                    match self.socket_for(a).await {
+                        Ok(socket) => {
+                            {
+                                let mut map = self.resolved.lock().unwrap();
+                                if map.len() >= MAX_RESOLVED && !map.contains_key(d) {
+                                    map.retain(|_, (_, at)| at.elapsed() < RESOLVED_TTL);
+                                    if map.len() >= MAX_RESOLVED {
+                                        map.clear();
+                                    }
+                                }
+                                map.insert(d.clone(), (a.ip(), Instant::now()));
                             }
+                            return socket.send(buf).await.map(|_| ());
                         }
-                        map.insert(d.clone(), (a.ip(), Instant::now()));
-                        a
+                        Err(e) => last = Some(e),
                     }
                 }
+                Err(last.unwrap_or_else(|| io::Error::other("no usable address")))
             }
-        };
-        self.socket_for(addr).await?.send(buf).await.map(|_| ())
+        }
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
@@ -202,15 +231,34 @@ impl PacketConn for DirectPacketConn {
             tokio::select! {
                 result = std::future::poll_fn(|cx| {
                     let mut sockets = self.sockets.lock().unwrap();
-                    for (peer, entry) in sockets.iter_mut() {
+                    let len = sockets.len();
+                    if len == 0 {
+                        return Poll::Pending;
+                    }
+                    // 轮转起始位置，避免先排到的高流量对端饿死其余对端
+                    let start = self.rr.load(std::sync::atomic::Ordering::Relaxed) % len;
+                    let mut poll_peer = |next_idx: usize, peer: &SocketAddr, entry: &mut UdpPeer| {
                         let mut read = ReadBuf::new(buf);
                         match entry.socket.poll_recv(cx, &mut read) {
                             Poll::Ready(Ok(())) => {
                                 entry.used = Instant::now();
-                                return Poll::Ready(Ok((read.filled().len(), TargetAddr::Ip(*peer))));
+                                self.rr.store(next_idx, std::sync::atomic::Ordering::Relaxed);
+                                Some(Ok((read.filled().len(), TargetAddr::Ip(*peer))))
                             }
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => {}
+                            // 单个已关联对端的 ICMP 端口/主机不可达等瞬时错误不能拆掉整个 DirectPacketConn
+                            Poll::Ready(Err(e)) if crate::is_transient_udp_send_error(&e) => None,
+                            Poll::Ready(Err(e)) => Some(Err(e)),
+                            Poll::Pending => None,
+                        }
+                    };
+                    for (offset, (peer, entry)) in sockets.iter_mut().skip(start).enumerate() {
+                        if let Some(res) = poll_peer(start + offset + 1, peer, entry) {
+                            return Poll::Ready(res);
+                        }
+                    }
+                    for (offset, (peer, entry)) in sockets.iter_mut().take(start).enumerate() {
+                        if let Some(res) = poll_peer(offset + 1, peer, entry) {
+                            return Poll::Ready(res);
                         }
                     }
                     Poll::Pending
@@ -237,6 +285,7 @@ mod tests {
     fn connection() -> DirectPacketConn {
         DirectPacketConn {
             sockets: Mutex::new(HashMap::new()),
+            rr: std::sync::atomic::AtomicUsize::new(0),
             peers_changed: Notify::new(),
             resolver: Arc::new(NoDns),
             resolved: Mutex::new(HashMap::new()),

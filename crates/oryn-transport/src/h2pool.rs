@@ -29,17 +29,24 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 fn frame(data: &[u8]) -> Bytes {
-    let mut proto = vec![10];
+    // 单次精确容量分配：5 字节 gRPC 头 + 1 字节 field tag(0x0a) + <=3 字节 protobuf varint + payload
     let mut len = data.len();
+    let mut varint = [0u8; 4];
+    let mut vlen = 0usize;
     while len >= 128 {
-        proto.push((len as u8 & 127) | 128);
+        varint[vlen] = (len as u8 & 127) | 128;
+        vlen += 1;
         len >>= 7;
     }
-    proto.push(len as u8);
-    proto.extend_from_slice(data);
-    let mut out = vec![0];
-    out.extend_from_slice(&(proto.len() as u32).to_be_bytes());
-    out.extend(proto);
+    varint[vlen] = len as u8;
+    vlen += 1;
+    let proto_len = 1 + vlen + data.len();
+    let mut out = Vec::with_capacity(5 + proto_len);
+    out.push(0);
+    out.extend_from_slice(&(proto_len as u32).to_be_bytes());
+    out.push(10);
+    out.extend_from_slice(&varint[..vlen]);
+    out.extend_from_slice(data);
     out.into()
 }
 fn payload(proto: &[u8]) -> io::Result<Bytes> {
@@ -653,9 +660,10 @@ impl GrpcPool {
         F: FnOnce() -> Fut,
         Fut: Future<Output = io::Result<S>>,
     {
+        let svc = spec.service_name.trim_start_matches('/');
         let request = http::Request::builder()
             .method("POST")
-            .uri(format!("https://{authority}/{}/Tun", spec.service_name))
+            .uri(format!("https://{authority}/{svc}/Tun"))
             .header("content-type", "application/grpc")
             .header("te", "trailers")
             .body(())
@@ -679,9 +687,14 @@ impl GrpcPool {
     {
         // 与 V2Ray 一致：Host 取配置的候选，没有配置时用连接的服务器地址
         let host = spec.hosts.first().map(String::as_str).unwrap_or(authority);
+        let path = if spec.path.starts_with('/') {
+            std::borrow::Cow::Borrowed(spec.path.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("/{}", spec.path))
+        };
         let request = http::Request::builder()
             .method("PUT")
-            .uri(format!("https://{host}{}", spec.path))
+            .uri(format!("https://{host}{path}"))
             .body(())
             .map_err(io::Error::other)?;
         self.open_request(request, true, initial, false, dial).await
@@ -823,7 +836,7 @@ impl GrpcPool {
                         response: Some(response),
                         send,
                         recv: None,
-                        read: Vec::new(),
+                        read: bytes::BytesMut::new(),
                         payload: Bytes::new(),
                         pending: Bytes::new(),
                         eof: false,
@@ -1069,59 +1082,92 @@ impl XHttpClient {
         initial: &[u8],
         end_stream: bool,
     ) -> io::Result<GrpcStream> {
-        let mut current = self.current.lock().await;
-        let flow = loop {
-            if let Some(flow) = current.as_ref() {
-                let conn = &flow.0;
-                let age_ok = conn.max_reusable_secs == 0
-                    || conn.created.elapsed().as_secs() < conn.max_reusable_secs;
-                if conn.alive()
-                    && age_ok
-                    && conn.has_room(MAX_STREAMS)
-                    && conn
+        let mut attempt = 0u8;
+        loop {
+            let mut current = self.current.lock().await;
+            let (flow, fresh) = loop {
+                let mut is_fresh = false;
+                if let Some(flow) = current.as_ref() {
+                    let conn = &flow.0;
+                    let age_ok = conn.max_reusable_secs == 0
+                        || conn.created.elapsed().as_secs() < conn.max_reusable_secs;
+                    if conn.alive()
+                        && age_ok
+                        && conn
+                            .active
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |a| {
+                                (a < MAX_STREAMS).then_some(a + 1)
+                            })
+                            .is_ok()
+                    {
+                        if conn
+                            .request_count
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                                (conn.max_request_times == 0 || count < conn.max_request_times)
+                                    .then_some(count + 1)
+                            })
+                            .is_ok()
+                        {
+                            break (flow.clone(), is_fresh);
+                        }
+                        conn.active.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                // 旧下载流仍持有旧连接；新 POST 可在另一条有界连接上继续同一 session。
+                *current = None;
+                let acquired = self.acquire_flow().await?;
+                is_fresh = true;
+                *current = Some(acquired.clone());
+                let conn = &acquired.0;
+                if conn
+                    .active
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |a| {
+                        (a < MAX_STREAMS).then_some(a + 1)
+                    })
+                    .is_ok()
+                {
+                    let _ = conn
                         .request_count
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                             (conn.max_request_times == 0 || count < conn.max_request_times)
                                 .then_some(count + 1)
-                        })
-                        .is_ok()
-                {
-                    break flow.clone();
+                        });
+                    break (acquired, is_fresh);
                 }
+            };
+            flow.0.retune();
+            let lease = Lease(flow.0.clone());
+            drop(current);
+            let (response, send) = match flow.0.request(request.clone(), end_stream).await {
+                Ok(value) => value,
+                Err(error) => {
+                    flow.0.broken.store(true, Ordering::Release);
+                    if !fresh && attempt == 0 {
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            let mut out = GrpcStream {
+                response: Some(response),
+                send,
+                recv: None,
+                read: bytes::BytesMut::new(),
+                payload: Bytes::new(),
+                pending: Bytes::new(),
+                eof: false,
+                closed: end_stream,
+                raw: true,
+                _lease: lease,
+                _xhttp_flow: Some(flow),
+            };
+            if !initial.is_empty() {
+                out.write_all(initial).await?;
+                out.flush().await?;
             }
-            // 旧下载流仍持有旧连接；新 POST 可在另一条有界连接上继续同一 session。
-            *current = None;
-            *current = Some(self.acquire_flow().await?);
-        };
-        flow.0.active.fetch_add(1, Ordering::AcqRel);
-        flow.0.retune();
-        let lease = Lease(flow.0.clone());
-        drop(current);
-        let (response, send) = match flow.0.request(request, end_stream).await {
-            Ok(value) => value,
-            Err(error) => {
-                flow.0.broken.store(true, Ordering::Release);
-                return Err(error);
-            }
-        };
-        let mut out = GrpcStream {
-            response: Some(response),
-            send,
-            recv: None,
-            read: Vec::new(),
-            payload: Bytes::new(),
-            pending: Bytes::new(),
-            eof: false,
-            closed: end_stream,
-            raw: true,
-            _lease: lease,
-            _xhttp_flow: Some(flow),
-        };
-        if !initial.is_empty() {
-            out.write_all(initial).await?;
-            out.flush().await?;
+            return Ok(out);
         }
-        Ok(out)
     }
 }
 
@@ -1227,7 +1273,7 @@ pub struct GrpcStream {
     response: Option<h2::client::ResponseFuture>,
     send: h2::SendStream<Bytes>,
     recv: Option<h2::RecvStream>,
-    read: Vec<u8>,
+    read: bytes::BytesMut,
     payload: Bytes,
     pending: Bytes,
     eof: bool,
@@ -1291,6 +1337,10 @@ impl AsyncWrite for GrpcStream {
             } else {
                 frame(&data[..n])
             };
+            // 尽量立刻推入 h2 发送队列，省掉额外 poll/flush 往返。
+            if let Poll::Ready(Err(err)) = self.drain(cx) {
+                return Poll::Ready(Err(err));
+            }
         }
         Poll::Ready(Ok(n))
     }
@@ -1318,7 +1368,10 @@ impl AsyncRead for GrpcStream {
             return Poll::Ready(Ok(()));
         }
         if let Some(response) = &mut self.response {
-            let response = ready!(Pin::new(response).poll(cx)).map_err(io::Error::other)?;
+            let polled = ready!(Pin::new(response).poll(cx));
+            // 无论成功或失败都立刻取出，防止失败后被二次 poll 触发 h2 panic。
+            self.response = None;
+            let response = polled.map_err(io::Error::other)?;
             if self.raw {
                 if response.status() != http::StatusCode::OK {
                     return Poll::Ready(Err(invalid("HTTP/2 transport got a non-200 response")));
@@ -1342,7 +1395,6 @@ impl AsyncRead for GrpcStream {
                 }
             }
             self.recv = Some(response.into_body());
-            self.response = None;
         }
         if self.raw {
             // 响应体就是字节流：数据块直接交给调用方
@@ -1386,7 +1438,7 @@ impl AsyncRead for GrpcStream {
                 }
                 if self.read.len() >= 5 + n {
                     self.payload = payload(&self.read[5..5 + n])?;
-                    self.read.drain(..5 + n);
+                    self.read.advance(5 + n);
                     continue;
                 }
             }
@@ -1584,7 +1636,7 @@ impl PacketUpStream {
         let depth = spec.sc_max_buffered_posts.clamp(1, PACKET_INFLIGHT);
         // 队列容量比在途数多 1，保证 `try_send` 在在途数未满时一定成功（再多一条留给 Shutdown）。
         let (commands, rx) = tokio::sync::mpsc::channel(depth + 1);
-        let chunk_limit = if spec.uplink_data_placement == "body" {
+        let chunk_limit = if matches!(spec.uplink_data_placement.as_str(), "body" | "auto") {
             spec.sc_max_each_post_bytes
         } else {
             spec.uplink_chunk_size.min(spec.sc_max_each_post_bytes)

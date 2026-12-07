@@ -13,24 +13,16 @@ impl Drop for ControlledIo {
     }
 }
 impl PacketIo for ControlledIo {
-    fn send<'a>(
-        &'a self,
-        _: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            self.entered.notify_one();
-            if self.block {
-                std::future::pending().await
-            } else {
-                Ok(())
-            }
-        })
+    async fn send(&self, _: &[u8]) -> io::Result<()> {
+        self.entered.notify_one();
+        if self.block {
+            std::future::pending().await
+        } else {
+            Ok(())
+        }
     }
-    fn recv<'a>(
-        &'a mut self,
-        _: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(std::future::pending())
+    async fn recv(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        std::future::pending().await
     }
 }
 fn spec() -> KcpSpec {

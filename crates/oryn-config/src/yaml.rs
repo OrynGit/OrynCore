@@ -1,5 +1,6 @@
 //! 读取 YAML 值的辅助函数。
 
+use yaml_rust2::yaml::Hash;
 use yaml_rust2::Yaml;
 
 pub fn get<'a>(y: &'a Yaml, key: &str) -> Option<&'a Yaml> {
@@ -44,7 +45,15 @@ pub fn bool_of(y: &Yaml, key: &str) -> Option<bool> {
 pub fn int_of(y: &Yaml, key: &str) -> Option<i64> {
     match get(y, key)? {
         Yaml::Integer(i) => Some(*i),
-        Yaml::String(s) | Yaml::Real(s) => s.trim().parse::<f64>().ok().map(|f| f as i64),
+        Yaml::String(s) | Yaml::Real(s) => {
+            let s = s.trim();
+            s.parse::<i64>().ok().or_else(|| {
+                s.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f as i64)
+            })
+        }
         _ => None,
     }
 }
@@ -82,4 +91,20 @@ pub fn entries(y: &Yaml) -> Vec<(String, &Yaml)> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+pub(crate) fn st(s: impl Into<String>) -> Yaml {
+    Yaml::String(s.into())
+}
+
+pub(crate) fn set(h: &mut Hash, k: &str, v: Yaml) {
+    h.insert(st(k), v);
+}
+
+pub(crate) fn set_str(h: &mut Hash, k: &str, v: impl Into<String>) {
+    set(h, k, st(v));
+}
+
+pub(crate) fn yaml_list(items: Vec<String>) -> Yaml {
+    Yaml::Array(items.into_iter().map(Yaml::String).collect())
 }

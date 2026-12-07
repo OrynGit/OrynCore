@@ -6,18 +6,17 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use oryn_config::TargetAddr;
 use oryn_udp::{DatagramFactory, Datagrams};
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::inbox::{self, Inbox};
 use crate::{BoxStream, Dialer, Outbound, PacketConn};
 
-/// 队列容量（数据报个数）。队列满时丢弃，由上层协议重传。
-const QUEUE: usize = 256;
 const MAX_DATAGRAM: usize = 65535;
 
 pub(crate) struct ChainDialer(pub Arc<dyn Outbound>);
@@ -35,44 +34,72 @@ pub(crate) struct ChainDatagrams(pub Arc<dyn Outbound>);
 impl DatagramFactory for ChainDatagrams {
     async fn bind(&self, peer: SocketAddr) -> io::Result<Arc<dyn Datagrams>> {
         let conn: Arc<dyn PacketConn> = Arc::from(self.0.bind_udp(&TargetAddr::Ip(peer)).await?);
-        let (out_tx, mut out_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(QUEUE);
-        let (in_tx, in_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(QUEUE);
+        let out_q = Arc::new(Inbox::<(Vec<u8>, SocketAddr)>::with_bytes(
+            inbox::SESSION_PACKETS,
+            inbox::SESSION_BYTES,
+        ));
+        let in_q = Arc::new(Inbox::<(Vec<u8>, SocketAddr)>::with_bytes(
+            inbox::SESSION_PACKETS,
+            inbox::SESSION_BYTES,
+        ));
+        let closed = Arc::new(AtomicBool::new(false));
         let sender = {
             let conn = conn.clone();
+            let out_q = out_q.clone();
+            let in_q = in_q.clone();
+            let closed = closed.clone();
             tokio::spawn(async move {
-                while let Some((data, dest)) = out_rx.recv().await {
-                    // 单个数据报发送失败不拆通道：UDP 语义
-                    let _ = conn.send_to(&data, &TargetAddr::Ip(dest)).await;
+                while let Some((data, dest)) = out_q.recv().await {
+                    // 瞬时错误按 UDP 语义丢弃；永久性隧道断连须结束通道，避免上层长期黑洞
+                    if let Err(err) = conn.send_to(&data, &TargetAddr::Ip(dest)).await {
+                        if !crate::is_transient_udp_send_error(&err) {
+                            break;
+                        }
+                    }
                 }
+                closed.store(true, Ordering::Release);
+                out_q.close();
+                in_q.close();
             })
         };
         // 独立任务读取，避免调用方的 select! 取消 recv_from 时丢数据报
-        let receiver = tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_DATAGRAM];
-            while let Ok((n, from)) = conn.recv_from(&mut buf).await {
-                if let TargetAddr::Ip(addr) = from {
-                    if in_tx.try_send((buf[..n].to_vec(), addr)).is_err() && in_tx.is_closed() {
-                        break;
+        let receiver = {
+            let out_q = out_q.clone();
+            let in_q = in_q.clone();
+            let closed = closed.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; MAX_DATAGRAM];
+                while let Ok((n, from)) = conn.recv_from(&mut buf).await {
+                    if let TargetAddr::Ip(addr) = from {
+                        let _ = in_q.try_send_sized((buf[..n].to_vec(), addr), n);
                     }
                 }
-            }
-        });
+                closed.store(true, Ordering::Release);
+                out_q.close();
+                in_q.close();
+            })
+        };
         Ok(Arc::new(ChainChannel {
-            tx: out_tx,
-            rx: tokio::sync::Mutex::new(in_rx),
+            tx: out_q,
+            rx: in_q,
+            closed,
             tasks: vec![sender, receiver],
         }))
     }
 }
 
 struct ChainChannel {
-    tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
-    rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    tx: Arc<Inbox<(Vec<u8>, SocketAddr)>>,
+    rx: Arc<Inbox<(Vec<u8>, SocketAddr)>>,
+    closed: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Drop for ChainChannel {
     fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.tx.close();
+        self.rx.close();
         for task in &self.tasks {
             task.abort();
         }
@@ -82,15 +109,17 @@ impl Drop for ChainChannel {
 #[async_trait]
 impl Datagrams for ChainChannel {
     fn try_send_to(&self, buf: &[u8], peer: SocketAddr) -> io::Result<()> {
-        match self.tx.try_send((buf.to_vec(), peer)) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
+        // 队列满按 UDP 语义丢弃，由上层协议重传
+        let _ = self.tx.try_send_sized((buf.to_vec(), peer), buf.len());
+        Ok(())
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut rx = self.rx.lock().await;
-        let (data, from) = rx
+        let (data, from) = self
+            .rx
             .recv()
             .await
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;

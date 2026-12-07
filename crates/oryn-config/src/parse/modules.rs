@@ -216,28 +216,30 @@ pub fn mitm(root: &Yaml) -> crate::MitmSpec {
 /// 模块规则仍交给同一个配置编译器，不能在 HTTP 数据面新增策略中心。
 pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError> {
     use super::rules;
-    use crate::{Policy, RuleKind};
+    use crate::RuleKind;
     let mut b = Builder {
-        outbounds: config.outbounds.clone(),
-        names: config
-            .outbounds
-            .iter()
-            .enumerate()
-            .map(|(i, o)| (o.name.clone(), i))
-            .collect(),
+        outbounds: std::mem::take(&mut config.outbounds),
+        names: Default::default(),
         ignored: Default::default(),
-        providers: config.providers.clone(),
-        provider_names: config
-            .providers
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.name.clone(), i))
-            .collect(),
+        providers: std::mem::take(&mut config.providers),
+        provider_names: Default::default(),
         ignored_providers: Default::default(),
         warnings: vec![],
         pending_dialers: vec![],
         ..Default::default()
     };
+    b.names = b
+        .outbounds
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.name.clone(), i))
+        .collect();
+    b.provider_names = b
+        .providers
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.clone(), i))
+        .collect();
     let mut surge = vec![];
     let mut loon = vec![];
     for spec in &config.modules {
@@ -290,7 +292,7 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                 .filter(|o| o == "no-resolve" || o == "src")
                 .map(|o| format!(",{o}"))
                 .collect::<String>();
-            lines.push(Yaml::String(format!("{ty},{v},{policy}{options}")));
+            lines.push(format!("{ty},{v},{policy}{options}"));
         }
         if dropped_final {
             b.warn(format!(
@@ -302,9 +304,14 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                 "module {label}: policy PROXY is not defined; its rules use GLOBAL (set policy-map PROXY to choose)"
             ));
         }
-        let mut root = yaml_rust2::yaml::Hash::new();
-        root.insert(Yaml::String("rules".into()), Yaml::Array(lines));
-        let added = rules::parse(&Yaml::Hash(root), &mut b)?;
+        let added = match rules::parse_lines(lines, &mut b, false) {
+            Ok(added) => added,
+            Err(e) => {
+                config.outbounds = b.outbounds;
+                config.providers = b.providers;
+                return Err(e);
+            }
+        };
         let dest = if m.format != ModuleFormat::Loon {
             &mut surge
         } else {
@@ -372,18 +379,7 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                 let mut front = Vec::new();
                 for (insert, raw) in hosts {
                     let host = raw.trim();
-                    let entry = if host == "*" {
-                        Some(crate::FakeIpFilter::Glob("*".into()))
-                    } else if let Some(rest) = host.strip_prefix("+.") {
-                        if rest.contains('*') {
-                            Some(crate::FakeIpFilter::Glob(format!("*.{rest}")))
-                        } else {
-                            crate::DomainPattern::parse(host).map(crate::FakeIpFilter::Domain)
-                        }
-                    } else {
-                        crate::DomainPattern::parse(host).map(crate::FakeIpFilter::Domain)
-                    };
-                    let Some(entry) = entry else {
+                    let Some(entry) = super::parse_fake_ip_filter_entry(host) else {
                         b.warn(format!(
                             "module {label}: invalid {key} pattern `{host}` ignored"
                         ));
@@ -401,13 +397,13 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
                 config.dns.fake_ip_filter.splice(0..0, front);
                 continue;
             }
-            let target = match key {
-                "force-http-engine-hosts" => &mut config.force_http_hosts,
-                "always-raw-tcp-hosts" => &mut config.raw_tcp_hosts,
-                _ => {
-                    b.warn(format!("unsupported module General field {key}"));
-                    continue;
-                }
+            let target = if key.eq_ignore_ascii_case("force-http-engine-hosts") {
+                &mut config.force_http_hosts
+            } else if key.eq_ignore_ascii_case("always-raw-tcp-hosts") {
+                &mut config.raw_tcp_hosts
+            } else {
+                b.warn(format!("unsupported module General field {key}"));
+                continue;
             };
             let (prefixed, hosts) = prefixed_hosts(value);
             // 不带前缀时也按追加处理：整体覆盖会让后加载的模块静默清掉主配置与其他模块的
@@ -419,99 +415,101 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
             }
             merge_hosts(target, hosts);
         }
+        let mut added_forward = Vec::new();
+        let mut added_hosts = Vec::new();
         for line in &m.hosts {
-            if let Some((k, v)) = line.split_once('=') {
-                let Some(p) = crate::DomainPattern::parse(k.trim()) else {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let Some(p) = crate::DomainPattern::parse(k.trim()) else {
+                b.warn(format!(
+                    "module {label}: invalid Host pattern `{}` ignored",
+                    k.trim()
+                ));
+                continue;
+            };
+            let trimmed = v.trim();
+            if let Some(rest) = trimmed
+                .get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("server:"))
+                .map(|_| trimmed[7..].trim())
+            {
+                if config.dns.forward.len() + added_forward.len() >= super::MAX_HOSTS {
                     b.warn(format!(
-                        "module {label}: invalid Host pattern `{}` ignored",
-                        k.trim()
+                        "module {label}: dns forward entries exceed {}; remaining host server rules ignored",
+                        super::MAX_HOSTS
                     ));
                     continue;
-                };
-                let trimmed = v.trim();
-                if let Some(rest) = trimmed
-                    .strip_prefix("server:")
-                    .or_else(|| trimmed.strip_prefix("SERVER:"))
-                    .or_else(|| {
-                        trimmed
-                            .get(..7)
-                            .filter(|p| p.eq_ignore_ascii_case("server:"))
-                            .map(|_| &trimmed[7..])
-                    })
-                {
-                    let rest = rest.trim();
-                    if rest.eq_ignore_ascii_case("system") || rest.eq_ignore_ascii_case("syslib") {
-                        config.dns.forward.insert(
-                            0,
-                            crate::ForwardRule {
-                                matcher: crate::ForwardMatch::Pattern(p),
-                                target: crate::ForwardTarget::Bootstrap,
-                                text: line.clone(),
-                            },
-                        );
-                    } else {
-                        let mut servers = Vec::new();
-                        for raw in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            match super::dns::parse_server(raw, &b) {
-                                Ok(server) => servers.push(server),
-                                Err(e) => b.warn(format!(
-                                    "module {label}: invalid Host DNS server `{raw}`: {e}"
-                                )),
-                            }
-                        }
-                        if !servers.is_empty() {
-                            config.dns.forward.insert(
-                                0,
-                                crate::ForwardRule {
-                                    matcher: crate::ForwardMatch::Pattern(p),
-                                    target: crate::ForwardTarget::Servers(servers),
-                                    text: line.clone(),
-                                },
-                            );
+                }
+                if rest.eq_ignore_ascii_case("system") || rest.eq_ignore_ascii_case("syslib") {
+                    added_forward.push(crate::ForwardRule {
+                        matcher: crate::ForwardMatch::Pattern(p),
+                        target: crate::ForwardTarget::Bootstrap,
+                        text: line.clone(),
+                    });
+                } else {
+                    let mut servers = Vec::new();
+                    for raw in rest.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        match super::dns::parse_server(raw, &b) {
+                            Ok(server) => servers.push(server),
+                            Err(e) => b.warn(format!(
+                                "module {label}: invalid Host DNS server `{raw}`: {e}"
+                            )),
                         }
                     }
-                    continue;
-                }
-                {
-                    let ips = v
-                        .split(',')
-                        .filter_map(|x| {
-                            let item = x.trim();
-                            // 跳过 Loon/Surge Host 附加选项（如 `use-in-proxy=true`）。
-                            if item.is_empty()
-                                || item.split_once('=').is_some_and(|(ok, _)| {
-                                    ok.trim().eq_ignore_ascii_case("use-in-proxy")
-                                })
-                            {
-                                return None;
-                            }
-                            match item.parse() {
-                                Ok(ip) => Some(ip),
-                                Err(_) => {
-                                    b.warn(format!(
-                                        "module {label}: invalid Host IP `{item}` ignored"
-                                    ));
-                                    None
-                                }
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    if !ips.is_empty() {
-                        config.hosts.insert(
-                            0,
-                            crate::HostEntry {
-                                pattern: p,
-                                value: crate::HostValue::Ips(ips),
-                            },
-                        );
-                    } else {
-                        b.warn(format!(
-                            "module Host value {v} requires DNS script or server mapping"
-                        ));
+                    if !servers.is_empty() {
+                        added_forward.push(crate::ForwardRule {
+                            matcher: crate::ForwardMatch::Pattern(p),
+                            target: crate::ForwardTarget::Servers(servers),
+                            text: line.clone(),
+                        });
                     }
                 }
+                continue;
+            }
+            if config.hosts.len() + added_hosts.len() >= super::MAX_HOSTS {
+                b.warn(format!(
+                    "module {label}: hosts entries exceed {}; remaining host entries ignored",
+                    super::MAX_HOSTS
+                ));
+                continue;
+            }
+            let ips = v
+                .split(',')
+                .filter_map(|x| {
+                    let item = x.trim();
+                    // 跳过 Loon/Surge Host 附加选项（如 `use-in-proxy=true`）。
+                    if item.is_empty()
+                        || item
+                            .split_once('=')
+                            .is_some_and(|(ok, _)| ok.trim().eq_ignore_ascii_case("use-in-proxy"))
+                    {
+                        return None;
+                    }
+                    match item.parse() {
+                        Ok(ip) => Some(ip),
+                        Err(_) => {
+                            b.warn(format!(
+                                "module {label}: invalid Host IP `{item}` ignored"
+                            ));
+                            None
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            if !ips.is_empty() {
+                added_hosts.push(crate::HostEntry {
+                    pattern: p,
+                    value: crate::HostValue::Ips(ips),
+                });
+            } else {
+                b.warn(format!(
+                    "module Host value {v} requires DNS script or server mapping"
+                ));
             }
         }
+        config.dns.forward.splice(0..0, added_forward);
+        config.hosts.splice(0..0, added_hosts);
     }
     let final_pos = config
         .rules
@@ -520,10 +518,9 @@ pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError
         .unwrap_or(config.rules.len());
     config.rules.splice(final_pos..final_pos, loon);
     config.rules.splice(0..0, surge);
+    config.outbounds = b.outbounds;
     config.providers = b.providers;
     config.warnings.extend(b.warnings);
-    // 拒绝动作的 HTTP 内容由 Inspector 处理；Flow 层继续只有 Outbound。
-    let _ = Policy::Pass;
     Ok(())
 }
 

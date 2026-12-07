@@ -64,6 +64,7 @@ pub struct DatabaseStatus {
     source: RefCell<Option<String>>,
     error: RefCell<Option<String>>,
     updating: Cell<bool>,
+    last_ok: Cell<bool>,
     token: Cell<u64>,
     cancel: RefCell<tokio::sync::watch::Sender<bool>>,
     task: RefCell<Option<JoinHandle<()>>>,
@@ -77,6 +78,7 @@ impl Default for DatabaseStatus {
             source: RefCell::new(None),
             error: RefCell::new(None),
             updating: Cell::new(false),
+            last_ok: Cell::new(false),
             token: Cell::new(0),
             cancel: RefCell::new(tokio::sync::watch::channel(false).0),
             task: RefCell::new(None),
@@ -107,6 +109,7 @@ impl DatabaseStatus {
             let _ = std::fs::remove_file(path);
         }
         self.updating.set(false);
+        self.last_ok.set(false);
         self.done.notify_waiters();
     }
 }
@@ -221,14 +224,17 @@ async fn update_loop(
         let ok = if kind.status(&ctx).updating.get() {
             // 已有同 URL 的在途下载（如跨越无关热重载保留下来），等待其完成后检查结果。
             kind.status(&ctx).done.notified().await;
-            kind.db(&ctx).is_loaded()
-                && kind.status(&ctx).source.borrow().as_deref() == expected_url.as_deref()
+            let status = kind.status(&ctx);
+            status.last_ok.get()
+                && status.source.borrow().as_deref() == expected_url.as_deref()
         } else {
             match start_download(&ctx, kind) {
                 Some(rx) => rx.await.unwrap_or(false),
                 None => {
                     kind.status(&ctx).done.notified().await;
-                    kind.db(&ctx).is_loaded()
+                    let status = kind.status(&ctx);
+                    status.last_ok.get()
+                        && status.source.borrow().as_deref() == expected_url.as_deref()
                 }
             }
         };
@@ -331,7 +337,7 @@ async fn download_guarded(
         permit = mutex.lock_owned() => permit,
     };
     let result = async {
-        let (url, routing, direct) = {
+        let (url, routing, dns, direct) = {
             let ctx = ctx_weak.upgrade().ok_or("engine stopped")?;
             let current = ctx.state();
             (
@@ -339,6 +345,7 @@ async fn download_guarded(
                     .ok_or("database URL is not configured")?
                     .to_string(),
                 current.routing.clone(),
+                ctx.dns.clone(),
                 current.config.direct_index(),
             )
         };
@@ -357,9 +364,12 @@ async fn download_guarded(
         let download = async {
             match guard.temp.as_ref() {
                 Some(tmp) => {
-                    get_via_file(&routing, direct, ProviderVia::Rules, &url, &opts, tmp).await
+                    get_via_file(&routing, Some(&dns), direct, ProviderVia::Rules, &url, &opts, tmp)
+                        .await
                 }
-                None => get_via(&routing, direct, ProviderVia::Rules, &url, &opts).await,
+                None => {
+                    get_via(&routing, Some(&dns), direct, ProviderVia::Rules, &url, &opts).await
+                }
             }
         };
         let resp = tokio::select! {
@@ -406,6 +416,7 @@ async fn download_guarded(
     if let Some(ctx) = ctx_weak.upgrade() {
         let status = kind.status(&ctx);
         if status.token.get() == guard.token {
+            status.last_ok.set(result.is_ok());
             if let Err(e) = &result {
                 warn!("{} database update failed: {e}", kind.name());
                 *status.error.borrow_mut() = Some(e.clone());

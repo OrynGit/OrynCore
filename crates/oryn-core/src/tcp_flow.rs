@@ -202,7 +202,6 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                 || !state.http_plan.is_empty() && matches!(destination.port(), 80 | 443 | 8080)
                 || force_http);
         if inspect && first.is_empty() {
-            let mut buf = [0u8; 4096];
             // 已知命中 MITM 的主机多等一会儿，避免预建连接或冷启动慢发 ClientHello 在 500ms 后
             // 静默退化为原始 TCP 直通；未确认域名但处于 MITM 端口的连接等待 1.5s 读取 SNI。
             let wait = if mitm {
@@ -212,14 +211,10 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             } else {
                 Duration::from_millis(500)
             };
-            match tokio::time::timeout(wait, stream.read(&mut buf)).await {
-                Ok(Ok(0)) => {
-                    // 客户端未发送任何字节即关闭，不必再拨上游。
-                    return;
-                }
-                Ok(Ok(n)) => first.extend_from_slice(&buf[..n]),
-                Ok(Err(_)) => return,
-                Err(_) => {}
+            let deadline = tokio::time::Instant::now() + wait;
+            if let Ok(0) = sniff::read_once_into(&mut stream, &mut first, deadline, 4096).await {
+                // 客户端未发送任何字节即关闭或出错，不必再拨上游。
+                return;
             }
         }
         if inspect && first.first() == Some(&22) {
@@ -255,9 +250,8 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                         break;
                     }
                     oryn_sniff::Sniff::NeedMore if first.len() < 16384 => {
-                        let mut buf = [0u8; 2048];
-                        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-                            Ok(Ok(n)) if n > 0 => first.extend_from_slice(&buf[..n]),
+                        match sniff::read_once_into(&mut stream, &mut first, deadline, 16384).await {
+                            Ok(n) if n > 0 => {}
                             _ => break,
                         }
                     }
@@ -410,11 +404,14 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         result = resolved.leaf.connect_tcp(&target) => result,
         _ = conn.cancelled() => Err(io::Error::other("closed by policy switch")),
     };
+    let is_direct = resolved.leaf.kind() == "direct";
     match connected {
         Ok(remote) => {
             conn.set_actual_outbound(resolved.leaf.actual_tag());
             conn.set_connect_ms(connect_started.elapsed());
-            ctx.local_ipv6.connected(destination.ip());
+            if is_direct {
+                ctx.local_ipv6.connected(destination.ip());
+            }
             let mut remote = remote;
             if !first.is_empty() {
                 if let Err(e) = async {
@@ -452,8 +449,10 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             }
         }
         Err(e) => {
-            ctx.local_ipv6
-                .connect_failed(&ctx, destination.ip(), &e, connect_started.elapsed());
+            if is_direct {
+                ctx.local_ipv6
+                    .connect_failed(&ctx, destination.ip(), &e, connect_started.elapsed());
+            }
             warn!("TCP #{id} {label} via {chain} failed to connect: {e}");
             conn.set_error(&e);
             stream.abort();

@@ -19,18 +19,15 @@ use oryn_quic::{Congestion, QuicClient, QuicParams, MAX_BIDI};
 
 use crate::{
     inbox::{self, Inbox},
+    invalid, quic_connection,
     reassembly::Reassembly,
-    resolve_target,
-    slots::{Counted, HeldStream, Slots},
-    BoxStream, Outbound, PacketConn, QuicControl, Resolver,
+    slots::{HeldStream, Slots},
+    BoxStream, Outbound, PacketConn, QuicAuthGuard, QuicControl, Resolver,
+    QUIC_FRAG_WAIT as FRAG_WAIT, QUIC_MAX_FRAGMENTS as MAX_FRAGMENTS,
+    QUIC_PENDING_PER_SESSION as PENDING_PER_SESSION,
+    QUIC_REASSEMBLY_BUDGET as REASSEMBLY_BUDGET, QUIC_UDP_MAX_SESSIONS as MAX_SESSIONS,
 };
 
-const MAX_SESSIONS: usize = 32;
-const REASSEMBLY_BUDGET: usize = 128 * 1024;
-const MAX_FRAGMENTS: u8 = 16;
-const FRAG_WAIT: Duration = Duration::from_secs(3);
-/// 每个关联 ID 同时等待重组的包数。
-const PENDING_PER_SESSION: usize = 4;
 /// 分片帧固定头：版本、命令、关联 ID、包 ID、总片数、片序号、长度（地址另算）。
 const UDP_HEADER: usize = 10;
 /// quic 模式下单条单向流承载的 UDP 包（含头）上限与读取期限。
@@ -44,7 +41,7 @@ pub struct TuicOutbound {
     quic: Arc<QuicClient>,
     streams: Slots,
     authed: tokio::sync::Mutex<Option<usize>>,
-    auth_tasks: Slots,
+    auth_task: Mutex<Option<tokio::task::AbortHandle>>,
     udp: Arc<Mutex<Option<Arc<UdpHub>>>>,
 }
 
@@ -60,26 +57,19 @@ impl TuicOutbound {
             oryn_config::QuicCongestion::Cubic => Congestion::Cubic,
             oryn_config::QuicCongestion::NewReno => Congestion::NewReno,
         };
-        let alpn = spec
+        let mut params = QuicParams::new(datagrams);
+        params.alpn = spec
             .tls
             .alpn
             .iter()
             .map(|item| item.as_bytes().to_vec())
             .collect();
-        let quic = QuicClient::new(QuicParams {
-            datagrams,
-            alpn,
-            skip_verify: spec.tls.skip_cert_verify,
-            fingerprint: spec.tls.fingerprint,
-            disable_sni: spec.disable_sni,
-            congestion,
-            brutal_rate: None,
-            obfs: None,
-            hop: None,
-            rendezvous: None,
-            zero_rtt: spec.reduce_rtt,
-            keep_alive: None,
-        });
+        params.skip_verify = spec.tls.skip_cert_verify;
+        params.fingerprint = spec.tls.fingerprint;
+        params.disable_sni = spec.disable_sni;
+        params.congestion = congestion;
+        params.zero_rtt = spec.reduce_rtt;
+        let quic = QuicClient::new(params);
         Arc::new(Self {
             name,
             spec,
@@ -87,26 +77,20 @@ impl TuicOutbound {
             quic,
             streams: Slots::default(),
             authed: tokio::sync::Mutex::new(None),
-            auth_tasks: Slots::default(),
+            auth_task: Mutex::new(None),
             udp: Arc::new(Mutex::new(None)),
         })
     }
 
     async fn connection(&self) -> io::Result<quinn::Connection> {
-        let addrs = resolve_target(self.resolver.as_ref(), &self.spec.server).await?;
-        let addr = *addrs
-            .first()
-            .ok_or_else(|| io::Error::other("cannot resolve tuic server"))?;
-        let name = self
-            .spec
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| match &self.spec.server {
-                TargetAddr::Domain(host, _) => host.clone(),
-                TargetAddr::Ip(ip) => ip.ip().to_string(),
-            });
-        let conn = self.quic.connection(addr.ip(), &name, addr.port()).await?;
+        let conn = quic_connection(
+            &self.quic,
+            self.resolver.as_ref(),
+            &self.spec.server,
+            self.spec.tls.sni.as_deref(),
+            "cannot resolve tuic server",
+        )
+        .await?;
         self.authenticate(&conn).await?;
         Ok(conn)
     }
@@ -123,19 +107,17 @@ impl TuicOutbound {
         if authed.as_ref() == Some(&id) {
             return Ok(());
         }
-        let guard = AuthGuard(Some(conn.clone()));
+        let guard = QuicAuthGuard::new(conn.clone(), 0, b"auth");
         match self.quic.handshake(conn) {
             Some(mut handshake) => {
                 let conn = conn.clone();
                 let uuid = self.spec.uuid;
                 let password = self.spec.password.clone();
-                // 保留 0-RTT 先发请求的行为，但每个出站至多一个认证驱动，且有期限。
-                let slot = self
-                    .auth_tasks
-                    .acquire(1)
-                    .ok_or_else(|| io::Error::other("tuic authentication driver busy"))?;
-                tokio::spawn(async move {
-                    let _slot = slot;
+                // 保留 0-RTT 先发请求的行为；新连接认证前中止旧连接残留的 0-RTT 认证任务，避免快速重连误报 busy。
+                if let Some(old) = self.auth_task.lock().unwrap().take() {
+                    old.abort();
+                }
+                let handle = tokio::spawn(async move {
                     let mut guard = guard;
                     let auth = async {
                         handshake
@@ -148,9 +130,10 @@ impl TuicOutbound {
                         tokio::time::timeout(UNI_READ_TIMEOUT, auth).await,
                         Ok(Ok(()))
                     ) {
-                        guard.0 = None;
+                        guard.disarm();
                     }
                 });
+                *self.auth_task.lock().unwrap() = Some(handle.abort_handle());
             }
             None => {
                 let mut guard = guard;
@@ -162,21 +145,23 @@ impl TuicOutbound {
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "tuic authentication timed out")
                 })??;
-                guard.0 = None;
+                guard.disarm();
             }
         }
         *authed = Some(id);
+        self.udp.lock().unwrap().take();
         self.spawn_heartbeat(conn.clone());
         Ok(())
     }
 
-    /// 心跳只在有活动任务（TCP 流或这条连接上的 UDP 关联）时发送：没有任务时让连接按
+    /// 心跳只在有活动任务（TCP 流或这条连接上的 UDP 关联）且未休眠时发送：没有任务时让连接按
     /// QUIC 空闲超时自然关闭，不为空连接持续耗电（docs/protocols/tuic.md）。
     fn spawn_heartbeat(&self, conn: quinn::Connection) {
         if self.quic.is_asleep() {
             return;
         }
-        let interval = Duration::from_millis(self.spec.heartbeat_ms);
+        let interval = Duration::from_millis(self.spec.heartbeat_ms.max(100));
+        let quic = self.quic.clone();
         let streams = self.streams.clone();
         let udp = self.udp.clone();
         tokio::spawn(async move {
@@ -184,9 +169,15 @@ impl TuicOutbound {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await;
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = conn.closed() => break,
+                    _ = ticker.tick() => {}
+                }
                 if conn.close_reason().is_some() {
                     break;
+                }
+                if quic.is_asleep() {
+                    continue;
                 }
                 let udp_active = udp.lock().unwrap().as_ref().is_some_and(|hub| {
                     hub.conn.stable_id() == id && !hub.sessions.lock().unwrap().is_empty()
@@ -238,10 +229,7 @@ impl Outbound for TuicOutbound {
             }
             _ => open_tcp(&conn, target).await?,
         };
-        Ok(HeldStream::boxed(
-            Counted::boxed(stream, slot),
-            self.quic.clone(),
-        ))
+        Ok(HeldStream::boxed(stream, (slot, self.quic.clone())))
     }
     async fn bind_udp(&self, first_target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
         if !self.spec.udp {
@@ -269,16 +257,6 @@ impl Outbound for TuicOutbound {
     }
 }
 
-/// 部分写入、错误和取消均关闭连接，不能在同一连接重新写认证来掩盖半帧。
-struct AuthGuard(Option<quinn::Connection>);
-impl Drop for AuthGuard {
-    fn drop(&mut self) {
-        if let Some(conn) = &self.0 {
-            conn.close(0u32.into(), b"auth");
-        }
-    }
-}
-
 async fn send_auth(conn: &quinn::Connection, uuid: &[u8; 16], password: &str) -> io::Result<()> {
     let mut token = [0u8; 32];
     conn.export_keying_material(&mut token, uuid, password.as_bytes())
@@ -294,21 +272,28 @@ async fn send_auth(conn: &quinn::Connection, uuid: &[u8; 16], password: &str) ->
     Ok(())
 }
 
-async fn open_tcp(conn: &quinn::Connection, target: &TargetAddr) -> io::Result<BoxStream> {
+async fn open_tcp(
+    conn: &quinn::Connection,
+    target: &TargetAddr,
+) -> io::Result<tokio::io::Join<quinn::RecvStream, quinn::SendStream>> {
+    let mut header = Vec::with_capacity(24);
+    header.extend_from_slice(&[0x05, 0x01]);
+    write_addr(&mut header, target)?;
     let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
-    let mut header = vec![0x05, 0x01];
-    write_addr(&mut header, target);
     send.write_all(&header).await.map_err(io::Error::other)?;
-    Ok(Box::new(tokio::io::join(recv, send)))
+    Ok(tokio::io::join(recv, send))
 }
 
-fn write_addr(out: &mut Vec<u8>, target: &TargetAddr) {
+fn write_addr(out: &mut Vec<u8>, target: &TargetAddr) -> io::Result<()> {
     match target {
         TargetAddr::Domain(host, port) => {
-            out.push(0x00);
             let host = host.as_bytes();
-            out.push(host.len().min(255) as u8);
-            out.extend_from_slice(&host[..host.len().min(255)]);
+            if host.len() > 255 {
+                return Err(invalid("tuic domain exceeds 255 bytes"));
+            }
+            out.push(0x00);
+            out.push(host.len() as u8);
+            out.extend_from_slice(host);
             out.extend_from_slice(&port.to_be_bytes());
         }
         TargetAddr::Ip(addr) => match addr.ip() {
@@ -324,6 +309,7 @@ fn write_addr(out: &mut Vec<u8>, target: &TargetAddr) {
             }
         },
     }
+    Ok(())
 }
 
 type SessionInbox = Arc<Inbox<(Vec<u8>, TargetAddr)>>;
@@ -364,7 +350,7 @@ impl TuicOutbound {
 }
 
 impl UdpHub {
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn open(
         self: &Arc<Self>,
         mode: UdpRelayMode,
@@ -441,53 +427,62 @@ impl UdpHub {
                     Ok(Some(n)) if n > 0 => {
                         data.extend_from_slice(&buf[..n]);
                         if data.len() > UNI_PACKET_LIMIT {
-                            return false;
+                            return None;
                         }
                         // TUIC 的长度字段标出完整帧。对端可能延迟 FIN；完整帧一到就交付并
                         // 停止读取，让 QUIC 尽早归还单向流额度。
-                        if complete_uni_frame(&data) {
-                            return true;
+                        if let Some(parsed) = complete_uni_frame(&data) {
+                            return Some(parsed);
                         }
                     }
-                    Ok(_) => return false,
-                    Err(_) => return false,
+                    Ok(_) | Err(_) => return None,
                 }
             }
         };
-        if tokio::time::timeout(UNI_READ_TIMEOUT, read)
-            .await
-            .unwrap_or(false)
-        {
-            self.ingest(&data);
+        if let Ok(Some(parsed)) = tokio::time::timeout(UNI_READ_TIMEOUT, read).await {
+            self.ingest_parsed(&data, parsed);
         }
         let _ = recv.stop(quinn::VarInt::from_u32(0));
     }
 
     fn ingest(&self, data: &[u8]) {
-        let Some((assoc, pkt, total, frag, size, addr, header)) = parse_fragment(data) else {
-            return;
-        };
-        // 未知关联不能进入重组表；否则攻击者可用随机 assoc 消耗全局
-        // 分片/元数据预算，且完成后也无法投递。
-        if !self.sessions.lock().unwrap().contains_key(&assoc) {
-            return;
-        }
-        let start = 10 + header;
-        let payload = data[start..start + size].to_vec();
-        let done = self
-            .reassembly
-            .lock()
-            .unwrap()
-            .insert(assoc, pkt, frag, total, addr, payload);
-        if let Some((body, addr)) = done {
-            self.deliver(assoc, body, addr);
+        if let Some(parsed) = parse_fragment(data) {
+            self.ingest_parsed(data, parsed);
         }
     }
 
-    fn deliver(&self, assoc: u16, payload: Vec<u8>, addr: TargetAddr) {
-        if let Some(tx) = self.sessions.lock().unwrap().get(&assoc).cloned() {
-            let bytes = payload.len();
-            let _ = tx.try_send_sized((payload, addr), bytes);
+    fn ingest_parsed(&self, data: &[u8], parsed: ParsedFragment) {
+        let (assoc, pkt, total, frag, size, addr, header) = parsed;
+        // 未知关联不能进入重组表；持一次锁取出发送端，未分片包跳过重组锁。
+        let tx = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(tx) = sessions.get(&assoc).cloned() else {
+                return;
+            };
+            if total == 1 {
+                drop(sessions);
+                if frag == 0 && size <= REASSEMBLY_BUDGET {
+                    if let Some(addr) = addr {
+                        let start = 10 + header;
+                        let payload = data[start..start + size].to_vec();
+                        let _ = tx.try_send_sized((payload, addr), size);
+                    }
+                }
+                return;
+            }
+            let start = 10 + header;
+            let payload = data[start..start + size].to_vec();
+            let done = self
+                .reassembly
+                .lock()
+                .unwrap()
+                .insert(assoc, pkt, frag, total, addr, payload);
+            drop(sessions);
+            (tx, done)
+        };
+        if let (tx, Some((body, addr))) = tx {
+            let bytes = body.len();
+            let _ = tx.try_send_sized((body, addr), bytes);
         }
     }
 }
@@ -528,9 +523,9 @@ fn parse_fragment(data: &[u8]) -> Option<ParsedFragment> {
     Some((assoc, packet, total, frag, size, addr, header))
 }
 
-fn complete_uni_frame(data: &[u8]) -> bool {
+fn complete_uni_frame(data: &[u8]) -> Option<ParsedFragment> {
     if data.len() < 11 || data[..2] != [0x05, 0x02] {
-        return false;
+        return None;
     }
     let header = match (data[7], data[10]) {
         (0, 0x00) => data.get(11).map(|len| 4 + *len as usize),
@@ -538,10 +533,11 @@ fn complete_uni_frame(data: &[u8]) -> bool {
         (0, 0x02) => Some(19),
         (1.., 0xff) => Some(1),
         _ => None,
-    };
-    let Some(header) = header else { return false };
+    }?;
     let size = u16::from_be_bytes([data[8], data[9]]) as usize;
-    data.len() == 10 + header + size && parse_fragment(data).is_some()
+    (data.len() == 10 + header + size)
+        .then(|| parse_fragment(data))
+        .flatten()
 }
 
 struct TuicPacket {
@@ -562,39 +558,59 @@ fn next_session_id<T>(sessions: &HashMap<u16, T>, start: u16) -> Option<u16> {
         .find(|candidate| !sessions.contains_key(candidate))
 }
 
+/// 单向 UDP 流写出取消守卫：若发送中途被取消或出错，立即 RESET_STREAM 避免半帧占着对端单向流额度。
+struct UniResetGuard(Option<quinn::SendStream>);
+impl Drop for UniResetGuard {
+    fn drop(&mut self) {
+        if let Some(mut send) = self.0.take() {
+            let _ = send.reset(0u32.into());
+        }
+    }
+}
+
 #[async_trait]
 impl PacketConn for TuicPacket {
     async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> io::Result<()> {
         if buf.len() > REASSEMBLY_BUDGET {
             return Err(io::Error::other("tuic udp packet is too large"));
         }
-        let mut address = Vec::new();
-        write_addr(&mut address, target);
+        let mut address = Vec::with_capacity(24);
+        write_addr(&mut address, target)?;
         // 两种模式都按 max-udp-relay-packet-size 切片；native 模式每片还必须装进一个 QUIC 数据报
         let room = match self.mode {
             UdpRelayMode::Native => {
                 let datagram = self.hub.conn.max_datagram_size().unwrap_or(1200);
-                datagram
-                    .saturating_sub(UDP_HEADER + address.len())
-                    .clamp(1, self.max_packet.max(1))
+                let overhead = UDP_HEADER + address.len();
+                if overhead >= datagram {
+                    return Err(io::Error::other("tuic udp host exceeds datagram size"));
+                }
+                (datagram - overhead).min(self.max_packet.max(1))
             }
             UdpRelayMode::Quic => self.max_packet.max(1),
         };
-        let pieces = if buf.is_empty() {
-            vec![buf]
+        let total = if buf.is_empty() {
+            1
         } else {
-            buf.chunks(room).collect::<Vec<_>>()
+            buf.len().div_ceil(room)
         };
-        if pieces.len() > usize::from(MAX_FRAGMENTS) {
+        if total > usize::from(MAX_FRAGMENTS) {
             return Err(io::Error::other("tuic udp packet is too large"));
         }
         let packet = self.packet.fetch_add(1, Ordering::Relaxed);
-        let total = pieces.len() as u8;
-        for (index, piece) in pieces.iter().enumerate() {
-            let mut frame = vec![0x05, 0x02];
+        let total_u8 = total as u8;
+        for index in 0..total {
+            let piece = if buf.is_empty() {
+                buf
+            } else {
+                let start = index * room;
+                &buf[start..(start + room).min(buf.len())]
+            };
+            let addr_len = if index == 0 { address.len() } else { 1 };
+            let mut frame = Vec::with_capacity(UDP_HEADER + addr_len + piece.len());
+            frame.extend_from_slice(&[0x05, 0x02]);
             frame.extend_from_slice(&self.id.to_be_bytes());
             frame.extend_from_slice(&packet.to_be_bytes());
-            frame.push(total);
+            frame.push(total_u8);
             frame.push(index as u8);
             frame.extend_from_slice(&(piece.len() as u16).to_be_bytes());
             if index == 0 {
@@ -611,9 +627,24 @@ impl PacketConn for TuicPacket {
                         .map_err(io::Error::other)?;
                 }
                 UdpRelayMode::Quic => {
-                    let mut send = self.hub.conn.open_uni().await.map_err(io::Error::other)?;
-                    send.write_all(&frame).await.map_err(io::Error::other)?;
-                    send.finish().map_err(io::Error::other)?;
+                    tokio::time::timeout(UNI_READ_TIMEOUT, async {
+                        let send = self.hub.conn.open_uni().await.map_err(io::Error::other)?;
+                        let mut guard = UniResetGuard(Some(send));
+                        guard
+                            .0
+                            .as_mut()
+                            .unwrap()
+                            .write_all(&frame)
+                            .await
+                            .map_err(io::Error::other)?;
+                        let mut send = guard.0.take().unwrap();
+                        send.finish().map_err(io::Error::other)?;
+                        Ok::<_, io::Error>(())
+                    })
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "tuic quic udp send timed out")
+                    })??;
                 }
             }
         }
@@ -734,10 +765,13 @@ mod tests {
             0x05, 0x02, 0, 1, 0, 2, 1, 0, 0, 3, 0x01, 127, 0, 0, 1, 0, 53, 1, 2, 3,
         ];
         for n in 0..frame.len() {
-            assert!(!complete_uni_frame(&frame[..n]), "partial frame at {n}");
+            assert!(
+                complete_uni_frame(&frame[..n]).is_none(),
+                "partial frame at {n}"
+            );
         }
-        assert!(complete_uni_frame(&frame));
-        assert!(!complete_uni_frame(&[frame.as_slice(), &[4]].concat()));
+        assert!(complete_uni_frame(&frame).is_some());
+        assert!(complete_uni_frame(&[frame.as_slice(), &[4]].concat()).is_none());
     }
 
     #[test]

@@ -24,10 +24,11 @@ use oryn_udp::Datagrams;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{Aead, SnellOutbound, HEADER_PLAIN, HEADER_VERSION, REQUEST_VERSION, SALT};
-#[cfg(test)]
-use super::{HEADER_CIPHER, TAG};
-use crate::{PacketConn, Resolver};
+use super::{
+    resolve_prefer_v4, Aead, SnellOutbound, HEADER_CIPHER, HEADER_VERSION, REQUEST_VERSION, SALT,
+    TAG,
+};
+use crate::PacketConn;
 
 /// 每个 Snell v5 出站允许同时存在的 QUIC Proxy UDP 会话上限；满载时回退 UDP-over-TCP。
 pub(super) const MAX_QUIC_SESSIONS: usize = 128;
@@ -100,16 +101,14 @@ pub(super) fn encode_quic_envelope(
 
     let salt = super::random_salt()?;
     let mut aead = Aead::new(psk, &salt)?;
-    let mut header = [0u8; HEADER_PLAIN];
-    header[0] = HEADER_VERSION;
-    header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-    let hdr_cipher = aead.seal(&header, &[]);
-    let pay_cipher = aead.seal(&payload, &[]);
-
-    let mut out = Vec::with_capacity(SALT + hdr_cipher.len() + pay_cipher.len());
+    let mut out = Vec::with_capacity(SALT + HEADER_CIPHER + payload.len() + TAG);
     out.extend_from_slice(&salt);
-    out.extend_from_slice(&hdr_cipher);
-    out.extend_from_slice(&pay_cipher);
+    let mut hdr_buf = [0u8; HEADER_CIPHER];
+    hdr_buf[0] = HEADER_VERSION;
+    hdr_buf[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    aead.seal_in_place(&mut hdr_buf, &[]);
+    out.extend_from_slice(&hdr_buf);
+    aead.seal_into(&payload, &[], &mut out);
     Ok(out)
 }
 
@@ -221,17 +220,30 @@ struct QuicSession {
 }
 
 impl QuicSession {
-    fn send_raw(&self, buf: &[u8]) -> io::Result<()> {
+    fn send_raw(&self, buf: &[u8], target: &TargetAddr) -> io::Result<()> {
         if self.cancel.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "snell v5 quic session closed",
             ));
         }
+        // Snell v5 QUIC Proxy Mode 按本地端口 1:1 绑定单一目标，禁止静默错发到不同目标。
+        let same_target = match (&self.target, target) {
+            (TargetAddr::Ip(a), TargetAddr::Ip(b)) => {
+                a.ip().to_canonical() == b.ip().to_canonical() && a.port() == b.port()
+            }
+            (a, b) => a == b,
+        };
+        if !same_target {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snell v5 quic session target mismatch",
+            ));
+        }
         match self.datagrams.try_send_to(buf, self.server_addr) {
             Ok(()) => Ok(()),
-            // UDP 语义：发送缓冲瞬时满时按丢包处理，由 QUIC 重传。
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            // UDP 语义：发送缓冲瞬时满（WouldBlock / ENOBUFS 等）按丢包处理，由 QUIC 重传。
+            Err(err) if crate::is_transient_udp_send_error(&err) => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -259,31 +271,17 @@ impl QuicSession {
     }
 }
 
-async fn resolve_server_addr(
-    resolver: &dyn Resolver,
-    server: &TargetAddr,
-) -> io::Result<SocketAddr> {
-    match server {
-        TargetAddr::Ip(addr) => Ok(SocketAddr::new(addr.ip().to_canonical(), addr.port())),
-        TargetAddr::Domain(host, port) => {
-            let ips = resolver.resolve(host).await?;
-            let ip = ips
-                .iter()
-                .find(|ip| ip.is_ipv4())
-                .or_else(|| ips.first())
-                .copied()
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "snell server resolved empty")
-                })?;
-            Ok(SocketAddr::new(ip.to_canonical(), *port))
-        }
-    }
-}
-
 #[derive(Clone)]
 enum Backend {
     Quic(Arc<QuicSession>),
     Tcp(Arc<dyn PacketConn>),
+}
+
+#[derive(Clone)]
+enum V5State {
+    Pending,
+    Ready(Backend),
+    Failed(String),
 }
 
 /// Snell v5 的延迟判别 UDP 会话：
@@ -293,14 +291,14 @@ pub(super) struct V5Packet {
     first_target: TargetAddr,
     hub_cancel: CancellationToken,
     init_lock: tokio::sync::Mutex<()>,
-    ready_tx: watch::Sender<Option<Backend>>,
-    ready_rx: watch::Receiver<Option<Backend>>,
+    ready_tx: watch::Sender<V5State>,
+    ready_rx: watch::Receiver<V5State>,
 }
 
 impl V5Packet {
     pub(super) fn new(outbound: Arc<SnellOutbound>, first_target: TargetAddr) -> Self {
         let hub_cancel = outbound.quic_hub.generation();
-        let (ready_tx, ready_rx) = watch::channel(None);
+        let (ready_tx, ready_rx) = watch::channel(V5State::Pending);
         Self {
             outbound,
             first_target,
@@ -323,17 +321,21 @@ impl V5Packet {
             );
             return Ok(None);
         };
-        let server_addr =
-            match resolve_server_addr(self.outbound.proxy_resolver.as_ref(), &self.outbound.cfg.spec.server).await {
-                Ok(addr) => addr,
-                Err(err) => {
-                    log::debug!(
-                        "snell {}: QUIC proxy server resolve failed ({err}); falling back to UDP-over-TCP",
-                        self.outbound.name
-                    );
-                    return Ok(None);
-                }
-            };
+        let server_addr = match resolve_prefer_v4(
+            self.outbound.proxy_resolver.as_ref(),
+            &self.outbound.cfg.spec.server,
+        )
+        .await
+        {
+            Ok(addr) => addr,
+            Err(err) => {
+                log::debug!(
+                    "snell {}: QUIC proxy server resolve failed ({err}); falling back to UDP-over-TCP",
+                    self.outbound.name
+                );
+                return Ok(None);
+            }
+        };
         let envelope = match encode_quic_envelope(self.outbound.cfg.psk(), target, first_packet) {
             Ok(env) => env,
             Err(err) => {
@@ -354,14 +356,14 @@ impl V5Packet {
                 return Ok(None);
             }
         };
+        // 首包信封用于建立服务端 UDP 映射：含 WouldBlock 在内的任何发送失败都不得提交 QUIC 后端，
+        // 否则服务端未建映射，后续裸 QUIC 包会被全部丢弃。
         if let Err(err) = datagrams.try_send_to(&envelope, server_addr) {
-            if err.kind() != io::ErrorKind::WouldBlock {
-                log::debug!(
-                    "snell {}: QUIC proxy initial send failed ({err}); falling back to UDP-over-TCP",
-                    self.outbound.name
-                );
-                return Ok(None);
-            }
+            log::debug!(
+                "snell {}: QUIC proxy initial send failed ({err}); falling back to UDP-over-TCP",
+                self.outbound.name
+            );
+            return Ok(None);
         }
         log::debug!(
             "snell {}: opened QUIC proxy UDP session to {server_addr} for {target}",
@@ -380,33 +382,42 @@ impl V5Packet {
 #[async_trait]
 impl PacketConn for V5Packet {
     async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> io::Result<()> {
-        let existing = self.ready_rx.borrow().clone();
-        if let Some(backend) = existing {
-            return match backend {
-                Backend::Quic(session) => session.send_raw(buf),
-                Backend::Tcp(pc) => pc.send_to(buf, target).await,
-            };
+        let state = self.ready_rx.borrow().clone();
+        match state {
+            V5State::Ready(Backend::Quic(session)) => return session.send_raw(buf, target),
+            V5State::Ready(Backend::Tcp(pc)) => return pc.send_to(buf, target).await,
+            V5State::Failed(msg) => return Err(io::Error::other(msg)),
+            V5State::Pending => {}
         }
         let _guard = self.init_lock.lock().await;
-        let existing = self.ready_rx.borrow().clone();
-        if let Some(backend) = existing {
-            return match backend {
-                Backend::Quic(session) => session.send_raw(buf),
-                Backend::Tcp(pc) => pc.send_to(buf, target).await,
-            };
+        let state = self.ready_rx.borrow().clone();
+        match state {
+            V5State::Ready(Backend::Quic(session)) => return session.send_raw(buf, target),
+            V5State::Ready(Backend::Tcp(pc)) => return pc.send_to(buf, target).await,
+            V5State::Failed(msg) => return Err(io::Error::other(msg)),
+            V5State::Pending => {}
         }
         if is_quic_initial(buf) {
             if let Some(session) = self.try_open_quic(buf, target).await? {
-                let _ = self.ready_tx.send(Some(Backend::Quic(session)));
+                let _ = self.ready_tx.send(V5State::Ready(Backend::Quic(session)));
                 return Ok(());
             }
         }
-        let pc: Arc<dyn PacketConn> = Arc::from(
-            self.outbound
-                .bind_udp_over_tcp(&self.first_target)
-                .await?,
-        );
-        let _ = self.ready_tx.send(Some(Backend::Tcp(pc.clone())));
+        let pc: Arc<dyn PacketConn> = match self
+            .outbound
+            .bind_udp_over_tcp(&self.first_target)
+            .await
+        {
+            Ok(pc) => Arc::from(pc),
+            Err(err) => {
+                // 通知可能正在等待的 recv_from 立刻结束，不再无限期挂起。
+                let _ = self.ready_tx.send(V5State::Failed(err.to_string()));
+                return Err(err);
+            }
+        };
+        let _ = self
+            .ready_tx
+            .send(V5State::Ready(Backend::Tcp(pc.clone())));
         pc.send_to(buf, target).await
     }
 
@@ -414,9 +425,10 @@ impl PacketConn for V5Packet {
         let backend = {
             let mut rx = self.ready_rx.clone();
             loop {
-                let existing = rx.borrow_and_update().clone();
-                if let Some(b) = existing {
-                    break b;
+                match rx.borrow_and_update().clone() {
+                    V5State::Ready(b) => break b,
+                    V5State::Failed(msg) => return Err(io::Error::other(msg)),
+                    V5State::Pending => {}
                 }
                 tokio::select! {
                     biased;

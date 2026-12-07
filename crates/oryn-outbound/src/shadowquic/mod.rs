@@ -4,12 +4,13 @@
 // Modified for Oryn: Flow 接口、有界上下文与队列，QUIC / TLS 使用原生 Rust。
 mod udp;
 use crate::{
-    slots::{Counted, HeldStream, Slots},
-    BoxStream, Outbound, PacketConn, Resolver, SessionControl,
+    quic_connection,
+    slots::{HeldStream, Slots},
+    BoxStream, Outbound, PacketConn, QuicControl, Resolver, SessionControl,
 };
 use async_trait::async_trait;
 use oryn_config::{ShadowQuicSpec, TargetAddr};
-use oryn_quic::{Congestion, NegotiatedFactory, QuicClient, QuicParams};
+use oryn_quic::{NegotiatedFactory, QuicClient, QuicParams};
 use quinn::congestion::{BbrConfig, ControllerFactory, CubicConfig, NewRenoConfig};
 use std::{
     io,
@@ -33,19 +34,6 @@ pub struct ShadowQuicOutbound {
     /// 已协商连接上的新 Flow 走 `hub` 快路径，不在这里排队。
     negotiating: Mutex<()>,
     rate: Arc<AtomicU64>,
-}
-struct Control(Arc<QuicClient>);
-impl SessionControl for Control {
-    fn on_network_changed(&self) {
-        self.0.on_network_changed();
-    }
-    fn on_sleep(&self) {
-        self.0.on_sleep();
-        self.0.on_network_changed();
-    }
-    fn on_wake(&self) {
-        self.0.on_wake();
-    }
 }
 impl ShadowQuicOutbound {
     pub fn new(
@@ -81,6 +69,13 @@ impl ShadowQuicOutbound {
             }
         };
         let rate = Arc::new(AtomicU64::new(0));
+        let keep_alive =
+            (spec.keep_alive_ms > 0).then_some(Duration::from_millis(spec.keep_alive_ms));
+        let send_window = if spec.up_bps > 0 {
+            4 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
         let mut transport = quinn::TransportConfig::default();
         transport
             .max_idle_timeout(Some(
@@ -88,12 +83,10 @@ impl ShadowQuicOutbound {
                     .try_into()
                     .map_err(io::Error::other)?,
             ))
-            .keep_alive_interval(
-                (spec.keep_alive_ms > 0).then_some(Duration::from_millis(spec.keep_alive_ms)),
-            )
+            .keep_alive_interval(keep_alive)
             .stream_receive_window(quinn::VarInt::from_u32(spec.stream_window))
             .receive_window(quinn::VarInt::from_u32(spec.receive_window))
-            .send_window(256 * 1024)
+            .send_window(send_window)
             .max_concurrent_bidi_streams(0u32.into())
             .max_concurrent_uni_streams(32u32.into())
             .datagram_receive_buffer_size(Some(spec.max_datagram))
@@ -106,24 +99,12 @@ impl ShadowQuicOutbound {
         if spec.disable_mtu_discovery {
             transport.mtu_discovery_config(None);
         }
-        let quic = QuicClient::with_config(
-            QuicParams {
-                datagrams,
-                alpn: spec.alpn.iter().map(|s| s.as_bytes().to_vec()).collect(),
-                skip_verify: false,
-                fingerprint: None,
-                disable_sni: false,
-                congestion: Congestion::Cubic,
-                brutal_rate: None,
-                obfs: None,
-                hop: None,
-                rendezvous: None,
-                zero_rtt: spec.zero_rtt,
-                keep_alive: None,
-            },
-            tls,
-            Arc::new(transport),
-        );
+        let mut params = QuicParams::new(datagrams);
+        params.alpn = spec.alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+        params.brutal_rate = (spec.up_bps > 0).then(|| rate.clone());
+        params.zero_rtt = spec.zero_rtt;
+        params.keep_alive = keep_alive;
+        let quic = QuicClient::with_config(params, tls, Arc::new(transport));
         Ok(Arc::new(Self {
             name,
             spec,
@@ -143,10 +124,14 @@ impl ShadowQuicOutbound {
                 "ShadowQUIC is sleeping",
             ));
         }
-        let addresses = crate::resolve_target(self.resolver.as_ref(), &self.spec.server).await?;
-        self.quic
-            .connection(addresses[0].ip(), &self.spec.sni, addresses[0].port())
-            .await
+        quic_connection(
+            &self.quic,
+            self.resolver.as_ref(),
+            &self.spec.server,
+            Some(&self.spec.sni),
+            "cannot resolve ShadowQUIC server",
+        )
+        .await
     }
     async fn negotiated(&self, conn: &quinn::Connection) -> io::Result<Arc<udp::Hub>> {
         let cached = || {
@@ -224,7 +209,7 @@ impl Outbound for ShadowQuicOutbound {
         "shadowquic"
     }
     fn session_control(&self) -> Option<Arc<dyn SessionControl>> {
-        Some(Arc::new(Control(self.quic.clone())))
+        Some(Arc::new(QuicControl(self.quic.clone())))
     }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
         let slot = self.slots.acquire(self.spec.max_streams).ok_or_else(|| {
@@ -236,30 +221,32 @@ impl Outbound for ShadowQuicOutbound {
         crate::with_timeout(
             async {
                 let conn = self.connection().await?;
-                let mut request = vec![1];
+                let mut request = Vec::with_capacity(24);
+                request.push(1);
                 oryn_protocol::socks5::encode_addr(target, &mut request)?;
-                let early = self
-                    .quic
-                    .handshake(&conn)
-                    .is_some_and(|h| h.borrow().is_none());
+                let handshake = self.quic.handshake(&conn);
+                let early = handshake.as_ref().is_some_and(|h| h.borrow().is_none());
                 let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
                 let sent = send.write_all(&request).await;
                 self.negotiated(&conn).await?;
-                if sent.is_err()
-                    || early
-                        && self
-                            .quic
-                            .handshake(&conn)
-                            .is_some_and(|h| *h.borrow() == Some(false))
-                {
-                    let pair = conn.open_bi().await.map_err(io::Error::other)?;
-                    send = pair.0;
-                    recv = pair.1;
-                    send.write_all(&request).await.map_err(io::Error::other)?;
+                if early {
+                    let accepted = handshake
+                        .as_ref()
+                        .is_some_and(|h| *h.borrow() == Some(true));
+                    if sent.is_err() || !accepted {
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                        let pair = conn.open_bi().await.map_err(io::Error::other)?;
+                        send = pair.0;
+                        recv = pair.1;
+                        send.write_all(&request).await.map_err(io::Error::other)?;
+                    }
+                } else {
+                    sent.map_err(io::Error::other)?;
                 }
                 Ok(HeldStream::boxed(
-                    Counted::boxed(Box::new(tokio::io::join(recv, send)), slot),
-                    self.quic.clone(),
+                    tokio::io::join(recv, send),
+                    (slot, self.quic.clone()),
                 ))
             },
             "ShadowQUIC connect",

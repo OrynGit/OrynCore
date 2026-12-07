@@ -102,6 +102,7 @@ pub struct EngineCtx {
     pub network_test: Rc<crate::network_test::Manager>,
     pub selftest: Rc<crate::selftest::Manager>,
     pub pending_reload: RefCell<Option<JoinHandle<()>>>,
+    pub pending_reload_done: Rc<Notify>,
     pub reload_compiling: Cell<bool>,
     pub reload_provider_dirty: Cell<bool>,
     pub reload_modules_dirty: Cell<bool>,
@@ -120,6 +121,10 @@ pub struct EngineCtx {
     #[cfg(feature = "inspection")]
     mitm_ca_cache: RefCell<Option<CachedCa>>,
     pub script_host: Arc<crate::scripts::ScriptHost>,
+    #[cfg(feature = "inspection")]
+    script_control_rx: RefCell<Option<tokio::sync::mpsc::Receiver<crate::scripts::ScriptControl>>>,
+    #[cfg(feature = "inspection")]
+    script_control_task: RefCell<Option<JoinHandle<()>>>,
     pub http_transactions: Option<Arc<tokio::sync::Semaphore>>,
     pub http_bodies: Arc<tokio::sync::Semaphore>,
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
@@ -190,7 +195,54 @@ pub(crate) enum ApplyMode {
     PartialUpdate,
 }
 
+impl Drop for EngineCtx {
+    fn drop(&mut self) {
+        if let Some(task) = self.pending_reload.borrow_mut().take() {
+            task.abort();
+        }
+        if let Some(abort) = self.local_proxy_abort.borrow_mut().take() {
+            abort.abort();
+        }
+        #[cfg(feature = "inspection")]
+        if let Some(task) = self.script_control_task.borrow_mut().take() {
+            task.abort();
+        }
+    }
+}
+
 impl EngineCtx {
+    /// 替换后台待提交重载任务，并在任务完成或被中止时唤醒 `pending_reload_done`。
+    pub(crate) fn replace_pending_reload(&self, fut: impl Future<Output = ()> + 'static) {
+        if let Some(previous) = self.pending_reload.borrow_mut().take() {
+            previous.abort();
+        }
+        let done = self.pending_reload_done.clone();
+        *self.pending_reload.borrow_mut() = Some(tokio::task::spawn_local(async move {
+            struct NotifyOnDrop(Rc<Notify>);
+            impl Drop for NotifyOnDrop {
+                fn drop(&mut self) {
+                    self.0.notify_waiters();
+                }
+            }
+            let _notify = NotifyOnDrop(done);
+            fut.await;
+        }));
+    }
+
+    /// 仅当当前没有未完成的待提交重载任务时启动新任务。
+    #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
+    pub(crate) fn set_pending_reload_if_idle(&self, fut: impl Future<Output = ()> + 'static) {
+        if self
+            .pending_reload
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+        {
+            return;
+        }
+        self.replace_pending_reload(fut);
+    }
+
     pub fn desktop_reload_compile(&self) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -328,6 +380,7 @@ impl EngineCtx {
             network_test: Rc::new(crate::network_test::Manager::default()),
             selftest: Rc::new(crate::selftest::Manager::default()),
             pending_reload: RefCell::new(None),
+            pending_reload_done: Rc::new(Notify::new()),
             reload_compiling: Cell::new(false),
             reload_provider_dirty: Cell::new(false),
             reload_modules_dirty: Cell::new(false),
@@ -351,6 +404,10 @@ impl EngineCtx {
                 limits.http_max_body,
                 limits.max_scripts,
             )),
+            #[cfg(feature = "inspection")]
+            script_control_rx: RefCell::new(None),
+            #[cfg(feature = "inspection")]
+            script_control_task: RefCell::new(None),
             http_transactions: limits
                 .http_transactions
                 .map(tokio::sync::Semaphore::new)
@@ -394,6 +451,12 @@ impl EngineCtx {
         };
         geo::load_cached(&ctx);
         let ctx = Rc::new(ctx);
+        #[cfg(feature = "inspection")]
+        {
+            let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(64);
+            ctx.script_host.set_control_sender(ctrl_tx);
+            *ctx.script_control_rx.borrow_mut() = Some(ctrl_rx);
+        }
         ctx.apply_config(config);
         ctx
     }
@@ -505,24 +568,7 @@ impl EngineCtx {
     }
 
     pub(crate) fn apply_prepared(self: &Rc<Self>, prepared: crate::modules::PreparedConfig) {
-        #[cfg(feature = "inspection")]
-        {
-            let crate::modules::PreparedConfig {
-                config,
-                plans,
-                retry_modules,
-                deferred,
-            } = prepared;
-            if let Some(specs) = retry_modules {
-                *self.module_retry_specs.borrow_mut() = Some(specs);
-            } else if !deferred {
-                self.module_retry_attempt.set(0);
-                *self.module_retry_specs.borrow_mut() = None;
-            }
-            self.apply_config_inner(ApplyMode::FullReload, config, plans);
-        }
-        #[cfg(not(feature = "inspection"))]
-        self.apply_config_inner(ApplyMode::FullReload, prepared.into_parts());
+        self.apply_prepared_inner(ApplyMode::FullReload, prepared);
     }
 
     pub(crate) fn apply_partial(self: &Rc<Self>, config: RuntimeConfig) {
@@ -534,6 +580,14 @@ impl EngineCtx {
 
     pub(crate) fn apply_prepared_partial(
         self: &Rc<Self>,
+        prepared: crate::modules::PreparedConfig,
+    ) {
+        self.apply_prepared_inner(ApplyMode::PartialUpdate, prepared);
+    }
+
+    fn apply_prepared_inner(
+        self: &Rc<Self>,
+        mode: ApplyMode,
         prepared: crate::modules::PreparedConfig,
     ) {
         #[cfg(feature = "inspection")]
@@ -550,10 +604,10 @@ impl EngineCtx {
                 self.module_retry_attempt.set(0);
                 *self.module_retry_specs.borrow_mut() = None;
             }
-            self.apply_config_inner(ApplyMode::PartialUpdate, config, plans);
+            self.apply_config_inner(mode, config, plans);
         }
         #[cfg(not(feature = "inspection"))]
-        self.apply_config_inner(ApplyMode::PartialUpdate, prepared.into_parts());
+        self.apply_config_inner(mode, prepared.into_parts());
     }
 
     #[cfg(feature = "inspection")]
@@ -967,7 +1021,8 @@ impl EngineCtx {
                         return false;
                     }
                     match c.network {
-                        oryn_router::Network::Tcp => plan_changed || !c.modified.get(),
+                        // 仅驱逐未解密的旧直通 TCP 连接；已建立的 MITM 连接继续沿用原计划存活。
+                        oryn_router::Network::Tcp => !c.modified.get(),
                         oryn_router::Network::Udp => {
                             block_quic
                                 && (c.protocol.get() == "quic"
@@ -986,6 +1041,32 @@ impl EngineCtx {
         }
         if cancel_asn {
             geo::cancel_in_flight(self, geo::Kind::Asn);
+        }
+        #[cfg(feature = "inspection")]
+        if !state.http_plan.scripts.is_empty() && self.script_control_task.borrow().is_none() {
+            if let Some(mut ctrl_rx) = self.script_control_rx.borrow_mut().take() {
+                let weak = Rc::downgrade(self);
+                *self.script_control_task.borrow_mut() = Some(tokio::task::spawn_local(async move {
+                    while let Some(msg) = ctrl_rx.recv().await {
+                        let Some(ctx) = weak.upgrade() else { break };
+                        match msg {
+                            crate::scripts::ScriptControl::Select { group, name } => {
+                                ctx.selection_revision
+                                    .set(ctx.selection_revision.get().wrapping_add(1));
+                                ctx.selections.borrow_mut().insert(group.clone(), name);
+                                if ctx.close_on_policy_switch.get() {
+                                    let _ = ctx.conns.close_through(&group);
+                                }
+                            }
+                            crate::scripts::ScriptControl::Mode(mode) => {
+                                ctx.mode_revision
+                                    .set(ctx.mode_revision.get().wrapping_add(1));
+                                ctx.set_mode(mode);
+                            }
+                        }
+                    }
+                }));
+            }
         }
         crate::modules::schedule(self, &state);
         crate::scripts::schedule(&state);

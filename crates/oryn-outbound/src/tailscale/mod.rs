@@ -193,11 +193,22 @@ impl Session {
                     .chain(&ready.snapshot.dns_fallback)
                     .copied()
                     .collect();
-                for qtype in [1u16, 28] {
+                let has_v4 = ready.snapshot.own_ips.iter().any(IpAddr::is_ipv4);
+                let has_v6 = ready.snapshot.own_ips.iter().any(IpAddr::is_ipv6);
+                let qtypes: &[u16] = match (has_v4, has_v6) {
+                    (true, true) => &[oryn_wireguard::dns::TYPE_A, oryn_wireguard::dns::TYPE_AAAA],
+                    (true, false) => &[oryn_wireguard::dns::TYPE_A],
+                    (false, true) => &[oryn_wireguard::dns::TYPE_AAAA],
+                    (false, false) => &[],
+                };
+                for &qtype in qtypes {
                     if let Ok(Some((_, ips))) = tunnel_dns(ready, &resolvers, name, qtype).await {
                         tunneled.extend(ips);
                     }
-                    if !tunneled.is_empty() {
+                    if tunneled
+                        .iter()
+                        .any(|ip| resolve(ready, &TargetAddr::Ip(SocketAddr::new(*ip, *port))).is_ok())
+                    {
                         break;
                     }
                 }
@@ -416,13 +427,6 @@ impl Outbound for TailscaleOutbound {
                 ptr: None,
             });
         }
-        if qtype == 12 {
-            return Ok(TailnetDnsAnswer {
-                exists: false,
-                ips: Vec::new(),
-                ptr: None,
-            });
-        }
         let (rcode, ips) = tunnel_dns(&ready, resolvers, &name, qtype)
             .await?
             .ok_or_else(|| err("Tailscale DNS resolvers returned no valid answer"))?;
@@ -467,7 +471,7 @@ async fn tunnel_dns(
             if from != resolver || n < 2 || buf[..2] != query[..2] {
                 continue;
             }
-            if let Some(answer) = parse_dns_answer(&buf[..n]) {
+            if let Some(answer) = oryn_wireguard::dns::parse_answer(&buf[..n]) {
                 return Ok(Some(answer));
             }
             break;
@@ -487,60 +491,7 @@ fn build_dns_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
             "invalid Tailscale DNS query name",
         ));
     }
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-    for label in name.trim_end_matches('.').split('.') {
-        let bytes = label.as_bytes();
-        let len = bytes.len();
-        out.push(len as u8);
-        out.extend_from_slice(&bytes[..len]);
-    }
-    out.extend_from_slice(&[0, (qtype >> 8) as u8, qtype as u8, 0, 1]);
-    Ok(out)
-}
-fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
-    for _ in 0..64 {
-        let len = *buf.get(pos)? as usize;
-        if len & 0xc0 == 0xc0 {
-            return Some(pos + 2);
-        }
-        if len & 0xc0 != 0 {
-            return None;
-        }
-        pos = pos.checked_add(len + 1)?;
-        if len == 0 {
-            return Some(pos);
-        }
-    }
-    None
-}
-fn parse_dns_answer(buf: &[u8]) -> Option<(u8, Vec<IpAddr>)> {
-    if buf.len() < 12 || buf[2] & 0x80 == 0 || buf[2] & 0x02 != 0 {
-        return None;
-    }
-    let read16 = |pos: usize| Some(u16::from_be_bytes([*buf.get(pos)?, *buf.get(pos + 1)?]));
-    let qd = read16(4)? as usize;
-    let an = read16(6)? as usize;
-    let mut pos = 12;
-    for _ in 0..qd {
-        pos = skip_dns_name(buf, pos)? + 4;
-    }
-    let mut ips = Vec::new();
-    for _ in 0..an {
-        pos = skip_dns_name(buf, pos)?;
-        let typ = read16(pos)?;
-        let len = read16(pos + 8)? as usize;
-        let start = pos + 10;
-        let data = buf.get(start..start + len)?;
-        if typ == 1 && len == 4 {
-            ips.push(std::net::Ipv4Addr::new(data[0], data[1], data[2], data[3]).into());
-        } else if typ == 28 && len == 16 {
-            ips.push(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?).into());
-        }
-        pos = start + len;
-    }
-    Some((buf[3] & 0x0f, ips))
+    Ok(oryn_wireguard::dns::build_query(id, name, qtype))
 }
 fn reverse_name(ip: IpAddr) -> String {
     match ip {
@@ -620,12 +571,12 @@ impl PacketConn for Packets {
         }
         {
             let mut destinations = self.destinations.lock().unwrap();
-            if !destinations.contains(&target) {
-                if destinations.len() >= 16 {
-                    return Err(err("too many Tailscale UDP destinations"));
-                }
-                destinations.push(target);
+            if let Some(pos) = destinations.iter().position(|d| *d == target) {
+                destinations.remove(pos);
+            } else if destinations.len() >= 16 {
+                destinations.remove(0);
             }
+            destinations.push(target);
         }
         self.udp.send_to(buf, target)
     }
@@ -814,6 +765,7 @@ async fn run_control(
         {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         match run_once(
             weak.clone(),
             spec.clone(),
@@ -836,6 +788,9 @@ async fn run_control(
                 return Err(error)
             }
             Err(error) => {
+                if started.elapsed() >= Duration::from_secs(30) {
+                    delay = Duration::from_secs(1);
+                }
                 log::warn!("tailscale: control/DERP session failed; reconnecting: {error}");
                 let Some(session) = weak.upgrade() else {
                     return Ok(());
@@ -1024,16 +979,19 @@ async fn run_once(
             relay,
             home: region,
         });
-        session.state.write().unwrap().error = None;
-        session.state.write().unwrap().ready = Some(Arc::new(Ready {
-            scope: scope.clone(),
-            snapshot: snapshot.clone(),
-            tunnel,
-            endpoints,
-            accept_routes: spec.accept_routes == Some(true),
-            exit_peer,
-            exit_allow_lan: spec.exit_node_allow_lan_access == Some(true),
-        }));
+        {
+            let mut state = session.state.write().unwrap();
+            state.error = None;
+            state.ready = Some(Arc::new(Ready {
+                scope: scope.clone(),
+                snapshot: snapshot.clone(),
+                tunnel,
+                endpoints,
+                accept_routes: spec.accept_routes == Some(true),
+                exit_peer,
+                exit_allow_lan: spec.exit_node_allow_lan_access == Some(true),
+            }));
+        }
         log::debug!("tailscale: ready");
         session.notify.notify_waiters();
     }

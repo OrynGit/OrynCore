@@ -191,14 +191,13 @@ pub fn build_udp_into(src: SocketAddr, dst: SocketAddr, payload: &[u8], out: &mu
             sum = sum_bytes(sum, &d_oct);
             sum += udp_len as u32 + PROTO_UDP as u32;
             sum = sum_bytes(sum, &hdr[40..48]);
-            sum = sum_payload(sum, payload);
+            out.extend_from_slice(&hdr);
+            sum = append_payload_and_sum(sum, payload, out);
             let mut c = checksum(sum);
             if c == 0 {
                 c = 0xFFFF;
             }
-            hdr[46..48].copy_from_slice(&c.to_be_bytes());
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(payload);
+            out[46..48].copy_from_slice(&c.to_be_bytes());
             true
         }
         (s, d) => {
@@ -229,46 +228,51 @@ pub fn build_udp_into(src: SocketAddr, dst: SocketAddr, payload: &[u8], out: &mu
             sum = sum_bytes(sum, &d_oct);
             sum += udp_len as u32 + PROTO_UDP as u32;
             sum = sum_bytes(sum, &hdr[20..28]);
-            sum = sum_payload(sum, payload);
+            out.extend_from_slice(&hdr);
+            sum = append_payload_and_sum(sum, payload, out);
             let mut c = checksum(sum);
             if c == 0 {
                 c = 0xFFFF;
             }
-            hdr[26..28].copy_from_slice(&c.to_be_bytes());
-            out.extend_from_slice(&hdr);
-            out.extend_from_slice(payload);
+            out[26..28].copy_from_slice(&c.to_be_bytes());
             true
         }
     }
 }
 
-/// 偶数偏移起始的负载校验和累加：>= 64 字节走 ARM64 NEON / 64 位 C 路径加速。
+/// 偶数偏移起始的负载拷贝与校验和融合：>= 64 字节单遍走 ARM64 NEON / 64 位 C 路径，
+/// 合并拷贝与校验和两遍内存访问。
 #[inline]
-fn sum_payload(sum: u32, payload: &[u8]) -> u32 {
+fn append_payload_and_sum(sum: u32, payload: &[u8], out: &mut Vec<u8>) -> u32 {
     if payload.len() >= 64 {
-        // SAFETY: `oryn_lwip_chksum` 是无状态纯函数，只读取 `payload[..len]`。
+        let start = out.len();
+        out.reserve(payload.len());
+        // SAFETY: `out` 已预留至少 `payload.len()` 字节空闲容量，`oryn_lwip_chksum_copy`
+        // 完整写入目标区且与 `payload` 无重叠，返回网络字节序折叠和。
         let raw = unsafe {
-            crate::lwip::oryn_lwip_chksum(
+            let dst = out.as_mut_ptr().add(start).cast();
+            let raw = crate::lwip::oryn_lwip_chksum_copy(
+                dst,
                 payload.as_ptr().cast(),
-                payload.len() as std::ffi::c_int,
-            )
+                payload.len() as u16,
+            );
+            out.set_len(start + payload.len());
+            raw
         };
-        // `oryn_lwip_chksum` 返回本机字节序折叠和；小端机上与大端累加和互为字节交换。
-        let be_sum = u16::from_be(raw) as u32;
-        sum + be_sum
+        sum + u16::from_be(raw) as u32
     } else {
+        out.extend_from_slice(payload);
         sum_bytes(sum, payload)
     }
 }
 
-fn sum_bytes(sum: u32, data: &[u8]) -> u32 {
+pub(crate) fn sum_bytes(sum: u32, data: &[u8]) -> u32 {
     let mut acc = sum as u64;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
+    let (chunks, mut rem) = data.as_chunks::<8>();
+    for c in chunks {
         acc += u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64;
         acc += u32::from_be_bytes([c[4], c[5], c[6], c[7]]) as u64;
     }
-    let mut rem = chunks.remainder();
     while rem.len() >= 2 {
         acc += u16::from_be_bytes([rem[0], rem[1]]) as u64;
         rem = &rem[2..];
@@ -281,7 +285,7 @@ fn sum_bytes(sum: u32, data: &[u8]) -> u32 {
     acc as u32
 }
 
-fn checksum(mut sum: u32) -> u16 {
+pub(crate) fn checksum(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
@@ -433,17 +437,31 @@ pub fn gate_global_ipv6(pkt: &[u8]) -> Ipv6Gate {
     }
     match pkt[6] {
         PROTO_TCP => {
-            let Some(seg) = parse_tcp(pkt) else {
+            let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+            let Some(seg) = pkt.get(40..40 + payload_len) else {
                 return Ipv6Gate::Pass;
             };
-            if seg.flags & (TCP_SYN | TCP_ACK) != TCP_SYN {
+            if seg.len() < 20 {
                 return Ipv6Gate::Pass;
             }
+            let off = ((seg[12] >> 4) as usize) * 4;
+            if off < 20 || off > seg.len() || seg[13] & (TCP_SYN | TCP_ACK) != TCP_SYN {
+                return Ipv6Gate::Pass;
+            }
+            let src = SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).unwrap())),
+                u16::from_be_bytes([seg[0], seg[1]]),
+            );
+            let dst = SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap())),
+                u16::from_be_bytes([seg[2], seg[3]]),
+            );
+            let seq = u32::from_be_bytes([seg[4], seg[5], seg[6], seg[7]]);
             build_tcp(
-                seg.dst,
-                seg.src,
+                dst,
+                src,
                 0,
-                seg.seq.wrapping_add(1),
+                seq.wrapping_add(1),
                 TCP_FLAG_RST | TCP_FLAG_ACK,
                 0,
                 &[],

@@ -21,6 +21,7 @@ mod quic_socket;
 mod transport;
 pub mod wire;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -39,9 +40,11 @@ use oryn_config::{
 use oryn_outbound::{resolve, Outbound, PickMeta, Resolver};
 use oryn_router::{DomainSource, FlowContext, Network, Router, RuleSetStore};
 
-pub use cache::{BoundedMap, CacheKey, CacheSource, DnsCache, DomainMapping};
-pub use fakeip::{parse_reverse_name, reverse_name};
-pub use transport::{framed, Via, UPSTREAM_TIMEOUT};
+pub use cache::CacheSource;
+use cache::{BoundedMap, CacheKey, DnsCache, DomainMapping};
+#[cfg(test)]
+use fakeip::reverse_name;
+use transport::Via;
 
 use message::{Message, RData, Record, TYPE_A, TYPE_AAAA, TYPE_PTR};
 use transport::Client;
@@ -168,7 +171,8 @@ pub struct DnsEngine {
     routing: RwLock<Weak<Routing>>,
     cache: Mutex<DnsCache>,
     mapping: Mutex<DomainMapping>,
-    fakeip: Mutex<fakeip::FakeIpPool>,
+    fakeip: Arc<Mutex<fakeip::FakeIpPool>>,
+    fakeip_save_pending: Arc<AtomicBool>,
     clients: Mutex<HashMap<String, Arc<Client>>>,
     /// 引导解析与代理服务器解析的结果。
     host_cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
@@ -262,7 +266,8 @@ impl DnsEngine {
             routing: RwLock::new(Weak::new()),
             cache: Mutex::new(DnsCache::new(CACHE_CAPACITY)),
             mapping: Mutex::new(DomainMapping::new(MAPPING_CAPACITY)),
-            fakeip: Mutex::new(fakeip::FakeIpPool::new(fake_ip_range)),
+            fakeip: Arc::new(Mutex::new(fakeip::FakeIpPool::new(fake_ip_range))),
+            fakeip_save_pending: Arc::new(AtomicBool::new(false)),
             clients: Mutex::new(HashMap::new()),
             host_cache: Mutex::new(HashMap::new()),
             upstream_stats: Mutex::new(BoundedMap::new(MAX_UPSTREAM_STATS)),
@@ -371,6 +376,36 @@ impl DnsEngine {
         self.target_ip_policy.load(Ordering::Relaxed) & 1 != 0
     }
 
+    pub fn target_prefer_ipv6(&self) -> bool {
+        self.target_ip_policy.load(Ordering::Relaxed) & 2 != 0
+    }
+
+    /// 新租约异步防抖落盘（500 ms 合并突发解析），不阻塞事件循环线程；`Drop` 与 `persist()` 仍同步落盘。
+    fn schedule_fakeip_save(&self) {
+        if self.fakeip_save_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pool = self.fakeip.clone();
+        let pending = self.fakeip_save_pending.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                pending.store(false, Ordering::Release);
+                let snapshot = pool.lock().unwrap().take_snapshot();
+                if let Some((path, bytes, gen)) = snapshot {
+                    let ok =
+                        tokio::task::spawn_blocking(move || fakeip::write_file(&path, &bytes))
+                            .await
+                            .is_ok_and(|r| r.is_ok());
+                    pool.lock().unwrap().finish_snapshot(gen, ok);
+                }
+            });
+        } else {
+            self.fakeip_save_pending.store(false, Ordering::Release);
+            self.fakeip.lock().unwrap().save_if_due(true);
+        }
+    }
+
     /// 设置 App Group 数据目录并恢复 Fake-IP 映射。
     pub fn set_data_dir(&self, data_dir: Option<&Path>) {
         self.fakeip.lock().unwrap().set_path(data_dir);
@@ -400,15 +435,12 @@ impl DnsEngine {
         *self.public_ecs.read().unwrap()
     }
 
-    pub fn public_ip_url(&self) -> Option<String> {
-        self.rt().spec.public_ip_url.clone()
-    }
-
     /// 清空缓存、上游连接与内部解析结果（网络切换时调用）。
     pub fn reset(&self) {
         self.cache.lock().unwrap().clear();
         self.clients.lock().unwrap().clear();
         self.host_cache.lock().unwrap().clear();
+        self.inflight.lock().unwrap().clear();
     }
 
     pub fn clear_cache(&self) {
@@ -507,35 +539,34 @@ impl DnsEngine {
     ) {
         let key = (kind, group.clone(), server.to_string());
         let mut stats = self.upstream_stats.lock().unwrap();
-        let mut counter =
-            stats
-                .get(&key)
-                .map_or_else(UpstreamCounter::default, |c| UpstreamCounter {
-                    queries: c.queries,
-                    failures: c.failures,
-                    latency_ms: c.latency_ms,
-                    last_error: c.last_error.clone(),
-                });
-        counter.queries += 1;
-        match result {
-            Ok(elapsed) => {
-                counter.latency_ms = Some(elapsed.as_millis() as u64);
-                counter.last_error = None;
-            }
-            Err(e) => {
-                counter.failures += 1;
-                let mut text = e.to_string();
-                if text.len() > MAX_ERROR_TEXT {
-                    let mut end = MAX_ERROR_TEXT;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    text.truncate(end);
+        let update = |counter: &mut UpstreamCounter| {
+            counter.queries += 1;
+            match result {
+                Ok(elapsed) => {
+                    counter.latency_ms = Some(elapsed.as_millis() as u64);
+                    counter.last_error = None;
                 }
-                counter.last_error = Some(text);
+                Err(e) => {
+                    counter.failures += 1;
+                    let mut text = e.to_string();
+                    if text.len() > MAX_ERROR_TEXT {
+                        let mut end = MAX_ERROR_TEXT;
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text.truncate(end);
+                    }
+                    counter.last_error = Some(text);
+                }
             }
+        };
+        if let Some(counter) = stats.get_mut(&key) {
+            update(counter);
+        } else {
+            let mut counter = UpstreamCounter::default();
+            update(&mut counter);
+            stats.insert(key, counter);
         }
-        stats.insert(key, counter);
     }
 
     pub fn mapping_len(&self) -> usize {
@@ -544,10 +575,7 @@ impl DnsEngine {
 
     /// IP → 域名反查。
     pub fn lookup_domain(&self, ip: &IpAddr) -> Option<String> {
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(*ip),
-            _ => *ip,
-        };
+        let ip = unmap_ip(*ip);
         if let IpAddr::V4(v4) = ip {
             if let Some(domain) = self.fakeip.lock().unwrap().lookup_domain(&v4) {
                 return self.unscoped_domain(domain);
@@ -556,23 +584,19 @@ impl DnsEngine {
         self.mapping.lock().unwrap().lookup(&ip).map(str::to_string)
     }
 
-    /// 地址位于 Fake-IP 池内时，即使映射缺失也返回 true。
+    /// 地址位于 Fake-IP 池内时，即使映射缺失也返回 true（兼容 IPv4-mapped IPv6）。
     pub fn is_fake_ip(&self, ip: &IpAddr) -> bool {
-        self.fakeip.lock().unwrap().contains(*ip)
+        self.fakeip.lock().unwrap().contains(unmap_ip(*ip))
     }
 
     /// 嗅探恢复出的域名补回映射，使同一 Fake-IP 的后续连接不必再嗅探。
     pub fn remember_fake_ip(&self, ip: &IpAddr, domain: &str) {
-        let v4 = match ip {
-            IpAddr::V4(v4) => *v4,
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => v4,
-                None => return,
-            },
+        let IpAddr::V4(v4) = unmap_ip(*ip) else {
+            return;
         };
-        let mut pool = self.fakeip.lock().unwrap();
-        if pool.claim(v4, domain) {
-            pool.save_if_due(true);
+        let claimed = self.fakeip.lock().unwrap().claim(v4, domain);
+        if claimed {
+            self.schedule_fakeip_save();
         }
     }
 
@@ -585,11 +609,9 @@ impl DnsEngine {
     }
 
     pub fn lookup_fake_domain(&self, ip: &IpAddr) -> Option<String> {
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(*ip),
-            _ => *ip,
+        let IpAddr::V4(v4) = unmap_ip(*ip) else {
+            return None;
         };
-        let IpAddr::V4(v4) = ip else { return None };
         let domain = self.fakeip.lock().unwrap().lookup_domain(&v4)?;
         self.unscoped_domain(domain)
     }
@@ -658,7 +680,12 @@ impl DnsEngine {
         {
             outcome.upstream = Some(server.raw.clone());
             if self.domain_rejected(&q.name, source) {
+                outcome.upstream = Some("reject".into());
                 return (reject_response(query, q, rt.spec.reject_response), outcome);
+            }
+            if q.qtype == TYPE_AAAA && !rt.spec.ipv6 {
+                outcome.upstream = Some("ipv6-disabled".into());
+                return (empty_response(query, q), outcome);
             }
             let result = async {
                 // 代理与控制面 bootstrap 必须独立，拒绝递归进入自身身份。
@@ -697,18 +724,24 @@ impl DnsEngine {
                                 io::Error::other("Tailscale identity changed during DNS lookup")
                             })?;
                             let key = format!("@tailscale:{scope}|{}", q.name);
-                            let ip =
-                                self.fakeip.lock().unwrap().allocate(&key).ok_or_else(|| {
+                            let (ip, dirty) = {
+                                let mut pool = self.fakeip.lock().unwrap();
+                                let ip = pool.allocate(&key).ok_or_else(|| {
                                     io::Error::other("identity Fake-IP pool is full")
                                 })?;
+                                (ip, pool.is_dirty())
+                            };
+                            self.fake_answers.fetch_add(1, Ordering::Relaxed);
                             records.push(Record {
                                 name: q.name.clone(),
                                 rtype: TYPE_A,
-                                class: 1,
+                                class: q.qclass,
                                 ttl: 1,
                                 data: RData::A(ip),
                             });
-                            self.fakeip.lock().unwrap().save_if_due(true);
+                            if dirty {
+                                self.schedule_fakeip_save();
+                            }
                         }
                     } else {
                         for ip in answer.ips {
@@ -769,7 +802,12 @@ impl DnsEngine {
                 if let Some(ip) = fakeip::parse_reverse_name(&q.name) {
                     if let Some(domain) = self.lookup_fake_domain(&IpAddr::V4(ip)) {
                         outcome.upstream = Some("fake-ip".into());
-                        let msg = Message::parse(query).expect("parsed DNS query");
+                        let Some(msg) = Message::parse(query) else {
+                            return (
+                                wire::build_error(query, Some(q.end), wire::RCODE_FORMERR),
+                                outcome,
+                            );
+                        };
                         return (
                             message::response_for(
                                 &msg,
@@ -788,7 +826,8 @@ impl DnsEngine {
                     }
                 }
             }
-            if self.should_fake(&rt, &q.name)
+            if !q.name.starts_with('@')
+                && self.should_fake(&rt, &q.name)
                 && matches!(
                     q.qtype,
                     TYPE_A | TYPE_AAAA | wire::TYPE_SVCB | wire::TYPE_HTTPS
@@ -804,31 +843,26 @@ impl DnsEngine {
                 }
                 outcome.upstream = Some("fake-ip".into());
                 self.fake_answers.fetch_add(1, Ordering::Relaxed);
+                let mut need_save = false;
                 let response = if q.qtype == TYPE_A {
-                    let Some(ip) = self.fakeip.lock().unwrap().allocate(&q.name) else {
-                        return (
-                            wire::build_error(query, Some(q.end), wire::RCODE_SERVFAIL),
-                            outcome,
-                        );
+                    let (ip, dirty) = {
+                        let mut pool = self.fakeip.lock().unwrap();
+                        let Some(ip) = pool.allocate(&q.name) else {
+                            return (
+                                wire::build_error(query, Some(q.end), wire::RCODE_SERVFAIL),
+                                outcome,
+                            );
+                        };
+                        (ip, pool.is_dirty())
                     };
-                    let msg = Message::parse(query).expect("parsed DNS query");
-                    message::response_for(
-                        &msg,
-                        0,
-                        vec![Record {
-                            name: q.name.clone(),
-                            rtype: TYPE_A,
-                            class: q.qclass,
-                            ttl: 1,
-                            data: RData::A(ip),
-                        }],
-                    )
-                    .serialize()
+                    need_save = dirty;
+                    wire::build_a_response(query, q, ip, 1)
                 } else {
                     empty_response(query, q)
                 };
-                // 新租约立刻落盘。系统 DNS 缓存会跨进程重启保留 Fake-IP，映射若只在内存里，重启后会对不上。
-                self.fakeip.lock().unwrap().save_if_due(true);
+                if need_save {
+                    self.schedule_fakeip_save();
+                }
                 return (response, outcome);
             }
         }
@@ -836,6 +870,12 @@ impl DnsEngine {
         if q.qtype == TYPE_AAAA && !rt.spec.ipv6 {
             outcome.upstream = Some("ipv6-disabled".into());
             return (empty_response(query, q), outcome);
+        }
+
+        // 在缓存和 singleflight 之前检查 REJECT，确保热重载新增拦截或 SRC-IP-CIDR 规则立刻生效。
+        if purpose != Purpose::ProxyServer && self.domain_rejected(&q.name, source) {
+            outcome.upstream = Some("reject".into());
+            return (reject_response(query, q, rt.spec.reject_response), outcome);
         }
 
         let key = CacheKey {
@@ -890,12 +930,12 @@ impl DnsEngine {
         source: Option<SocketAddr>,
         outcome: &mut QueryOutcome,
     ) -> Vec<u8> {
-        // 选择上游
-        let (kind, group, servers): (&'static str, Option<String>, Vec<ServerSpec>) = if purpose
+        // 选择上游（直接借用 rt 中的服务器切片，免去每查询 clone Vec<ServerSpec>）
+        let (kind, group, servers): (&'static str, Option<String>, &[ServerSpec]) = if purpose
             == Purpose::ProxyServer
             && !rt.spec.proxy_server.is_empty()
         {
-            ("proxy-server", None, rt.spec.proxy_server.clone())
+            ("proxy-server", None, rt.spec.proxy_server.as_slice())
         } else {
             match self.forward_target(rt, &q.name) {
                 Some(ForwardTarget::Reject) => {
@@ -904,25 +944,22 @@ impl DnsEngine {
                 }
                 Some(ForwardTarget::Upstream(i)) => {
                     let g = &rt.spec.upstreams[*i];
-                    ("group", Some(g.name.clone()), g.servers.clone())
+                    ("group", Some(g.name.clone()), g.servers.as_slice())
                 }
-                Some(ForwardTarget::Servers(s)) => ("servers", None, s.clone()),
-                Some(ForwardTarget::Bootstrap) => ("bootstrap", None, rt.spec.bootstrap.clone()),
+                Some(ForwardTarget::Servers(s)) => ("servers", None, s.as_slice()),
+                Some(ForwardTarget::Bootstrap) => ("bootstrap", None, rt.spec.bootstrap.as_slice()),
                 None if purpose == Purpose::ProxyServer => {
-                    ("bootstrap", None, rt.spec.bootstrap.clone())
+                    ("bootstrap", None, rt.spec.bootstrap.as_slice())
                 }
-                None => ("nameserver", None, rt.spec.nameserver.clone()),
+                None => ("nameserver", None, rt.spec.nameserver.as_slice()),
             }
         };
 
-        // 出站按服务器地址选择，查询域名本身命中分流规则 REJECT 时在这里拒绝。
-        if purpose != Purpose::ProxyServer && self.domain_rejected(&q.name, source) {
-            outcome.upstream = Some("reject".into());
-            return reject_response(query, q, rt.spec.reject_response);
-        }
         let mut rejected = false;
-        let mut candidates = Vec::with_capacity(servers.len());
-        for server in &servers {
+        let mut targets: Vec<&ServerSpec> = Vec::with_capacity(servers.len());
+        let mut chains: Vec<String> = Vec::with_capacity(servers.len());
+        let mut vias: Vec<Via> = Vec::with_capacity(servers.len());
+        for server in servers {
             let decision = if purpose == Purpose::ProxyServer {
                 Decision::Direct
             } else {
@@ -930,21 +967,27 @@ impl DnsEngine {
             };
             match decision {
                 Decision::Reject => rejected = true,
-                Decision::Direct => candidates.push((server, Via::Direct, "DIRECT".to_string())),
+                Decision::Direct => {
+                    targets.push(server);
+                    vias.push(Via::Direct);
+                    chains.push("DIRECT".to_string());
+                }
                 Decision::Proxy(leaf, chain) => {
-                    candidates.push((server, Via::Proxy(leaf), chain.join(" → ")))
+                    targets.push(server);
+                    vias.push(Via::Proxy(leaf));
+                    chains.push(chain.join(" → "));
                 }
             }
         }
-        let chains: Vec<String> = candidates.iter().map(|c| c.2.clone()).collect();
-        let targets: Vec<&ServerSpec> = candidates.iter().map(|c| c.0).collect();
         type Exchange<'a> = std::pin::Pin<
             Box<dyn std::future::Future<Output = (usize, io::Result<Vec<u8>>, Duration)> + Send + 'a>,
         >;
-        let mut pending: Vec<Exchange<'_>> = candidates
-            .into_iter()
+        let mut pending: Vec<Exchange<'_>> = targets
+            .iter()
+            .copied()
+            .zip(vias)
             .enumerate()
-            .map(|(i, (server, via, _))| {
+            .map(|(i, (server, via))| {
                 let outgoing = self.with_ecs(query, server);
                 Box::pin(async move {
                     let started = Instant::now();
@@ -1114,20 +1157,20 @@ impl DnsEngine {
         }
     }
 
-    fn with_ecs(&self, query: &[u8], server: &ServerSpec) -> Vec<u8> {
+    fn with_ecs<'a>(&self, query: &'a [u8], server: &ServerSpec) -> Cow<'a, [u8]> {
         let (subnet, replace) = match server.ecs {
             Some(s) => (Some(s), server.ecs_override),
             None => (self.public_ecs(), false),
         };
         let Some(subnet) = subnet else {
-            return query.to_vec();
+            return Cow::Borrowed(query);
         };
         match Message::parse(query) {
             Some(mut m) => {
                 m.set_ecs(subnet, replace);
-                m.serialize()
+                Cow::Owned(m.serialize())
             }
-            None => query.to_vec(),
+            None => Cow::Borrowed(query),
         }
     }
 
@@ -1202,6 +1245,10 @@ impl DnsEngine {
     }
 
     fn store(&self, key: &CacheKey, resp: &[u8], purpose: Purpose, source: CacheSource) {
+        if resp.len() >= 3 && resp[2] & 0x02 != 0 {
+            // 不缓存 TC=1 截断应答，避免客户端回退 TCP 重试时读到截断结果。
+            return;
+        }
         let Some(answer) = wire::parse_answer(resp) else {
             return;
         };
@@ -1243,7 +1290,9 @@ impl DnsEngine {
                     Vec::new()
                 } else {
                     let sub = wire::build_query(self.alloc_id(), alias, q.qtype);
-                    let sq = wire::parse_question(&sub).expect("自己构造的查询");
+                    let Some(sq) = wire::parse_question(&sub) else {
+                        return message::response_for(&msg, 0, Vec::new()).serialize();
+                    };
                     // hosts 别名的目标必须按真实上游解析，不能被 Fake-IP 再次改写。
                     let alias_purpose = if purpose == Purpose::App {
                         Purpose::DirectTarget
@@ -1328,7 +1377,9 @@ impl DnsEngine {
             let host = &host;
             async move {
                 let query = wire::build_query(self.alloc_id(), host, qtype);
-                let q = wire::parse_question(&query).expect("自己构造的查询");
+                let Some(q) = wire::parse_question(&query) else {
+                    return (Vec::new(), Some("invalid domain name".to_string()));
+                };
                 let (resp, _) = Box::pin(self.lookup(&query, &q, purpose, None, 0)).await;
                 match wire::parse_answer(&resp) {
                     Some(a) if a.rcode == 0 || a.rcode == wire::RCODE_NXDOMAIN => (a.ips, None),
@@ -1368,21 +1419,25 @@ impl DnsEngine {
 
     /// 只用引导 DNS 解析（加密 DNS 服务器自身的域名）。
     async fn bootstrap_resolve(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        let host = oryn_config::normalize_domain(host);
         let key = format!("b:{host}");
         if let Some(ips) = self.host_cached(&key) {
             return Ok(ips);
         }
         let rt = self.rt();
         let mut last = io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"));
-        // 本机没有 IPv6 时不查 AAAA（与本机拨号用的解析一致）。
-        let qtypes: &[u16] = if self.local_ipv6.load(Ordering::Relaxed) {
+        // 本机没有 IPv6 或配置关闭 IPv6 时不查 AAAA（与本机拨号用的解析一致）。
+        let allow_v6 = rt.spec.ipv6
+            && self.local_ipv6.load(Ordering::Relaxed)
+            && self.network.read().unwrap().ipv6 != Some(false);
+        let qtypes: &[u16] = if allow_v6 {
             &[TYPE_A, TYPE_AAAA]
         } else {
             &[TYPE_A]
         };
         for &qtype in qtypes {
             for server in &rt.spec.bootstrap {
-                let query = wire::build_query(self.alloc_id(), host, qtype);
+                let query = wire::build_query(self.alloc_id(), &host, qtype);
                 let Some(ip) = server.host_ip() else { continue };
                 // 引导服务器必然是 IP，复用连接（DoT / DoH / DoQ 不必每次重新握手）。
                 let client_key = format!("{}|DIRECT", server.raw);
@@ -1455,7 +1510,7 @@ impl DnsEngine {
 
 impl Drop for DnsEngine {
     fn drop(&mut self) {
-        self.fakeip.get_mut().unwrap().save_if_due(true);
+        self.fakeip.lock().unwrap().save_if_due(true);
     }
 }
 
@@ -1479,11 +1534,15 @@ impl Resolver for DirectTargetResolver {
     }
 }
 
-fn empty_response(query: &[u8], q: &wire::Question) -> Vec<u8> {
-    match Message::parse(query) {
-        Some(m) => message::response_for(&m, 0, Vec::new()).serialize(),
-        None => wire::build_error(query, Some(q.end), 0),
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        _ => ip,
     }
+}
+
+fn empty_response(query: &[u8], q: &wire::Question) -> Vec<u8> {
+    wire::build_error(query, Some(q.end), 0)
 }
 
 fn reject_response(query: &[u8], q: &wire::Question, kind: RejectResponse) -> Vec<u8> {

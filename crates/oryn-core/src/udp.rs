@@ -20,11 +20,6 @@ use tokio::sync::{mpsc, watch};
 use crate::context::{EngineCtx, MAX_CONCURRENT_DNS};
 use crate::sniff::{self, QuicProbe, SNIFF_TIMEOUT};
 
-pub(crate) const CONSTRAINED_MAX_SESSIONS: usize = 512;
-#[allow(dead_code)]
-pub(crate) const DESKTOP_HIGH_MAX_SESSIONS: usize = 2048;
-#[cfg(test)]
-const MAX_SESSIONS: usize = CONSTRAINED_MAX_SESSIONS;
 const SESSION_QUEUE: usize = 64;
 const SESSION_QUEUE_BYTES: usize = 256 * 1024;
 const TOTAL_SESSION_QUEUE_BYTES: usize = 4 * 1024 * 1024;
@@ -104,7 +99,11 @@ impl Drop for SessionQueue {
 
 impl Default for UdpManager {
     fn default() -> Self {
-        Self::new(CONSTRAINED_MAX_SESSIONS)
+        Self::new(
+            crate::options::ResourceProfile::Constrained
+                .limits()
+                .udp_sessions,
+        )
     }
 }
 
@@ -534,18 +533,29 @@ async fn run_session_io(
         idle_limit.set(idle);
         match &packet_conn {
             // 被拒绝或建立失败：外层超时为 60s，这里单独按 DEAD_SESSION_IDLE（10s）回收。
-            None => loop {
-                let deadline = tokio::time::Instant::from_std(last_active.get() + idle);
-                tokio::select! {
-                    p = rx.recv() => match p {
-                        Some(_) => {} // recv 已经退账。
-                        None => break,
-                    },
-                    _ = tokio::time::sleep_until(deadline) => {
-                        if last_active.get().elapsed() >= idle { break; }
+            // 复用单个固定 sleep，避免高包率洪泛时每包创建/取消一次定时器。
+            None => {
+                let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    last_active.get() + idle,
+                ));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        p = rx.recv() => match p {
+                            Some(_) => {} // recv 已经退账。
+                            None => break,
+                        },
+                        _ = &mut sleep => {
+                            if last_active.get().elapsed() >= idle {
+                                break;
+                            }
+                            sleep.as_mut().reset(tokio::time::Instant::from_std(
+                                last_active.get() + idle,
+                            ));
+                        }
                     }
                 }
-            },
+            }
             // 正常会话的 60s 空闲超时已由外层 `run_session` 的单定时器负责，
             // 热路径不再为每个 UDP 包创建并取消 Tokio 定时器。
             Some(pc) => loop {
@@ -591,10 +601,7 @@ async fn run_session_io(
     drop(conn); // SessionQueue 退账并按 generation 移除会话。
 }
 
-/// QUIC 握手首包（IETF v1 / v2 / draft-29..34 或常见 gQUIC）。
-fn is_quic_initial(d: &[u8]) -> bool {
-    oryn_sniff::is_quic_initial(d)
-}
+use oryn_sniff::is_quic_initial;
 
 #[cfg(test)]
 #[path = "udp_performance_survey.rs"]
@@ -604,14 +611,24 @@ pub(crate) mod performance_survey;
 #[path = "udp_pending_tests.rs"]
 mod pending_tests;
 
+struct DnsPermit(Rc<EngineCtx>);
+impl Drop for DnsPermit {
+    fn drop(&mut self) {
+        self.0
+            .dns_inflight
+            .set(self.0.dns_inflight.get().saturating_sub(1));
+    }
+}
+
 fn handle_dns(ctx: &Rc<EngineCtx>, dg: UdpDatagram) {
     if ctx.dns_inflight.get() >= MAX_CONCURRENT_DNS {
         debug!("too many concurrent DNS queries, dropping query");
         return;
     }
     ctx.dns_inflight.set(ctx.dns_inflight.get() + 1);
-    let ctx = ctx.clone();
+    let permit = DnsPermit(ctx.clone());
     tokio::task::spawn_local(async move {
+        let ctx = &permit.0;
         ctx.stats.dns_queries.fetch_add(1, Ordering::Relaxed);
         let (resp, outcome) = ctx.dns.handle_query(&dg.payload, dg.src).await;
         if let Some(domain) = &outcome.domain {
@@ -623,6 +640,5 @@ fn handle_dns(ctx: &Rc<EngineCtx>, dg: UdpDatagram) {
             );
         }
         ctx.stack.send_udp(dg.dst, dg.src, &resp);
-        ctx.dns_inflight.set(ctx.dns_inflight.get() - 1);
     });
 }

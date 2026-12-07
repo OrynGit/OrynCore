@@ -219,7 +219,6 @@ impl Client {
                     last = io::Error::new(io::ErrorKind::TimedOut, "HTTPMask request timed out")
                 }
             }
-            self.pool.clear();
             if attempt < 2 {
                 tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
             }
@@ -580,7 +579,6 @@ async fn tunnel(client: Client, hello: &[u8]) -> io::Result<(BoxStream, Vec<u8>)
                             return Err(e);
                         }
                         retries += 1;
-                        down.pool.clear();
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
@@ -596,31 +594,54 @@ async fn tunnel(client: Client, hello: &[u8]) -> io::Result<(BoxStream, Vec<u8>)
                     }
                     return Err(bad("HTTPMask pull rejected"));
                 }
-                retries = 0;
                 let mut line = Vec::new();
                 let mut any = false;
-                while let Some(part) = response.piece().await? {
-                    any = true;
-                    if down.mode == "poll" {
-                        for b in part {
-                            if b == b'\n' {
-                                if !line.is_empty() {
-                                    let bytes = STANDARD
-                                        .decode(&line)
-                                        .map_err(|_| bad("invalid HTTPMask base64 line"))?;
-                                    download.write_all(&bytes).await?;
-                                    line.clear();
+                let mut retry_poll = false;
+                loop {
+                    match response.piece().await {
+                        Ok(Some(part)) => {
+                            if !any {
+                                any = true;
+                                retries = 0;
+                            }
+                            if down.mode == "poll" {
+                                for b in part {
+                                    if b == b'\r' {
+                                        continue;
+                                    }
+                                    if b == b'\n' {
+                                        if !line.is_empty() {
+                                            let bytes = STANDARD
+                                                .decode(&line)
+                                                .map_err(|_| bad("invalid HTTPMask base64 line"))?;
+                                            download.write_all(&bytes).await?;
+                                            line.clear();
+                                        }
+                                    } else {
+                                        if line.len() >= 64 * 1024 {
+                                            return Err(bad("HTTPMask line too large"));
+                                        }
+                                        line.push(b);
+                                    }
                                 }
                             } else {
-                                if line.len() >= 64 * 1024 {
-                                    return Err(bad("HTTPMask line too large"));
-                                }
-                                line.push(b);
+                                download.write_all(&part).await?;
                             }
                         }
-                    } else {
-                        download.write_all(&part).await?;
+                        Ok(None) => break,
+                        Err(e) if !any && retries < 2 => {
+                            retries += 1;
+                            retry_poll = true;
+                            log::debug!("sudoku httpmask: retrying pull after error: {e}");
+                            break;
+                        }
+                        Err(e) => return Err(e),
                     }
+                }
+                if retry_poll {
+                    drop(response);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
                 }
                 if !line.is_empty() {
                     let bytes = STANDARD
@@ -639,9 +660,12 @@ async fn tunnel(client: Client, hello: &[u8]) -> io::Result<(BoxStream, Vec<u8>)
                 }
             }
         };
-        let work = async { tokio::try_join!(send, recv).map(|_| ()) };
-        tokio::select! {_=cancel.cancelled()=>{},result=work=>{if let Err(e)=result{*failure.lock().unwrap()=Some(e.to_string());}}}
-        cancel.cancel();
+        {
+            let work = async { tokio::try_join!(send, recv).map(|_| ()) };
+            tokio::select! {_=cancel.cancelled()=>{},result=work=>{if let Err(e)=result{*failure.lock().unwrap()=Some(e.to_string());}}}
+            cancel.cancel();
+        }
+        // 在发送关闭通知前已丢弃 upload/download 桥接半部，应用端立即看到 EOF/错误而不必等 1 秒。
         if let Ok(_permit) = close.pool.closing.clone().try_acquire_owned() {
             let path = format!("{}?token={token}&close=1", close.path("/api/v1/upload"));
             let _ =

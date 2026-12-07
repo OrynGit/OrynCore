@@ -18,10 +18,96 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod posix {
+    use std::ffi::{CStr, CString};
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    use oryn_config::IpCidr;
+
+    pub(crate) fn if_index(name: &str) -> io::Result<u32> {
+        let c = CString::new(name).map_err(|_| io::Error::other("invalid interface name"))?;
+        // SAFETY: c 是有效 C 字符串。
+        match unsafe { libc::if_nametoindex(c.as_ptr()) } {
+            0 => Err(io::Error::last_os_error()),
+            i => Ok(i),
+        }
+    }
+
+    pub(crate) fn if_name(index: u32) -> String {
+        let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+        // SAFETY: 缓冲区长度为 IF_NAMESIZE。
+        if unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) }.is_null() {
+            return format!("#{index}");
+        }
+        // SAFETY: 成功时写入以 NUL 结尾的名字。
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub(crate) fn list<'a>(items: impl Iterator<Item = &'a IpCidr>) -> String {
+        items.map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    }
+
+    pub(crate) fn apply_default(
+        exclude: Option<u32>,
+        current: u32,
+        detect: fn(Option<u32>) -> io::Result<Option<u32>>,
+    ) -> u32 {
+        match detect(exclude) {
+            Ok(Some(index)) if index != current => {
+                oryn_udp::iface::set_bound_interface_index(index);
+                log::info!(
+                    "default interface: {} (index {index}); direct sockets are bound to it",
+                    if_name(index)
+                );
+                index
+            }
+            Ok(Some(_)) => current,
+            Ok(None) => {
+                if current != 0 {
+                    log::warn!(
+                        "no default route found; keeping outbound sockets bound to {}",
+                        if_name(current)
+                    );
+                } else {
+                    log::warn!("no default route found; outbound sockets are not bound");
+                }
+                current
+            }
+            Err(e) => {
+                log::warn!("failed to read the routing table: {e}");
+                current
+            }
+        }
+    }
+
+    /// 监测默认路由接口并把直连套接字绑到它。Drop 时停止监测线程。
+    pub struct InterfaceMonitor {
+        pub(crate) stop: Arc<AtomicBool>,
+        pub(crate) thread: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for InterfaceMonitor {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub use linux::{default_interface, InterfaceMonitor, Tunnel};
+pub use linux::{default_interface, Tunnel};
 #[cfg(target_os = "macos")]
-pub use macos::{default_interface, InterfaceMonitor, Tunnel};
+pub use macos::{default_interface, Tunnel};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use posix::InterfaceMonitor;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported {

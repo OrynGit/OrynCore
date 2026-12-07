@@ -1,6 +1,10 @@
 //! Trojan / VLESS 共用下层组合；协议只提供首部与 UDP 编解码。
-use crate::{unsupported, with_timeout, BoxStream, Dialer, Outbound, PacketConn, Resolver};
+use crate::{
+    invalid, server_host, unsupported, with_timeout, BoxStream, Dialer, FrameReader, Outbound,
+    PacketConn, Resolver,
+};
 use async_trait::async_trait;
+use bytes::Buf;
 use oryn_config::{PacketEncoding, SecuritySpec, StreamProxySpec, TargetAddr, TransportSpec};
 use oryn_protocol::{socks5, trojan, vless, vmess};
 use std::{
@@ -49,25 +53,17 @@ struct KcpPackets {
     peer: std::net::SocketAddr,
 }
 impl oryn_transport::KcpPacketIo for KcpPackets {
-    fn send<'a>(
-        &'a self,
-        packet: &'a [u8],
-    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move { self.packets.try_send_to(packet, self.peer) })
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        self.packets.try_send_to(packet, self.peer)
     }
-    fn recv<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn std::future::Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(async move {
-            loop {
-                let (n, peer) = self.packets.recv_from(buf).await?;
-                if peer == self.peer {
-                    return Ok(n);
-                }
-                tokio::task::yield_now().await;
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let (n, peer) = self.packets.recv_from(buf).await?;
+            if peer == self.peer {
+                return Ok(n);
             }
-        })
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -87,6 +83,7 @@ pub struct StreamProxyOutbound {
     tag: String,
     spec: StreamProxySpec,
     protocol: StreamProtocol,
+    trojan_hash: Option<[u8; 56]>,
     dialer: Arc<dyn Dialer>,
     /// 解析 QUIC 传输的服务器地址。
     resolver: Arc<dyn Resolver>,
@@ -123,21 +120,13 @@ impl StreamProxyOutbound {
                 } else {
                     tls.alpn.iter().map(|a| a.as_bytes().to_vec()).collect()
                 };
+                let mut params = oryn_quic::QuicParams::new(datagrams.clone());
+                params.alpn = alpn;
+                params.skip_verify = tls.skip_cert_verify;
+                params.fingerprint = tls.fingerprint;
+                params.congestion = oryn_quic::Congestion::Bbr;
                 Some(QuicTransport {
-                    client: oryn_quic::QuicClient::new(oryn_quic::QuicParams {
-                        datagrams: datagrams.clone(),
-                        alpn,
-                        skip_verify: tls.skip_cert_verify,
-                        fingerprint: tls.fingerprint,
-                        disable_sni: false,
-                        congestion: oryn_quic::Congestion::Bbr,
-                        brutal_rate: None,
-                        obfs: None,
-                        hop: None,
-                        rendezvous: None,
-                        zero_rtt: false,
-                        keep_alive: None,
-                    }),
+                    client: oryn_quic::QuicClient::new(params),
                     streams: crate::slots::Slots::default(),
                 })
             }
@@ -147,11 +136,16 @@ impl StreamProxyOutbound {
             .vless_encryption
             .clone()
             .map(oryn_protocol::vless_encryption::Client::new);
+        let trojan_hash = match &protocol {
+            StreamProtocol::Trojan(password) => Some(trojan::password_hash(password)),
+            _ => None,
+        };
         Self {
             encryption,
             tag,
             spec,
             protocol,
+            trojan_hash,
             dialer,
             resolver,
             datagrams,
@@ -173,26 +167,23 @@ impl StreamProxyOutbound {
             .streams
             .acquire(oryn_quic::MAX_BIDI)
             .ok_or_else(|| io::Error::other("QUIC transport stream limit reached"))?;
-        let addr = *crate::resolve_target(self.resolver.as_ref(), &self.spec.server)
-            .await?
-            .first()
-            .ok_or_else(|| io::Error::other("cannot resolve QUIC transport server"))?;
-        let name = match &self.spec.security {
-            SecuritySpec::Tls(tls) if tls.sni.is_some() => tls.sni.clone().unwrap(),
-            _ => match &self.spec.server {
-                TargetAddr::Domain(d, _) => d.clone(),
-                TargetAddr::Ip(a) => a.ip().to_string(),
-            },
+        let sni = match &self.spec.security {
+            SecuritySpec::Tls(tls) => tls.sni.as_deref(),
+            _ => None,
         };
-        let conn = quic
-            .client
-            .connection(addr.ip(), &name, addr.port())
-            .await?;
+        let conn = crate::quic_connection(
+            &quic.client,
+            self.resolver.as_ref(),
+            &self.spec.server,
+            sni,
+            "cannot resolve QUIC transport server",
+        )
+        .await?;
         let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
         send.write_all(initial).await.map_err(io::Error::other)?;
         Ok(crate::slots::HeldStream::boxed(
-            crate::slots::Counted::boxed(Box::new(tokio::io::join(recv, send)), slot),
-            quic.client.clone(),
+            tokio::io::join(recv, send),
+            (slot, quic.client.clone()),
         ))
     }
 
@@ -227,7 +218,7 @@ impl StreamProxyOutbound {
             let spec = spec.clone();
             Box::pin(async move {
                 let raw = dialer.dial_tcp(&spec.server).await?;
-                let (stream, _) = apply_security_for_spec(&spec, raw).await?;
+                let stream = apply_security_for_spec(&spec, raw).await?;
                 Ok(Box::new(MekyaStreamAdapter(stream)) as Box<dyn oryn_transport::XHttpIo>)
             })
         })
@@ -238,15 +229,9 @@ impl StreamProxyOutbound {
         let server = self.spec.server.clone();
         let security = Arc::new(self.spec.security.clone());
         let host = match security.as_ref() {
-            SecuritySpec::Tls(tls) => tls.sni.clone().unwrap_or_else(|| match &server {
-                TargetAddr::Domain(domain, _) => domain.clone(),
-                TargetAddr::Ip(addr) => addr.ip().to_string(),
-            }),
+            SecuritySpec::Tls(tls) => server_host(&server, tls.sni.as_deref()),
             SecuritySpec::ShadowTls(spec) if !spec.host.is_empty() => spec.host.clone(),
-            _ => match &server {
-                TargetAddr::Domain(domain, _) => domain.clone(),
-                TargetAddr::Ip(addr) => addr.ip().to_string(),
-            },
+            _ => server_host(&server, None),
         };
         Arc::new(move || {
             let dialer = dialer.clone();
@@ -303,11 +288,7 @@ impl StreamProxyOutbound {
         let SecuritySpec::Tls(tls) = &self.spec.security else {
             return Err(unsupported("VLESS Vision requires TLS"));
         };
-        let host = match (&tls.sni, &self.spec.server) {
-            (Some(sni), _) => sni.clone(),
-            (None, TargetAddr::Domain(d, _)) => d.clone(),
-            (None, TargetAddr::Ip(a)) => a.ip().to_string(),
-        };
+        let host = server_host(&self.spec.server, tls.sni.as_deref());
         let s = self.dialer.dial_tcp(&self.spec.server).await?;
         let s = oryn_tls::connect_proxy(crate::vision::RecordReader::new(s), &host, tls).await?;
         let request = if udp {
@@ -321,14 +302,26 @@ impl StreamProxyOutbound {
     }
 
     async fn open(&self, target: &TargetAddr, udp: bool) -> io::Result<BoxStream> {
-        if let (true, StreamProtocol::Vless(uuid)) = (self.spec.vision, &self.protocol) {
+        if self.spec.vision {
+            if self.encryption.is_some() {
+                return Err(unsupported(
+                    "VLESS Vision cannot be combined with VLESS encryption",
+                ));
+            }
+            let StreamProtocol::Vless(uuid) = &self.protocol else {
+                return Err(unsupported("Vision flow is only supported for VLESS"));
+            };
             return with_timeout(self.open_vision(uuid, target, udp), "proxy handshake").await;
         }
         with_timeout(
             async {
                 let mut vmess_session = None;
                 let initial = match &self.protocol {
-                    StreamProtocol::Trojan(password) => trojan::request(password, target, udp)?,
+                    StreamProtocol::Trojan(_) => trojan::request_with_hash(
+                        self.trojan_hash.as_ref().expect("trojan hash"),
+                        target,
+                        udp,
+                    )?,
                     StreamProtocol::Vless(uuid) => {
                         let mut header = vless::request(uuid, target, udp)?;
                         if udp && matches!(self.spec.packet_encoding, PacketEncoding::Xudp) {
@@ -429,20 +422,19 @@ impl StreamProxyOutbound {
                     }
                     (TransportSpec::Kcp(spec), _) => self.open_kcp(spec, initial).await?,
                     (TransportSpec::Mekya(spec), _) => {
-                        let host = match &self.spec.server {
-                            TargetAddr::Domain(domain, _) => domain.clone(),
-                            TargetAddr::Ip(addr) => addr.ip().to_string(),
-                        };
+                        let host = server_host(&self.spec.server, None);
                         let mut mekya = spec.clone();
                         if mekya.url.is_empty() {
-                            mekya.url = format!("https://{}", self.authority());
+                            let scheme = if matches!(self.spec.security, SecuritySpec::None) {
+                                "http"
+                            } else {
+                                "https"
+                            };
+                            mekya.url = format!("{scheme}://{}", self.authority());
                         }
-                        let mut kcp = oryn_transport::connect_kcp_dial(
-                            &mekya,
-                            host.clone(),
-                            self.mekya_dialer(),
-                        )
-                        .await?;
+                        let mut kcp =
+                            oryn_transport::connect_kcp_dial(&mekya, host, self.mekya_dialer())
+                                .await?;
                         kcp.write_all(initial).await?;
                         kcp.flush().await?;
                         Box::new(kcp) as BoxStream
@@ -478,10 +470,6 @@ impl StreamProxyOutbound {
 
     /// Security 层只接收和返回字节流，因此可以独立替换 TLS、ShadowTLS 等实现。
     async fn apply_security(&self, stream: BoxStream) -> io::Result<BoxStream> {
-        Ok(self.apply_security_with_alpn(stream).await?.0)
-    }
-
-    async fn apply_security_with_alpn(&self, stream: BoxStream) -> io::Result<(BoxStream, bool)> {
         apply_security_for_spec(&self.spec, stream).await
     }
 }
@@ -489,9 +477,9 @@ impl StreamProxyOutbound {
 async fn apply_security_for_spec(
     spec: &StreamProxySpec,
     stream: BoxStream,
-) -> io::Result<(BoxStream, bool)> {
+) -> io::Result<BoxStream> {
     let security = match &spec.security {
-        SecuritySpec::None => return Ok((stream, false)),
+        SecuritySpec::None => return Ok(stream),
         SecuritySpec::Tls(tls) => {
             let mut tls = tls.clone();
             if matches!(
@@ -518,18 +506,11 @@ async fn apply_security_for_spec(
             Some(tls)
         }
         SecuritySpec::ShadowTls(spec) => {
-            return Ok((
-                Box::new(oryn_tls::shadowtls::connect(stream, spec).await?),
-                false,
-            ));
+            return Ok(Box::new(oryn_tls::shadowtls::connect(stream, spec).await?));
         }
     };
     let tls = security.unwrap();
-    let host = match (&tls.sni, &spec.server) {
-        (Some(sni), _) => sni.clone(),
-        (None, TargetAddr::Domain(d, _)) => d.clone(),
-        (None, TargetAddr::Ip(a)) => a.ip().to_string(),
-    };
+    let host = server_host(&spec.server, tls.sni.as_deref());
     let stream = oryn_tls::connect_proxy(stream, &host, &tls).await?;
     // Reality 服务端（Xray / sing-box）握手时不返回 ALPN，gRPC / h2 / XHTTP 仍直接在其上跑 HTTP/2，
     // 所以 Reality 下不能以「对端协商了 h2」作为前提。
@@ -542,7 +523,7 @@ async fn apply_security_for_spec(
     {
         return Err(io::Error::other("HTTP/2 peer did not negotiate h2"));
     }
-    Ok((Box::new(stream), negotiated_h2))
+    Ok(Box::new(stream))
 }
 
 impl StreamProxyOutbound {
@@ -659,11 +640,7 @@ impl Outbound for StreamProxyOutbound {
             );
         }
         let conn: Box<dyn PacketConn> = Box::new(StreamPacketConn {
-            read: Mutex::new(PacketReader {
-                stream: read,
-                pending: Vec::new(),
-                failed: false,
-            }),
+            read: Mutex::new(FrameReader::new(read)),
             write: Mutex::new(crate::FrameWriter::new(write)),
             target: target.clone(),
             trojan: matches!(self.protocol, StreamProtocol::Trojan(_)),
@@ -681,89 +658,69 @@ impl Outbound for StreamProxyOutbound {
         )
     }
 }
-struct PacketReader {
-    stream: ReadHalf<BoxStream>,
-    pending: Vec<u8>,
-    failed: bool,
-}
 struct StreamPacketConn {
-    read: Mutex<PacketReader>,
+    read: Mutex<FrameReader<ReadHalf<BoxStream>>>,
     write: Mutex<crate::FrameWriter<WriteHalf<BoxStream>>>,
     target: TargetAddr,
     trojan: bool,
 }
-impl PacketReader {
-    // select! 可能取消 recv_from，必须把已读取的字节留在连接内，不能用局部 read_exact。
-    async fn packet(
-        &mut self,
-        buf: &mut [u8],
-        trojan: bool,
-        target: &TargetAddr,
-    ) -> io::Result<(usize, TargetAddr)> {
-        loop {
-            if self.failed {
-                return Err(io::Error::other("UDP stream is closed"));
-            }
+
+async fn read_udp_packet(
+    reader: &mut FrameReader<ReadHalf<BoxStream>>,
+    buf: &mut [u8],
+    trojan: bool,
+    target: &TargetAddr,
+) -> io::Result<(usize, TargetAddr)> {
+    // 合法最大帧：地址 259（1 + 1 + 255 + 2）+ 长度 2 + CRLF 2 + 载荷 65535
+    const MAX_FRAME: usize = 65535 + 263;
+    reader
+        .read_frame("UDP stream closed", |pending| {
             let header = if trojan {
-                socks5::decode_addr(&self.pending).and_then(|(a, n)| {
-                    (self.pending.len() >= n + 4).then(|| {
+                if let Some(&atyp) = pending.first() {
+                    if !matches!(atyp, 1 | 3 | 4) {
+                        return Err(invalid("Trojan UDP invalid address type"));
+                    }
+                    if atyp == 3 && pending.len() >= 2 && pending[1] == 0 {
+                        return Err(invalid("Trojan UDP empty domain"));
+                    }
+                }
+                socks5::decode_addr(pending).and_then(|(a, n)| {
+                    (pending.len() >= n + 4).then(|| {
                         (
                             a,
                             n + 4,
-                            u16::from_be_bytes([self.pending[n], self.pending[n + 1]]) as usize,
+                            u16::from_be_bytes([pending[n], pending[n + 1]]) as usize,
                         )
                     })
                 })
-            } else if self.pending.len() >= 2 {
+            } else if pending.len() >= 2 {
                 Some((
                     target.clone(),
                     2,
-                    u16::from_be_bytes([self.pending[0], self.pending[1]]) as usize,
+                    u16::from_be_bytes([pending[0], pending[1]]) as usize,
                 ))
             } else {
                 None
             };
             if let Some((addr, header, len)) = header {
-                if trojan && self.pending[header - 2..header] != *b"\r\n" {
-                    self.failed = true;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Trojan UDP invalid delimiter",
-                    ));
+                if trojan && pending[header - 2..header] != *b"\r\n" {
+                    return Err(invalid("Trojan UDP invalid delimiter"));
                 }
-                if self.pending.len() >= header + len {
-                    let n = crate::copy_datagram(
-                        &self.pending[header..header + len],
-                        buf,
-                        "Trojan/VLESS",
-                    );
-                    self.pending.drain(..header + len);
-                    return Ok((n, addr));
+                if pending.len() >= header + len {
+                    let n =
+                        crate::copy_datagram(&pending[header..header + len], buf, "Trojan/VLESS");
+                    pending.advance(header + len);
+                    return Ok(Some((n, addr)));
                 }
             }
-            // 合法最大帧：地址 259（1 + 1 + 255 + 2）+ 长度 2 + CRLF 2 + 载荷 65535
-            const MAX_FRAME: usize = 65535 + 263;
-            if self.pending.len() >= MAX_FRAME {
-                self.failed = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "UDP stream frame too large or invalid address",
-                ));
+            if pending.len() >= MAX_FRAME {
+                return Err(invalid("UDP stream frame too large or invalid address"));
             }
-            let mut scratch = [0; 4096];
-            let limit = scratch.len().min(MAX_FRAME - self.pending.len());
-            let n = self.stream.read(&mut scratch[..limit]).await?;
-            if n == 0 {
-                self.failed = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "UDP stream closed",
-                ));
-            }
-            self.pending.extend_from_slice(&scratch[..n]);
-        }
-    }
+            Ok(None)
+        })
+        .await
 }
+
 #[async_trait]
 impl PacketConn for StreamPacketConn {
     async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> io::Result<()> {
@@ -780,11 +737,8 @@ impl PacketConn for StreamPacketConn {
         self.write.lock().await.send(frame).await
     }
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        self.read
-            .lock()
-            .await
-            .packet(buf, self.trojan, &self.target)
-            .await
+        let mut reader = self.read.lock().await;
+        read_udp_packet(&mut reader, buf, self.trojan, &self.target).await
     }
 }
 
@@ -905,11 +859,7 @@ mod tests {
             let (stream, mut server) = tokio::io::duplex(4);
             let (read, write) = tokio::io::split(Box::new(stream) as BoxStream);
             let conn = Arc::new(StreamPacketConn {
-                read: Mutex::new(PacketReader {
-                    stream: read,
-                    pending: Vec::new(),
-                    failed: false,
-                }),
+                read: Mutex::new(FrameReader::new(read)),
                 write: Mutex::new(crate::FrameWriter::new(write)),
                 target: target.clone(),
                 trojan,
@@ -960,11 +910,7 @@ mod tests {
         for trojan in [false, true] {
             let (stream, mut server) = tokio::io::duplex(1024);
             let (stream, _) = tokio::io::split(Box::new(stream) as BoxStream);
-            let mut reader = PacketReader {
-                stream,
-                pending: Vec::new(),
-                failed: false,
-            };
+            let mut reader = FrameReader::new(stream);
             let frame = if trojan {
                 oryn_protocol::trojan::encode_udp(&target, b"abcdef").unwrap()
             } else {
@@ -974,19 +920,27 @@ mod tests {
             let mut buf = [0; 3];
             assert!(tokio::time::timeout(
                 std::time::Duration::from_millis(10),
-                reader.packet(&mut buf, trojan, &target)
+                read_udp_packet(&mut reader, &mut buf, trojan, &target)
             )
             .await
             .is_err());
-            assert_eq!(reader.pending, &frame[..2]);
+            assert_eq!(reader.buffered(), &frame[..2]);
             server.write_all(&frame[2..]).await.unwrap();
             server.write_all(&frame).await.unwrap();
             assert_eq!(
-                reader.packet(&mut buf, trojan, &target).await.unwrap(),
+                read_udp_packet(&mut reader, &mut buf, trojan, &target)
+                    .await
+                    .unwrap(),
                 (3, target.clone())
             );
             assert_eq!(&buf, b"abc");
-            assert_eq!(reader.packet(&mut buf, trojan, &target).await.unwrap().0, 3);
+            assert_eq!(
+                read_udp_packet(&mut reader, &mut buf, trojan, &target)
+                    .await
+                    .unwrap()
+                    .0,
+                3
+            );
             assert_eq!(&buf, b"abc");
         }
     }

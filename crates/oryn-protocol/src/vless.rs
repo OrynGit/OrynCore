@@ -3,7 +3,6 @@ use crate::proto_err;
 use oryn_config::TargetAddr;
 use std::{
     io,
-    net::SocketAddr,
     pin::Pin,
     task::{ready, Context, Poll},
 };
@@ -46,26 +45,8 @@ pub fn request_with_flow(
         out.extend_from_slice(flow.as_bytes());
     }
     out.push(command);
-    let Some(target) = target else {
-        return Ok(out);
-    };
-    out.extend_from_slice(&target.port().to_be_bytes());
-    match target {
-        TargetAddr::Ip(SocketAddr::V4(a)) => {
-            out.push(1);
-            out.extend_from_slice(&a.ip().octets());
-        }
-        TargetAddr::Ip(SocketAddr::V6(a)) => {
-            out.push(3);
-            out.extend_from_slice(&a.ip().octets());
-        }
-        TargetAddr::Domain(host, _) => {
-            if host.is_empty() || host.len() > 255 {
-                return Err(proto_err("VLESS invalid domain length"));
-            }
-            out.extend_from_slice(&[2, host.len() as u8]);
-            out.extend_from_slice(host.as_bytes());
-        }
+    if let Some(target) = target {
+        crate::encode_v2ray_addr(target, &mut out)?;
     }
     Ok(out)
 }
@@ -135,9 +116,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for ResponseStream<S> {
         loop {
             while this.read < this.need {
                 let mut part = ReadBuf::new(&mut this.header[this.read..this.need]);
-                ready!(Pin::new(&mut this.inner).poll_read(cx, &mut part))?;
+                match ready!(Pin::new(&mut this.inner).poll_read(cx, &mut part)) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        this.failed = true;
+                        return Poll::Ready(Err(e));
+                    }
+                }
                 let n = part.filled().len();
                 if n == 0 {
+                    this.failed = true;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "VLESS truncated response header",

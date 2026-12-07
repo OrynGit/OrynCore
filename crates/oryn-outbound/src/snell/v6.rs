@@ -246,8 +246,8 @@ pub struct Profile {
     g5: usize,
     g6: usize,
     pub(super) salt_block_len: usize,
-    mix_stride_handshake: usize,
-    mix_rounds_handshake: u32,
+    salt_perm: [usize; SALT],
+    salt_masks: [u8; SALT],
 }
 
 impl Profile {
@@ -295,6 +295,28 @@ impl Profile {
         .min(chunk_initial.min(0x300))
         .max(0x100);
         let chunk_max = pick(ns.prf_static(LABEL_CHUNK_MAX, 0), 0x2000, 0x3fff).max(chunk_initial);
+        let salt_block_len = SALT + salt_prefix_len;
+        let mix_stride_handshake = pick(
+            ns.prf_static(LABEL_MIX_STRIDE, MIX_HANDSHAKE_DOMAIN),
+            0x11,
+            0xfb,
+        );
+        let mix_rounds_handshake = pick_u32(
+            ns.prf_static(LABEL_MIX_ROUNDS, MIX_HANDSHAKE_DOMAIN),
+            1,
+            4,
+        );
+        let salt_perm = compute_salt_perm(ns.salt, salt_block_len, mix_rounds_handshake);
+        let mut salt_masks = [0u8; SALT];
+        for (i, mask) in salt_masks.iter_mut().enumerate() {
+            let prf = prf32_fold(
+                ns.salt,
+                LABEL_MOTIF,
+                u64::from(MIX_HANDSHAKE_DOMAIN),
+                i as u64,
+            );
+            *mask = (i as u8).wrapping_mul(mix_stride_handshake as u8) ^ prf as u8;
+        }
         let mut profile = Self {
             ns,
             generator: ns.prf_static(LABEL_GENERATOR, 0) & 3,
@@ -332,17 +354,9 @@ impl Profile {
             g4: pick(ns.prf_static(LABEL_GENERATOR, 4), 0x00, 0x09),
             g5: pick(ns.prf_static(LABEL_GENERATOR, 5), 0x01, 0x08),
             g6: pick(ns.prf_static(LABEL_GENERATOR, 6), 0x07, 0x17),
-            salt_block_len: SALT + salt_prefix_len,
-            mix_stride_handshake: pick(
-                ns.prf_static(LABEL_MIX_STRIDE, MIX_HANDSHAKE_DOMAIN),
-                0x11,
-                0xfb,
-            ),
-            mix_rounds_handshake: pick_u32(
-                ns.prf_static(LABEL_MIX_ROUNDS, MIX_HANDSHAKE_DOMAIN),
-                1,
-                4,
-            ),
+            salt_block_len,
+            salt_perm,
+            salt_masks,
         };
         for i in 0..8 {
             profile.chunk_buckets[i] = pick(
@@ -625,50 +639,38 @@ impl Profile {
         }
     }
 
-    fn shuffle_perm(&self, length: usize) -> Vec<usize> {
-        let mut out: Vec<usize> = (0..length).collect();
-        let rounds = (self.mix_rounds_handshake as u8).max(1);
-        for round in 0..u32::from(rounds) {
-            let domain = MIX_HANDSHAKE_DOMAIN + round;
-            for i in 0..length {
-                let span = (length - i) as u64;
-                let rdx = (i as u64).wrapping_mul(COEF_B).wrapping_add(ADD_B);
-                let rdi = self.ns.salt ^ SALT_NS_XOR;
-                let rsi = u64::from(domain).wrapping_mul(COEF_A).wrapping_add(ADD_A);
-                let y = splitmix64((rdx ^ rdi) ^ rsi);
-                let raw = u64::from((y ^ (y >> 32)) as u32);
-                let j = i + (raw % span) as usize;
-                out.swap(i, j);
-            }
-        }
-        out
-    }
-
-    fn salt_mask(&self, index: u32) -> u8 {
-        let prf = prf32_fold(
-            self.ns.salt,
-            LABEL_MOTIF,
-            u64::from(MIX_HANDSHAKE_DOMAIN),
-            u64::from(index),
-        );
-        (index as u8).wrapping_mul(self.mix_stride_handshake as u8) ^ prf as u8
-    }
-
     fn extract_salt(&self, block: &[u8]) -> [u8; SALT] {
-        let perm = self.shuffle_perm(block.len());
         let mut out = [0u8; SALT];
-        for (i, byte) in out.iter_mut().enumerate() {
-            *byte = self.salt_mask(i as u32) ^ block[perm[i]];
+        for i in 0..SALT {
+            out[i] = self.salt_masks[i] ^ block[self.salt_perm[i]];
         }
         out
     }
 
     fn write_salt_block(&self, salt: &[u8; SALT], block: &mut [u8]) {
-        let perm = self.shuffle_perm(block.len());
         for i in 0..SALT {
-            block[perm[i]] = self.salt_mask(i as u32) ^ salt[i];
+            block[self.salt_perm[i]] = self.salt_masks[i] ^ salt[i];
         }
     }
+}
+
+fn compute_salt_perm(salt_ns: u64, length: usize, mix_rounds_handshake: u32) -> [usize; SALT] {
+    let mut out: Vec<usize> = (0..length).collect();
+    let rounds = (mix_rounds_handshake as u8).max(1);
+    for round in 0..u32::from(rounds) {
+        let domain = MIX_HANDSHAKE_DOMAIN + round;
+        for i in 0..length {
+            let span = (length - i) as u64;
+            let rdx = (i as u64).wrapping_mul(COEF_B).wrapping_add(ADD_B);
+            let rdi = salt_ns ^ SALT_NS_XOR;
+            let rsi = u64::from(domain).wrapping_mul(COEF_A).wrapping_add(ADD_A);
+            let y = splitmix64((rdx ^ rdi) ^ rsi);
+            let raw = u64::from((y ^ (y >> 32)) as u32);
+            let j = i + (raw % span) as usize;
+            out.swap(i, j);
+        }
+    }
+    out[..SALT].try_into().unwrap()
 }
 
 fn now_unix() -> u64 {
@@ -687,7 +689,7 @@ fn put_header(header: &mut [u8], padding: usize, payload: usize) {
 }
 
 /// default 模式的写端。
-pub(super) struct ShapedWriter {
+pub(crate) struct ShapedWriter {
     profile: std::sync::Arc<Profile>,
     aead: Aead,
     salt: [u8; SALT],
@@ -698,7 +700,7 @@ pub(super) struct ShapedWriter {
 }
 
 impl ShapedWriter {
-    pub(super) fn new(profile: std::sync::Arc<Profile>, psk: &[u8]) -> io::Result<Self> {
+    pub(crate) fn new(profile: std::sync::Arc<Profile>, psk: &[u8]) -> io::Result<Self> {
         let salt = super::random_salt()?;
         Ok(Self {
             aead: Aead::new(psk, &salt)?,
@@ -730,7 +732,7 @@ impl ShapedWriter {
     }
 
     fn record(&mut self, payload: &[u8], out: &mut Vec<u8>) {
-        let p = self.profile.clone();
+        let p = &*self.profile;
         let prefix_len = p.record_prefix_len(self.seq);
         let (salt_block, salt_prefix) = if self.salt_sent {
             (0, 0)
@@ -739,6 +741,12 @@ impl ShapedWriter {
         };
         let padding_len =
             p.padding_len(self.seq, payload.len(), prefix_len, salt_prefix, salt_block);
+        let payload_wire = if payload.is_empty() {
+            0
+        } else {
+            payload.len() + TAG
+        };
+        out.reserve(salt_block + prefix_len + HEADER_CIPHER + padding_len + payload_wire);
         if salt_block > 0 {
             let start = out.len();
             out.resize(start + salt_block, 0);
@@ -749,24 +757,26 @@ impl ShapedWriter {
         let prefix_start = out.len();
         out.resize(prefix_start + prefix_len, 0);
         p.fill_padding(self.seq, &mut out[prefix_start..]);
-        let prefix = out[prefix_start..].to_vec();
-        let mut header = [0u8; HEADER_PLAIN];
-        put_header(&mut header, padding_len, payload.len());
-        out.extend_from_slice(&self.aead.seal(&header, &prefix));
-        let mut padding = vec![0u8; padding_len];
-        p.fill_padding(self.seq, &mut padding);
-        if payload.is_empty() {
-            out.extend_from_slice(&padding);
-        } else {
-            let mut sealed = self.aead.seal(payload, &padding);
-            p.mix(self.seq, &mut padding, &mut sealed);
-            out.extend_from_slice(&padding);
-            out.extend_from_slice(&sealed);
+        let mut hdr_buf = [0u8; HEADER_CIPHER];
+        put_header(&mut hdr_buf[..HEADER_PLAIN], padding_len, payload.len());
+        self.aead
+            .seal_in_place(&mut hdr_buf, &out[prefix_start..]);
+        out.extend_from_slice(&hdr_buf);
+        let pad_start = out.len();
+        out.resize(pad_start + padding_len, 0);
+        p.fill_padding(self.seq, &mut out[pad_start..pad_start + padding_len]);
+        if !payload.is_empty() {
+            let pay_start = out.len();
+            out.extend_from_slice(payload);
+            out.resize(pay_start + payload.len() + TAG, 0);
+            let (padding, sealed) = out[pad_start..].split_at_mut(padding_len);
+            self.aead.seal_in_place(sealed, padding);
+            p.mix(self.seq, padding, sealed);
         }
         self.seq = self.seq.wrapping_add(1);
     }
 
-    pub(super) fn stream(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
+    pub(crate) fn stream(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
         while !data.is_empty() {
             let take = data.len().min(self.payload_limit());
             self.record(&data[..take], out);
@@ -786,7 +796,7 @@ impl ShapedWriter {
     }
 }
 
-pub(super) struct ShapedReader {
+pub(crate) struct ShapedReader {
     profile: std::sync::Arc<Profile>,
     aead: Option<Aead>,
     seq: u32,
@@ -794,7 +804,7 @@ pub(super) struct ShapedReader {
 }
 
 impl ShapedReader {
-    pub(super) fn new(profile: std::sync::Arc<Profile>) -> Self {
+    pub(crate) fn new(profile: std::sync::Arc<Profile>) -> Self {
         Self {
             profile,
             aead: None,
@@ -803,8 +813,8 @@ impl ShapedReader {
         }
     }
 
-    pub(super) fn parse(&mut self, psk: &[u8], buf: &mut BytesMut) -> io::Result<Option<Frame>> {
-        let p = self.profile.clone();
+    pub(crate) fn parse(&mut self, psk: &[u8], buf: &mut BytesMut) -> io::Result<Option<Frame>> {
+        let p = &*self.profile;
         if self.aead.is_none() {
             if buf.len() < p.salt_block_len {
                 return Ok(None);
@@ -821,7 +831,7 @@ impl ShapedReader {
             }
             let (prefix, rest) = buf[..prefix_len + HEADER_CIPHER].split_at(prefix_len);
             let header = aead
-                .open(rest, prefix)
+                .open_header(rest, prefix)
                 .map_err(|_| invalid("snell: open shaped header"))?;
             if header[0] != HEADER_VERSION {
                 return Err(invalid("snell: bad header version"));
@@ -845,15 +855,16 @@ impl ShapedReader {
         if buf.len() < need {
             return Ok(None);
         }
-        let mut padding = buf[..padding_len].to_vec();
-        let mut sealed = buf[padding_len..need].to_vec();
-        buf.advance(need);
+        let mut chunk = buf.split_to(need);
         self.pending = None;
-        p.mix(seq, &mut padding, &mut sealed);
-        let plain = aead
-            .open(&sealed, &padding)
+        let (padding, sealed) = chunk.split_at_mut(padding_len);
+        p.mix(seq, padding, sealed);
+        let len = aead
+            .open_in_place(sealed, padding)
             .map_err(|_| invalid("snell: open shaped payload"))?;
-        Ok(Some(Frame::Data(plain)))
+        chunk.advance(padding_len);
+        chunk.truncate(len);
+        Ok(Some(Frame::Data(chunk.freeze())))
     }
 }
 
@@ -873,14 +884,22 @@ impl UnshapedWriter {
     }
 
     fn record(&mut self, payload: &[u8], out: &mut Vec<u8>) {
+        let salt_len = if self.salt.is_some() { SALT } else { 0 };
+        let body_len = if payload.is_empty() {
+            0
+        } else {
+            payload.len() + TAG
+        };
+        out.reserve(salt_len + HEADER_CIPHER + body_len);
         if let Some(salt) = self.salt.take() {
             out.extend_from_slice(&salt);
         }
-        let mut header = [0u8; HEADER_PLAIN];
-        put_header(&mut header, 0, payload.len());
-        out.extend_from_slice(&self.aead.seal(&header, &[]));
+        let mut hdr_buf = [0u8; HEADER_CIPHER];
+        put_header(&mut hdr_buf[..HEADER_PLAIN], 0, payload.len());
+        self.aead.seal_in_place(&mut hdr_buf, &[]);
+        out.extend_from_slice(&hdr_buf);
         if !payload.is_empty() {
-            out.extend_from_slice(&self.aead.seal(payload, &[]));
+            self.aead.seal_into(payload, &[], out);
         }
     }
 
@@ -912,7 +931,7 @@ impl UnshapedReader {
         }
     }
 
-    pub(super) fn parse(&mut self, psk: &[u8], buf: &mut BytesMut) -> io::Result<Option<Frame>> {
+    pub(crate) fn parse(&mut self, psk: &[u8], buf: &mut BytesMut) -> io::Result<Option<Frame>> {
         if self.aead.is_none() {
             if buf.len() < SALT {
                 return Ok(None);
@@ -927,7 +946,7 @@ impl UnshapedReader {
                 return Ok(None);
             }
             let header = aead
-                .open(&buf[..HEADER_CIPHER], &[])
+                .open_header(&buf[..HEADER_CIPHER], &[])
                 .map_err(|_| invalid("snell: open record header"))?;
             buf.advance(HEADER_CIPHER);
             let (padding, payload) = parse_strict_header(&header)?;
@@ -943,12 +962,13 @@ impl UnshapedReader {
         if buf.len() < payload + TAG {
             return Ok(None);
         }
-        let plain = aead
-            .open(&buf[..payload + TAG], &[])
-            .map_err(|_| invalid("snell: open record payload"))?;
-        buf.advance(payload + TAG);
+        let mut chunk = buf.split_to(payload + TAG);
         self.pending = None;
-        Ok(Some(Frame::Data(plain)))
+        let len = aead
+            .open_in_place(&mut chunk, &[])
+            .map_err(|_| invalid("snell: open record payload"))?;
+        chunk.truncate(len);
+        Ok(Some(Frame::Data(chunk.freeze())))
     }
 }
 
@@ -975,9 +995,8 @@ pub(super) fn raw_parse(buf: &mut BytesMut) -> io::Result<Option<Frame>> {
     if buf.len() < HEADER_PLAIN + payload {
         return Ok(None);
     }
-    let data = buf[HEADER_PLAIN..HEADER_PLAIN + payload].to_vec();
-    buf.advance(HEADER_PLAIN + payload);
-    Ok(Some(Frame::Data(data)))
+    buf.advance(HEADER_PLAIN);
+    Ok(Some(Frame::Data(buf.split_to(payload).freeze())))
 }
 
 fn parse_strict_header(header: &[u8]) -> io::Result<(usize, usize)> {
@@ -994,7 +1013,7 @@ fn parse_strict_header(header: &[u8]) -> io::Result<(usize, usize)> {
 }
 
 fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+    crate::invalid(message)
 }
 
 #[cfg(test)]
@@ -1060,7 +1079,7 @@ mod tests {
                 got = Some(frame);
             }
         }
-        assert!(matches!(got, Some(Frame::Data(d)) if d == b"hello world"));
+        assert!(matches!(got, Some(Frame::Data(d)) if d.as_ref() == b"hello world"));
     }
 
     #[test]
@@ -1085,6 +1104,6 @@ mod tests {
         let mut wire = Vec::new();
         raw_record(b"abc", &mut wire);
         let mut buf = BytesMut::from(&wire[..]);
-        assert!(matches!(raw_parse(&mut buf).unwrap(), Some(Frame::Data(d)) if d == b"abc"));
+        assert!(matches!(raw_parse(&mut buf).unwrap(), Some(Frame::Data(d)) if d.as_ref() == b"abc"));
     }
 }

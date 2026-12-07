@@ -4,14 +4,12 @@
 //! `auto-route` 用比默认路由更具体的接口路由（`0.0.0.0/1`、`128.0.0.0/1`），Core 的直连套接字
 //! 用 `IP_BOUND_IF` 绑物理接口防回环；经网关的排除路由记录在状态文件中，退出与下次启动时删除。
 
-use std::ffi::CString;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use log::{info, warn};
@@ -19,6 +17,7 @@ use oryn_config::desktop::TunSettings;
 use oryn_config::IpCidr;
 
 use crate::pfroute::{self, Gateway, RTM_ADD, RTM_DELETE, RTM_GET};
+use crate::posix::{apply_default, if_index, list, InterfaceMonitor};
 
 const UTUN_CONTROL: &str = "com.apple.net.utun_control";
 const UTUN_OPT_IFNAME: libc::c_int = 2;
@@ -49,6 +48,13 @@ fn check(status: libc::c_int) -> io::Result<()> {
     }
 }
 
+fn set_cloexec(fd: RawFd) {
+    // SAFETY: fd 刚由 socket 返回且有效。
+    unsafe {
+        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+}
+
 /// 建 utun：`device` 为 `utunN` 时取编号 N，否则由内核分配。返回描述符与实际名字。
 fn create_utun(device: Option<&str>) -> io::Result<(OwnedFd, String)> {
     let unit = match device {
@@ -65,6 +71,7 @@ fn create_utun(device: Option<&str>) -> io::Result<(OwnedFd, String)> {
     // SAFETY: 普通 socket 调用，返回值检查后接管。
     let fd = unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
     check(fd).map_err(|e| permission_hint(e, "open utun control socket"))?;
+    set_cloexec(fd);
     // SAFETY: fd 刚由 socket 返回且有效。
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     // SAFETY: ctl_info 全零是合法初值。
@@ -119,6 +126,7 @@ fn dgram(family: libc::c_int) -> io::Result<OwnedFd> {
     // SAFETY: 普通 socket 调用。
     let fd = unsafe { libc::socket(family, libc::SOCK_DGRAM, 0) };
     check(fd)?;
+    set_cloexec(fd);
     // SAFETY: fd 有效。
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
@@ -212,25 +220,6 @@ fn add_address(name: &str, cidr: &IpCidr) -> io::Result<()> {
     }
 }
 
-fn if_index(name: &str) -> io::Result<u32> {
-    let c = CString::new(name).map_err(|_| io::Error::other("invalid interface name"))?;
-    // SAFETY: c 是有效 C 字符串。
-    match unsafe { libc::if_nametoindex(c.as_ptr()) } {
-        0 => Err(io::Error::last_os_error()),
-        i => Ok(i),
-    }
-}
-
-fn if_name(index: u32) -> String {
-    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: 缓冲区长度为 IF_NAMESIZE。
-    if unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) }.is_null() {
-        return format!("#{index}");
-    }
-    // SAFETY: 成功时写入以 NUL 结尾的名字。
-    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
-}
-
 /// 一个 `PF_ROUTE` 套接字。
 struct RouteSocket {
     fd: OwnedFd,
@@ -243,6 +232,7 @@ impl RouteSocket {
         // SAFETY: 普通 socket 调用。
         let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
         check(fd)?;
+        set_cloexec(fd);
         // SAFETY: fd 有效。
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let timeout = libc::timeval { tv_sec: 5, tv_usec: 0 };
@@ -262,12 +252,17 @@ impl RouteSocket {
     fn write(&mut self, rtm_type: u8, dst: &IpCidr, gateway: Option<Gateway>, want_ifp: bool) -> io::Result<i32> {
         self.seq = self.seq.wrapping_add(1);
         let msg = pfroute::encode(rtm_type, self.seq, dst, gateway, want_ifp);
-        // SAFETY: msg 在调用期间有效。
-        let n = unsafe { libc::write(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len()) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: msg 在调用期间有效。
+            let n = unsafe { libc::write(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len()) };
+            if n >= 0 {
+                return Ok(self.seq);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
         }
-        Ok(self.seq)
     }
 
     /// 添加或删除路由；内核拒绝时返回 errno（如 `EEXIST`、`ESRCH`）。
@@ -281,12 +276,18 @@ impl RouteSocket {
         // SAFETY: getpid 总是成功。
         let pid = unsafe { libc::getpid() };
         for _ in 0..64 {
-            // SAFETY: buf 长度有效。
-            let n = unsafe { libc::read(self.fd.as_raw_fd(), self.buf.as_mut_ptr().cast(), self.buf.len()) };
-            if n < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if let Some(m) = pfroute::parse(&self.buf[..n as usize]) {
+            let n = loop {
+                // SAFETY: buf 长度有效。
+                let n = unsafe { libc::read(self.fd.as_raw_fd(), self.buf.as_mut_ptr().cast(), self.buf.len()) };
+                if n >= 0 {
+                    break n as usize;
+                }
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            };
+            if let Some(m) = pfroute::parse(&self.buf[..n]) {
                 if m.rtm_type == RTM_GET && m.pid == pid && m.seq == seq {
                     if m.errno != 0 {
                         return Err(io::Error::from_raw_os_error(m.errno));
@@ -303,19 +304,27 @@ fn default_cidr(v6: bool) -> IpCidr {
     IpCidr::parse(if v6 { "::/0" } else { "0.0.0.0/0" }).unwrap()
 }
 
+fn default_route_for(
+    rs: &mut RouteSocket,
+    v6: bool,
+    exclude: Option<u32>,
+) -> io::Result<Option<(Option<Gateway>, u32)>> {
+    match rs.get(&default_cidr(v6)) {
+        Ok((gw, Some(index))) if Some(index) != exclude => Ok(Some((gw, index))),
+        Ok(_) => Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(e) if !v6 => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// 默认路由（先 IPv4 后 IPv6）的（下一跳，出接口），跳过 `exclude`（隧道自身）。不需要 root。
 pub fn default_route(exclude: Option<u32>) -> io::Result<Option<(Option<Gateway>, u32)>> {
     let mut rs = RouteSocket::open()?;
-    for v6 in [false, true] {
-        match rs.get(&default_cidr(v6)) {
-            Ok((gw, Some(index))) if Some(index) != exclude => return Ok(Some((gw, index))),
-            Ok(_) => {}
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(e) if !v6 => return Err(e),
-            Err(_) => {}
-        }
+    if let Some(r) = default_route_for(&mut rs, false, exclude)? {
+        return Ok(Some(r));
     }
-    Ok(None)
+    default_route_for(&mut rs, true, exclude)
 }
 
 /// 默认路由的出接口序号。
@@ -438,31 +447,45 @@ impl Tunnel {
             warn!("tun.route-address has IPv6 entries but tun.inet6-address is not set; IPv6 routes are skipped");
             routes.retain(IpCidr::is_ipv4);
         }
-        // 先取原默认路由，再加 /1 路由
-        let default = default_route(Some(index))?;
+        // 先分别取 IPv4 / IPv6 原默认路由，再加 /1 路由（避免双栈宿主丢弃 IPv6 排除项）。
         if !s.route_exclude_address.is_empty() {
-            match default {
-                Some((gw, ifindex)) => {
-                    let gw = gw.filter(|g| matches!(g, Gateway::Ip(_))).unwrap_or(Gateway::Link(ifindex));
-                    let excludes: Vec<(IpCidr, Gateway)> = s
-                        .route_exclude_address
-                        .iter()
-                        .filter(|c| c.is_ipv4() == matches!(gw, Gateway::Ip(IpAddr::V4(_))) || matches!(gw, Gateway::Link(_)))
-                        .map(|c| (c.network(), gw))
-                        .collect();
-                    // 先落盘再添加：异常退出后下次启动能删掉
-                    write_state(&self.state, &excludes)?;
-                    for (dst, gw) in &excludes {
-                        match rs.change(RTM_ADD, dst, Some(*gw)) {
-                            Ok(()) => self.gateway_routes.push((*dst, *gw)),
-                            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-                                warn!("route {dst} already exists; left unchanged")
-                            }
-                            Err(e) => return Err(permission_hint(e, &format!("add route {dst} via {}", gateway_text(gw)))),
+            let v4_gw = default_route_for(rs, false, Some(index))?.map(|(gw, ifindex)| {
+                gw.filter(|g| matches!(g, Gateway::Ip(IpAddr::V4(_))))
+                    .unwrap_or(Gateway::Link(ifindex))
+            });
+            let v6_gw = if has_v6 && s.route_exclude_address.iter().any(|c| !c.is_ipv4()) {
+                default_route_for(rs, true, Some(index))?.map(|(gw, ifindex)| {
+                    gw.filter(|g| matches!(g, Gateway::Ip(IpAddr::V6(_))))
+                        .unwrap_or(Gateway::Link(ifindex))
+                })
+            } else {
+                None
+            };
+            if v4_gw.is_none() && v6_gw.is_none() {
+                warn!("no default route found; tun.route-exclude-address is skipped");
+            } else {
+                for c in &s.route_exclude_address {
+                    let Some(gw) = (if c.is_ipv4() { v4_gw } else { v6_gw }) else {
+                        continue;
+                    };
+                    let dst = c.network();
+                    match rs.change(RTM_ADD, &dst, Some(gw)) {
+                        Ok(()) => self.gateway_routes.push((dst, gw)),
+                        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                            warn!("route {dst} already exists; left unchanged")
+                        }
+                        Err(e) => {
+                            return Err(permission_hint(
+                                e,
+                                &format!("add route {dst} via {}", gateway_text(&gw)),
+                            ))
                         }
                     }
                 }
-                None => warn!("no default route found; tun.route-exclude-address is skipped"),
+                // 只把本进程真正添加成功的路由写入崩溃恢复文件，绝不记录系统原有的 EEXIST 路由。
+                if !self.gateway_routes.is_empty() {
+                    write_state(&self.state, &self.gateway_routes)?;
+                }
             }
         }
         for route in &routes {
@@ -477,7 +500,7 @@ impl Tunnel {
                     continue;
                 }
                 let host = IpCidr::parse(&ip.to_string()).expect("valid IP");
-                match rs.change(RTM_ADD, &host, link) {
+                match add_route(rs, &host, link) {
                     Ok(()) => dns_routes += 1,
                     Err(e) => warn!("failed to route DNS server {ip} into {name}: {e}"),
                 }
@@ -516,10 +539,6 @@ fn add_route(rs: &mut RouteSocket, dst: &IpCidr, gateway: Option<Gateway>) -> io
     .map_err(|e| permission_hint(e, &format!("add route {dst}")))
 }
 
-fn list<'a>(items: impl Iterator<Item = &'a IpCidr>) -> String {
-    items.map(ToString::to_string).collect::<Vec<_>>().join(", ")
-}
-
 impl Drop for Tunnel {
     fn drop(&mut self) {
         if !self.gateway_routes.is_empty() {
@@ -536,22 +555,15 @@ impl Drop for Tunnel {
     }
 }
 
-/// 监测默认路由接口并把直连套接字绑到它（`IP_BOUND_IF`）。Drop 时停止。
-pub struct InterfaceMonitor {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
 impl InterfaceMonitor {
     pub fn start(exclude: Option<u32>) -> io::Result<InterfaceMonitor> {
-        let events = RouteSocket::open()?;
-        let mut current = apply_default(exclude, 0);
+        let mut events = RouteSocket::open()?;
+        let mut current = apply_default(exclude, 0, default_interface);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::Builder::new()
             .name("oryn-ifmon".into())
             .spawn(move || {
-                let mut buf = vec![0u8; 2048];
                 while !flag.load(Ordering::Relaxed) {
                     let mut pfd = libc::pollfd { fd: events.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     // SAFETY: pfd 有效。
@@ -562,17 +574,22 @@ impl InterfaceMonitor {
                     loop {
                         // SAFETY: buf 长度有效。
                         let n = unsafe {
-                            libc::recv(events.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+                            libc::recv(
+                                events.fd.as_raw_fd(),
+                                events.buf.as_mut_ptr().cast(),
+                                events.buf.len(),
+                                libc::MSG_DONTWAIT,
+                            )
                         };
                         if n <= 0 {
                             break;
                         }
-                        relevant |= pfroute::parse(&buf[..n as usize])
+                        relevant |= pfroute::parse(&events.buf[..n as usize])
                             .is_some_and(|m| matches!(m.rtm_type, RTM_ADD | RTM_DELETE | pfroute::RTM_CHANGE | pfroute::RTM_IFINFO));
                     }
                     if relevant {
                         std::thread::sleep(Duration::from_millis(200));
-                        current = apply_default(exclude, current);
+                        current = apply_default(exclude, current, default_interface);
                     }
                 }
             })?;
@@ -580,37 +597,10 @@ impl InterfaceMonitor {
     }
 }
 
-fn apply_default(exclude: Option<u32>, current: u32) -> u32 {
-    match default_interface(exclude) {
-        Ok(Some(index)) if index != current => {
-            oryn_udp::iface::set_bound_interface_index(index);
-            info!("default interface: {} (index {index}); direct sockets are bound to it", if_name(index));
-            index
-        }
-        Ok(Some(_)) => current,
-        Ok(None) => {
-            warn!("no default route found; keeping the current outbound binding");
-            current
-        }
-        Err(e) => {
-            warn!("failed to read the routing table: {e}");
-            current
-        }
-    }
-}
-
-impl Drop for InterfaceMonitor {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::posix::if_name;
 
     #[test]
     fn reads_default_route_without_root() {

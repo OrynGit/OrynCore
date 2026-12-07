@@ -58,6 +58,7 @@ extern "C" {
     pub fn oryn_tcp_init_rcv_wnd(pcb: *mut tcp_pcb, wnd: u32);
     pub fn oryn_tcp_nagle_disable(pcb: *mut tcp_pcb);
     pub fn oryn_tcp_flush(pcb: *mut tcp_pcb);
+    pub fn oryn_tcp_close(pcb: *mut tcp_pcb, has_unconsumed_rx: c_int) -> err_t;
     pub fn oryn_tcp_endpoints(
         pcb: *const tcp_pcb,
         local_addr: *mut u8,

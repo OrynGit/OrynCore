@@ -20,7 +20,7 @@ use std::{
 };
 
 /// 只编译不执行时的堆上限。
-pub const COMPILE_HEAP_LIMIT: usize = 24 * 1024 * 1024;
+const COMPILE_HEAP_LIMIT: usize = 24 * 1024 * 1024;
 /// 小于此大小的脚本在执行堆内总能解析，不查缓存。
 const MIN_SOURCE: usize = 64 * 1024;
 const MAX_BYTECODE: usize = 12 * 1024 * 1024;
@@ -36,18 +36,18 @@ static COMPILING: Mutex<()> = Mutex::new(());
 
 /// 设置字节码缓存目录（Core 在加载模块前调用）；`None` 关闭缓存。
 pub fn set_cache_dir(dir: Option<PathBuf>) {
-    *DIR.lock().unwrap() = dir;
+    *DIR.lock().unwrap_or_else(|e| e.into_inner()) = dir;
 }
 
 pub(crate) fn is_cacheable(code: &str) -> bool {
     code.len() >= MIN_SOURCE
 }
 
-fn key_for(code: &str) -> Option<(PathBuf, [u8; 32])> {
+pub(crate) fn key_for(code: &str) -> Option<(PathBuf, [u8; 32])> {
     if code.len() < MIN_SOURCE {
         return None;
     }
-    let dir = DIR.lock().unwrap().clone()?;
+    let dir = DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     // 字节码格式随 QuickJS 版本变化，版本号进入键。
     let version = unsafe { std::ffi::CStr::from_ptr(qjs::JS_GetVersion()) };
     let mut hash = Sha256::new();
@@ -59,6 +59,7 @@ fn key_for(code: &str) -> Option<(PathBuf, [u8; 32])> {
     Some((dir.join(format!("{name}.qjsbc")), key))
 }
 
+#[cfg(test)]
 fn path_for(code: &str) -> Option<PathBuf> {
     key_for(code).map(|(p, _)| p)
 }
@@ -90,14 +91,19 @@ fn decode(key: &[u8; 32], mut bytes: Vec<u8>) -> Option<Vec<u8>> {
 
 /// 已缓存且校验通过的字节码；没有时返回 `None`，调用方按源码执行。
 /// 文件存在但校验失败时删除它，下次加载模块会重新编译。
-pub(crate) fn cached(code: &str) -> Option<Vec<u8>> {
-    let (path, key) = key_for(code)?;
-    let bytes = read_bounded(&path).ok()?;
-    let body = decode(&key, bytes);
+pub(crate) fn cached_with(path: &Path, key: &[u8; 32]) -> Option<Vec<u8>> {
+    let bytes = read_bounded(path).ok()?;
+    let body = decode(key, bytes);
     if body.is_none() {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
     }
     body
+}
+
+#[cfg(test)]
+pub(crate) fn cached(code: &str) -> Option<Vec<u8>> {
+    let (path, key) = key_for(code)?;
+    cached_with(&path, &key)
 }
 
 // decode的长度检查之前也必须有界，避免损坏的超大缓存先占满Extension堆。
@@ -132,10 +138,8 @@ pub(crate) fn path_for_test(code: &str) -> Option<PathBuf> {
 }
 
 /// 删除某脚本的缓存（字节码读取失败时调用）。
-pub(crate) fn discard(code: &str) {
-    if let Some(path) = path_for(code) {
-        let _ = std::fs::remove_file(path);
-    }
+pub(crate) fn discard_path(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// 在给定上下文中只编译源码（不执行）。
@@ -237,27 +241,28 @@ pub(crate) fn check_syntax(code: &str, heap_limit: usize, heap_label: &str) -> s
 
 /// 执行堆内解析失败的大脚本：用编译堆生成字节码并写入缓存。已有缓存直接返回成功。
 /// 未设置目录或脚本太小时返回 `Ok(false)`，由调用方报告原来的超限错误。
-pub(crate) fn ensure(code: &str) -> std::io::Result<bool> {
-    let Some((path, key)) = key_for(code) else {
+pub(crate) fn ensure_with(code: &str, entry: Option<&(PathBuf, [u8; 32])>) -> std::io::Result<bool> {
+    let Some((path, key)) = entry else {
         return Ok(false);
     };
-    if cached(code).is_some() {
-        return Ok(true);
-    }
     let _guard = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
-    if cached(code).is_some() {
+    if cached_with(path, key).is_some() {
         return Ok(true);
     }
-    let bytes = encode(&key, &compile(code)?);
+    let bytes = encode(key, &compile(code)?);
     let dir = path
         .parent()
         .ok_or_else(|| Error::other("bad cache path"))?;
     std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, &path)?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     // 有效缓存已写入；淘汰旧文件失败不影响本脚本。
-    let _ = trim(dir, &path);
+    let _ = trim(dir, path);
     Ok(true)
 }
 

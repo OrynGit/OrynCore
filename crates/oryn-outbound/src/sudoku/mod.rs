@@ -3,16 +3,17 @@
 mod go_rng;
 mod mux;
 mod record;
-mod table;
+pub(crate) mod table;
 mod transport;
 mod udp;
 use crate::{
-    slots::{Counted, Slot, Slots},
+    slots::{HeldStream, Slot, Slots},
     BoxStream, Dialer, Outbound, PacketConn, Resolver, SessionControl,
 };
 use async_trait::async_trait;
 use oryn_config::{SudokuSpec, TargetAddr};
 use std::{
+    future::Future,
     io,
     pin::Pin,
     sync::{
@@ -23,21 +24,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::Mutex as AsyncMutex,
-    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::{PublicKey, StaticSecret};
 fn bad(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+    crate::invalid(message)
 }
 fn random<const N: usize>() -> io::Result<[u8; N]> {
-    use ring::rand::SecureRandom;
     let mut b = [0; N];
-    ring::rand::SystemRandom::new()
-        .fill(&mut b)
-        .map_err(|_| bad("Sudoku random failed"))?;
+    rand::Rng::fill(&mut rand::rng(), &mut b[..]);
     Ok(b)
 }
 fn now() -> u64 {
@@ -312,12 +309,30 @@ impl Outbound for SudokuOutbound {
             return self.raw(16, Some(target), slot).await;
         }
         crate::with_timeout(async {
-            let mut current=self.mux.lock().await;
-            if current.as_ref().is_none_or(|s|s.stop.is_cancelled()){
-                let token=self.control.register()?;let mut stream=tokio::select!{_=token.cancelled()=>return Err(bad("Sudoku cancelled")),r=self.handshake()=>r?};
-                stream.write_all(&record::kip(17,&[])?).await?;stream.flush().await?;*current=Some(mux::Session::new(stream,token));
+            let mut current = self.mux.lock().await;
+            if current.as_ref().is_none_or(|s| s.stop.is_cancelled()) {
+                let token = self.control.register()?;
+                let setup = async {
+                    let mut stream = tokio::select! {
+                        _ = token.cancelled() => return Err(bad("Sudoku cancelled")),
+                        r = self.handshake() => r?,
+                    };
+                    stream.write_all(&record::kip(17, &[])?).await?;
+                    stream.flush().await?;
+                    Ok::<_, io::Error>(stream)
+                };
+                match setup.await {
+                    Ok(stream) => *current = Some(mux::Session::new(stream, token)),
+                    Err(e) => {
+                        token.cancel();
+                        return Err(e);
+                    }
+                }
             }
-            let session=current.as_ref().unwrap().clone();drop(current);let stream=session.open(target).await?;Ok(Counted::boxed(stream,slot))
+            let session = current.as_ref().unwrap().clone();
+            drop(current);
+            let stream = session.open(target).await?;
+            Ok(HeldStream::boxed(stream, slot))
         },"Sudoku multiplex connect").await
     }
     async fn bind_udp(&self, _: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
@@ -331,72 +346,66 @@ impl Outbound for SudokuOutbound {
         Ok(Box::new(udp::Packet::new(stream, self.resolver.clone())))
     }
 }
-struct Guarded {
-    inner: DuplexStream,
+/// 零拷贝取消包装：直接透传底层流，避免为每条流额外分配 16 KiB duplex 缓冲与后台拷贝任务。
+struct CancelStream {
+    inner: BoxStream,
     token: Arc<CancellationToken>,
-    task: JoinHandle<()>,
-    error: Arc<Mutex<Option<String>>>,
+    read_cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
+    write_cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
     _slot: Slot,
 }
-fn guard(mut stream: BoxStream, token: Arc<CancellationToken>, slot: Slot) -> BoxStream {
-    let (app, mut bridge) = tokio::io::duplex(16 * 1024);
-    let cancel = token.clone();
-    let error = Arc::new(Mutex::new(None));
-    let errors = error.clone();
-    let task = tokio::spawn(async move {
-        tokio::select! {_=cancel.cancelled()=>{},result=tokio::io::copy_bidirectional(&mut bridge,&mut stream)=>{if let Err(e)=result{*errors.lock().unwrap()=Some(e.to_string());}}}
-    });
-    Box::new(Guarded {
-        inner: app,
+fn guard(stream: BoxStream, token: Arc<CancellationToken>, slot: Slot) -> BoxStream {
+    let read_cancel = Box::pin(token.as_ref().clone().cancelled_owned());
+    let write_cancel = Box::pin(token.as_ref().clone().cancelled_owned());
+    Box::new(CancelStream {
+        inner: stream,
         token,
-        task,
-        error,
+        read_cancel,
+        write_cancel,
         _slot: slot,
     })
 }
-impl Drop for Guarded {
+impl Drop for CancelStream {
     fn drop(&mut self) {
         self.token.cancel();
-        self.task.abort();
     }
 }
-impl AsyncRead for Guarded {
+impl AsyncRead for CancelStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.token.is_cancelled() {
+        if self.token.is_cancelled() || self.read_cancel.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Sudoku connection cancelled",
             )));
         }
-        let before = buf.filled().len();
-        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(r, Poll::Ready(Ok(()))) && before == buf.filled().len() {
-            if let Some(e) = self.error.lock().unwrap().as_ref() {
-                return Poll::Ready(Err(io::Error::other(e.clone())));
-            }
-        }
-        r
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
-impl AsyncWrite for Guarded {
+impl AsyncWrite for CancelStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.token.is_cancelled() {
+        if self.token.is_cancelled() || self.write_cancel.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(bad("Sudoku cancelled")));
         }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.token.is_cancelled() || self.write_cancel.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(bad("Sudoku cancelled")));
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.token.is_cancelled() || self.write_cancel.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(bad("Sudoku cancelled")));
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

@@ -137,28 +137,49 @@ fn unix_ms(at: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn fnv(s: &str) -> u64 {
-    let mut h = Fnv(0xcbf29ce484222325);
-    std::fmt::Write::write_str(&mut h, s).unwrap();
-    h.0
-}
-
 /// 边格式化边做 FNV-1a，结果与先 `format!` 再 `fnv` 相同，不分配字符串。
 struct Fnv(u64);
 
-impl std::fmt::Write for Fnv {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        for b in s.as_bytes() {
-            self.0 ^= *b as u64;
+impl Fnv {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
             self.0 = self.0.wrapping_mul(0x100000001b3);
         }
+    }
+
+    /// 按小写、无末尾点规范化散列目标主机，零分配。
+    fn write_host(&mut self, target: &TargetAddr) {
+        match target {
+            TargetAddr::Domain(d, _) => {
+                for &b in d.trim_end_matches('.').as_bytes() {
+                    self.0 ^= b.to_ascii_lowercase() as u64;
+                    self.0 = self.0.wrapping_mul(0x100000001b3);
+                }
+            }
+            TargetAddr::Ip(a) => {
+                let _ = std::fmt::Write::write_fmt(self, format_args!("{}", a.ip()));
+            }
+        }
+    }
+}
+
+impl std::fmt::Write for Fnv {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.write_bytes(s.as_bytes());
         Ok(())
     }
 }
@@ -176,8 +197,22 @@ fn jump_hash(mut key: u64, buckets: usize) -> usize {
 
 fn host_key(t: &TargetAddr) -> String {
     match t {
-        TargetAddr::Domain(d, _) => d.clone(),
+        TargetAddr::Domain(d, _) => d.trim_end_matches('.').to_ascii_lowercase(),
         TargetAddr::Ip(a) => a.ip().to_string(),
+    }
+}
+
+fn member_health(m: &dyn Outbound, map: &HashMap<String, Health>) -> Option<Health> {
+    match m.kind() {
+        "direct" => Some(map.get(m.tag()).copied().unwrap_or(Health {
+            delay_ms: Some(0),
+            checked_at: SystemTime::now(),
+        })),
+        "reject" => Some(Health {
+            delay_ms: None,
+            checked_at: SystemTime::now(),
+        }),
+        _ => map.get(m.tag()).copied(),
     }
 }
 
@@ -282,29 +317,10 @@ impl GroupOutbound {
         }
     }
 
-    fn health(&self, i: usize) -> Option<Health> {
-        let m = &self.members[i];
-        match m.kind() {
-            "direct" => Some(self.store.get(m.tag()).unwrap_or(Health {
-                delay_ms: Some(0),
-                checked_at: SystemTime::now(),
-            })),
-            "reject" => Some(Health {
-                delay_ms: None,
-                checked_at: SystemTime::now(),
-            }),
-            _ => self.store.get(m.tag()),
-        }
-    }
-
-    /// 未检查过的成员视为可用。
-    fn is_alive(&self, i: usize) -> bool {
-        self.health(i).is_none_or(|h| h.alive())
-    }
-
     fn alive_members(&self) -> Vec<usize> {
+        let map = self.store.map.lock().unwrap();
         let alive: Vec<usize> = (0..self.members.len())
-            .filter(|&i| self.is_alive(i))
+            .filter(|&i| member_health(&*self.members[i], &map).is_none_or(|h| h.alive()))
             .collect();
         if alive.is_empty() {
             (0..self.members.len()).collect()
@@ -318,7 +334,8 @@ impl GroupOutbound {
             GroupKind::Select => *self.selected.lock().unwrap(),
             GroupKind::UrlTest { tolerance_ms } => {
                 let mut sel = self.selected.lock().unwrap();
-                let delay = |i: usize| self.health(i).and_then(|h| h.delay_ms);
+                let map = self.store.map.lock().unwrap();
+                let delay = |i: usize| member_health(&*self.members[i], &map).and_then(|h| h.delay_ms);
                 let best = (0..self.members.len())
                     .filter_map(|i| delay(i).map(|d| (d, i)))
                     .min();
@@ -330,9 +347,12 @@ impl GroupOutbound {
                 }
                 *sel
             }
-            GroupKind::Fallback => (0..self.members.len())
-                .find(|&i| self.is_alive(i))
-                .unwrap_or(0),
+            GroupKind::Fallback => {
+                let map = self.store.map.lock().unwrap();
+                (0..self.members.len())
+                    .find(|&i| member_health(&*self.members[i], &map).is_none_or(|h| h.alive()))
+                    .unwrap_or(0)
+            }
             GroupKind::LoadBalance(_) | GroupKind::Smart => 0,
         }
     }
@@ -365,7 +385,9 @@ impl GroupOutbound {
                         alive[self.rr.fetch_add(1, Ordering::Relaxed) % alive.len()]
                     }
                     LbStrategy::ConsistentHashing => {
-                        alive[jump_hash(fnv(&host_key(meta.target)), alive.len())]
+                        let mut h = Fnv::new();
+                        h.write_host(meta.target);
+                        alive[jump_hash(h.0, alive.len())]
                     }
                     LbStrategy::StickySessions => {
                         let key = (
@@ -400,7 +422,7 @@ impl GroupOutbound {
                                     }
                                 }
                                 let seed = {
-                                    let mut h = Fnv(0xcbf29ce484222325);
+                                    let mut h = Fnv::new();
                                     let _ = std::fmt::Write::write_fmt(
                                         &mut h,
                                         format_args!("{}|{}", key.0, key.1),
@@ -422,18 +444,23 @@ impl GroupOutbound {
 
     pub fn status(&self) -> GroupStatus {
         let now = self.current_member_name();
+        let map = self.store.map.lock().unwrap();
+        let udp_map = self.store.udp.lock().unwrap();
         GroupStatus {
             name: self.name.clone(),
             kind: self.kind.type_name(),
             now,
-            members: (0..self.members.len())
-                .map(|i| {
-                    let h = self.health(i);
-                    let udp = self.store.get_udp(self.members[i].tag());
-                    let recorded = self.store.get(self.members[i].tag());
+            members: self
+                .members
+                .iter()
+                .map(|m| {
+                    let tag = m.tag();
+                    let h = member_health(&**m, &map);
+                    let recorded = map.get(tag).copied();
+                    let udp = udp_map.get(tag).copied();
                     MemberStatus {
-                        name: self.members[i].tag().to_string(),
-                        kind: self.members[i].kind(),
+                        name: tag.to_string(),
+                        kind: m.kind(),
                         delay_ms: h.and_then(|h| h.delay_ms),
                         tested: h.is_some() && recorded.is_some(),
                         udp_delay_ms: udp.and_then(|u| u.delay_ms),

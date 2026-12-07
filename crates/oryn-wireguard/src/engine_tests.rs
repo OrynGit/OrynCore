@@ -520,3 +520,55 @@ fn per_peer_keepalive_drives_idle_timers_and_wake_when_interface_keepalive_is_ze
         &["127.0.0.1:10001".parse::<SocketAddr>().unwrap()]
     );
 }
+
+#[test]
+fn authenticated_roaming_updates_peer_endpoint_while_forged_does_not() {
+    let spec = control_spec();
+    let mut engine = Engine::new(spec, Arc::new(UdpFactory));
+    let local_public = PublicKey::from(&StaticSecret::from([0x11; 32])).to_bytes();
+    let mut remote = new_tunn([0x22; 32], local_public, None, 0, 1);
+    let initial: SocketAddr = "127.0.0.1:10001".parse().unwrap();
+    let roamed: SocketAddr = "127.0.0.1:20002".parse().unwrap();
+    let forged: SocketAddr = "127.0.0.1:30003".parse().unwrap();
+    engine.peers[0].endpoint = Some(initial);
+    let mut buf = [0; WIRE_BUF];
+    let init = network(
+        engine.peers[0]
+            .tunn
+            .format_handshake_initiation(&mut buf, false),
+    );
+    let response = network(remote.decapsulate(None, &init, &mut buf));
+    let confirm = network(engine.peers[0].tunn.decapsulate(None, &response, &mut buf));
+    assert!(matches!(
+        remote.decapsulate(None, &confirm, &mut buf),
+        TunnResult::Done
+    ));
+    // 伪造包（带正确的接收方索引但密文无效）不得修改端点
+    let packet = udp_packet(
+        "10.0.0.1:53".parse().unwrap(),
+        "10.0.0.2:1234".parse().unwrap(),
+        b"roamed",
+    );
+    let mut valid = network(remote.encapsulate(&packet, &mut buf));
+    let mut tampered = valid.clone();
+    *tampered.last_mut().unwrap() ^= 0xff;
+    engine.incoming(&mut tampered, forged);
+    assert_eq!(engine.peers[0].endpoint, Some(initial));
+    // 合法加密包从新地址到达：通过认证并漫游到新端点
+    engine.incoming(&mut valid, roamed);
+    assert_eq!(engine.peers[0].endpoint, Some(roamed));
+    let (rx, _) = engine.device.receive(now_smol()).expect("roamed packet delivered");
+    rx.consume(|p| assert_eq!(p, packet));
+}
+
+#[test]
+fn existing_udp_session_wakes_dormant_peer() {
+    let mut engine = Engine::new(control_spec(), Arc::new(UdpFactory));
+    let session = engine.open_udp().unwrap();
+    engine.peers[0].dormant = true;
+    session
+        .send_to(b"hello", "10.0.0.1:53".parse().unwrap())
+        .unwrap();
+    engine.feed();
+    assert!(!engine.peers[0].dormant);
+}

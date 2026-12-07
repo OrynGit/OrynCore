@@ -3,9 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const TYPE_A: u16 = 1;
-pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_AAAA: u16 = 28;
-pub const TYPE_SRV: u16 = 33;
 pub const TYPE_SVCB: u16 = 64;
 pub const TYPE_HTTPS: u16 = 65;
 pub const RCODE_FORMERR: u8 = 1;
@@ -36,16 +34,16 @@ pub struct Answer {
     pub negative_ttl: Option<u32>,
 }
 
-fn u16_at(buf: &[u8], pos: usize) -> Option<u16> {
+pub(crate) fn u16_at(buf: &[u8], pos: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*buf.get(pos)?, *buf.get(pos + 1)?]))
 }
 
-fn u32_at(buf: &[u8], pos: usize) -> Option<u32> {
+pub(crate) fn u32_at(buf: &[u8], pos: usize) -> Option<u32> {
     Some(u32::from_be_bytes(buf.get(pos..pos + 4)?.try_into().ok()?))
 }
 
-/// 读取域名，支持压缩指针。返回（域名，名字之后的位置）。
-fn read_name(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
+/// 读取域名，支持压缩指针。`lowercase` 为 true 时转 ASCII 小写。返回（域名，名字之后的位置）。
+pub(crate) fn read_name_case(buf: &[u8], mut pos: usize, lowercase: bool) -> Option<(String, usize)> {
     let mut name = String::new();
     let mut end = None;
     let mut jumps = 0;
@@ -74,13 +72,68 @@ fn read_name(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
         if !name.is_empty() {
             name.push('.');
         }
-        name.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
+        if label.is_ascii() {
+            if lowercase {
+                name.extend(label.iter().map(|b| (*b as char).to_ascii_lowercase()));
+            } else {
+                name.push_str(std::str::from_utf8(label).unwrap());
+            }
+        } else {
+            let s = String::from_utf8_lossy(label);
+            if lowercase {
+                name.push_str(&s.to_ascii_lowercase());
+            } else {
+                name.push_str(&s);
+            }
+        }
         if name.len() > 255 {
             return None;
         }
         pos += 1 + len;
     }
     Some((name, end.unwrap_or(pos)))
+}
+
+fn read_name(buf: &[u8], pos: usize) -> Option<(String, usize)> {
+    read_name_case(buf, pos, true)
+}
+
+/// 零分配跳过域名（支持压缩指针并校验合法性与指针环），返回名字之后的位置。
+fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    let mut end = None;
+    let mut jumps = 0;
+    let mut total = 0usize;
+    loop {
+        let len = *buf.get(pos)? as usize;
+        if len & 0xC0 == 0xC0 {
+            let ptr = (u16_at(buf, pos)? & 0x3FFF) as usize;
+            if end.is_none() {
+                end = Some(pos + 2);
+            }
+            jumps += 1;
+            if jumps > 64 || ptr >= buf.len() {
+                return None;
+            }
+            pos = ptr;
+            continue;
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if pos + 1 + len > buf.len() {
+            return None;
+        }
+        total += len + 1;
+        if total > 256 {
+            return None;
+        }
+        pos += 1 + len;
+    }
+    Some(end.unwrap_or(pos))
 }
 
 /// 解析查询中的第一个问题。
@@ -113,7 +166,10 @@ pub fn parse_answer(buf: &[u8]) -> Option<Answer> {
     let an = u16_at(buf, 6)? as usize;
     let mut pos = HEADER_LEN;
     for _ in 0..qd {
-        let (_, p) = read_name(buf, pos)?;
+        let p = skip_name(buf, pos)?;
+        if p + 4 > buf.len() {
+            return None;
+        }
         pos = p + 4;
     }
     let mut out = Answer {
@@ -121,7 +177,7 @@ pub fn parse_answer(buf: &[u8]) -> Option<Answer> {
         ..Default::default()
     };
     for _ in 0..an {
-        let (_, p) = read_name(buf, pos)?;
+        let p = skip_name(buf, pos)?;
         let rtype = u16_at(buf, p)?;
         let ttl = u32_at(buf, p + 4)?;
         let rdlen = u16_at(buf, p + 8)? as usize;
@@ -142,24 +198,32 @@ pub fn parse_answer(buf: &[u8]) -> Option<Answer> {
     if out.min_ttl.is_none() {
         let ns = u16_at(buf, 8).unwrap_or(0) as usize;
         for _ in 0..ns {
-            let Some((_, p)) = read_name(buf, pos) else { break };
+            let Some(p) = skip_name(buf, pos) else { break };
             let (Some(rtype), Some(ttl), Some(rdlen)) =
                 (u16_at(buf, p), u32_at(buf, p + 4), u16_at(buf, p + 8))
             else {
                 break;
             };
             let rdlen = rdlen as usize;
+            let Some(rdata_end) = p.checked_add(10).and_then(|s| s.checked_add(rdlen)) else {
+                break;
+            };
+            if rdata_end > buf.len() {
+                break;
+            }
             if rtype == TYPE_SOA {
-                // MNAME、RNAME 之后依次是 SERIAL、REFRESH、RETRY、EXPIRE、MINIMUM。
-                let minimum = read_name(buf, p + 10)
-                    .and_then(|(_, m)| read_name(buf, m))
-                    .and_then(|(_, r)| u32_at(buf, r + 16));
+                // MNAME、RNAME 之后依次是 SERIAL、REFRESH、RETRY、EXPIRE、MINIMUM，均须落在 RDATA 内。
+                let minimum = skip_name(buf, p + 10)
+                    .filter(|&m| m <= rdata_end)
+                    .and_then(|m| skip_name(buf, m))
+                    .filter(|&r| r + 20 <= rdata_end)
+                    .and_then(|r| u32_at(buf, r + 16));
                 if let Some(minimum) = minimum {
                     out.negative_ttl = Some(ttl.min(minimum));
                 }
                 break;
             }
-            pos = p + 10 + rdlen;
+            pos = rdata_end;
         }
     }
     Some(out)
@@ -167,17 +231,41 @@ pub fn parse_answer(buf: &[u8]) -> Option<Answer> {
 
 /// 构造一个只含单个问题的查询（RD=1）。
 pub fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_LEN + name.len() + 6);
+    let trimmed = name.trim_end_matches('.');
+    let mut out = Vec::with_capacity(HEADER_LEN + trimmed.len() + 6);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-    for label in name.trim_end_matches('.').split('.') {
-        let label = &label.as_bytes()[..label.len().min(63)];
-        out.push(label.len() as u8);
-        out.extend_from_slice(label);
+    if !trimmed.is_empty() {
+        for label in trimmed.split('.') {
+            if label.is_empty() {
+                continue;
+            }
+            let label = &label.as_bytes()[..label.len().min(63)];
+            out.push(label.len() as u8);
+            out.extend_from_slice(label);
+        }
     }
     out.push(0);
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
+    out
+}
+
+/// 零解析直接构造单条 A 记录应答（用于 Fake-IP 热路径，避免完整 `Message::parse` 及其潜在截断失败）。
+pub(crate) fn build_a_response(query: &[u8], q: &Question, ip: Ipv4Addr, ttl: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(q.end + 16);
+    out.extend_from_slice(&query[..q.end]);
+    out[2] = 0x80 | (out[2] & 0x01); // QR=1，保留 RD
+    out[3] = 0x80; // RA=1, NOERROR
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..8].copy_from_slice(&1u16.to_be_bytes());
+    out[8..12].fill(0);
+    out.extend_from_slice(&[0xC0, 12]);
+    out.extend_from_slice(&TYPE_A.to_be_bytes());
+    out.extend_from_slice(&q.qclass.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip.octets());
     out
 }
 

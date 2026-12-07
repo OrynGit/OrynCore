@@ -12,7 +12,7 @@ use rustls::{
     crypto::{ActiveKeyExchange, OrynClientHello},
     Error,
 };
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub(crate) fn invalid(msg: &str) -> Error {
     Error::General(msg.to_string())
@@ -91,17 +91,23 @@ impl Hello {
             extensions,
         })
     }
+    fn encoded_len(&self) -> usize {
+        let ext_len: usize = self.extensions.iter().map(|(_, d)| 4 + d.len()).sum();
+        self.prefix.len() + 2 + self.ciphers.len() + 1 + self.compression.len() + 2 + ext_len
+    }
     fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut out = self.prefix.clone();
+        let ext_len: usize = self.extensions.iter().map(|(_, d)| 4 + d.len()).sum();
+        let ext_u16 = u16::try_from(ext_len).map_err(|_| invalid("TLS vector too large"))?;
+        let mut out = Vec::with_capacity(self.encoded_len());
+        out.extend_from_slice(&self.prefix);
         v16(&self.ciphers, &mut out)?;
         out.push(self.compression.len() as u8);
         out.extend_from_slice(&self.compression);
-        let mut exts = Vec::new();
+        out.extend_from_slice(&ext_u16.to_be_bytes());
         for (ty, data) in &self.extensions {
-            exts.extend_from_slice(&ty.to_be_bytes());
-            v16(data, &mut exts)?;
+            out.extend_from_slice(&ty.to_be_bytes());
+            v16(data, &mut out)?;
         }
-        v16(&exts, &mut out)?;
         Ok(out)
     }
     pub(crate) fn ext(&self, ty: u16) -> Option<&[u8]> {
@@ -128,18 +134,76 @@ fn v16(data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     out.extend_from_slice(data);
     Ok(())
 }
-fn template(profile: &str) -> Result<&'static [u8], Error> {
-    Ok(match profile {
-        "chrome" => include_bytes!("profiles/chrome.bin"),
-        "firefox" => include_bytes!("profiles/firefox.bin"),
-        "safari" => include_bytes!("profiles/safari.bin"),
-        "ios" => include_bytes!("profiles/ios.bin"),
-        "edge" => include_bytes!("profiles/edge.bin"),
-        "android" => include_bytes!("profiles/android.bin"),
-        "360" => include_bytes!("profiles/360.bin"),
-        "qq" => include_bytes!("profiles/qq.bin"),
-        _ => return Err(invalid("unsupported browser fingerprint")),
-    })
+fn parsed_template(profile: &str) -> Result<Hello, Error> {
+    macro_rules! cached_tpl {
+        ($bytes:expr) => {{
+            static TPL: OnceLock<Hello> = OnceLock::new();
+            Ok(TPL
+                .get_or_init(|| Hello::parse($bytes).expect("embedded ClientHello template"))
+                .clone())
+        }};
+    }
+    match profile {
+        "chrome" => cached_tpl!(include_bytes!("profiles/chrome.bin")),
+        "firefox" => cached_tpl!(include_bytes!("profiles/firefox.bin")),
+        "safari" => cached_tpl!(include_bytes!("profiles/safari.bin")),
+        "ios" => cached_tpl!(include_bytes!("profiles/ios.bin")),
+        "edge" => cached_tpl!(include_bytes!("profiles/edge.bin")),
+        "android" => cached_tpl!(include_bytes!("profiles/android.bin")),
+        "360" => cached_tpl!(include_bytes!("profiles/360.bin")),
+        "qq" => cached_tpl!(include_bytes!("profiles/qq.bin")),
+        _ => Err(invalid("unsupported browser fingerprint")),
+    }
+}
+/// 解析 ALPN 扩展（`u16 list_len + [u8 proto_len + proto]*`），避免子串扫描误把 `h2c` 当 `h2`。
+fn alpn_contains(ext: &[u8], target: &[u8]) -> bool {
+    if ext.len() < 2 {
+        return false;
+    }
+    let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+    let Some(mut rest) = ext.get(2..2 + list_len) else {
+        return false;
+    };
+    while let Some((&len, tail)) = rest.split_first() {
+        let n = usize::from(len);
+        let Some((proto, next)) = tail.split_at_checked(n) else {
+            return false;
+        };
+        if proto == target {
+            return true;
+        }
+        rest = next;
+    }
+    false
+}
+/// 单次系统熵初始化的本地快速 PRNG，用于非密码学 GREASE / 扩展顺序洗牌，消除每握手十余次 getentropy。
+struct FastPrng(u64);
+impl FastPrng {
+    fn from_system() -> Result<Self, Error> {
+        let mut s = [0u8; 8];
+        random(&mut s)?;
+        Ok(Self(u64::from_le_bytes(s) | 1))
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_u8(&mut self) -> u8 {
+        (self.next_u64() >> 56) as u8
+    }
+    fn next_u16(&mut self) -> u16 {
+        (self.next_u64() >> 48) as u16
+    }
+    fn fill(&mut self, buf: &mut [u8]) {
+        for chunk in buf.chunks_mut(8) {
+            let v = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
 }
 pub(crate) fn choose(profile: &str) -> Result<&str, Error> {
     if profile != "random" {
@@ -159,16 +223,13 @@ pub(crate) fn default_alpn(profile: &str) -> Vec<Vec<u8>> {
 fn is_grease(value: u16) -> bool {
     value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff
 }
-fn grease_words(data: &mut [u8]) -> Result<(), Error> {
+fn grease_words(data: &mut [u8], prng: &mut FastPrng) {
     for word in data.chunks_exact_mut(2) {
         if is_grease(u16::from_be_bytes([word[0], word[1]])) {
-            let mut b = [0];
-            random(&mut b)?;
-            let value = (b[0] & 0xf0) | 0x0a;
+            let value = (prng.next_u8() & 0xf0) | 0x0a;
             word.copy_from_slice(&[value, value]);
         }
     }
-    Ok(())
 }
 
 /// 每连接一个定制器，重试保留初始 GREASE / 顺序；没有全局模板状态缓存。
@@ -196,16 +257,15 @@ impl BrowserHello {
         }
     }
     fn first(&self, current: &Hello) -> Result<Hello, Error> {
-        let mut hello = Hello::parse(template(&self.profile)?)?;
+        let mut hello = parsed_template(&self.profile)?;
         hello.prefix = current.prefix.clone();
         hello.compression = current.compression.clone();
-        grease_words(&mut hello.ciphers)?;
+        let mut prng = FastPrng::from_system()?;
+        grease_words(&mut hello.ciphers, &mut prng);
         let mut first_grease = None;
         for (ty, data) in &mut hello.extensions {
             if is_grease(*ty) {
-                let mut b = [0];
-                random(&mut b)?;
-                let mut value = ((b[0] & 0xf0) | 0x0a) as u16 * 0x0101;
+                let mut value = ((prng.next_u8() & 0xf0) | 0x0a) as u16 * 0x0101;
                 if first_grease == Some(value) {
                     value ^= 0x1010;
                 } else {
@@ -214,41 +274,39 @@ impl BrowserHello {
                 *ty = value;
             }
             if *ty == 10 {
-                grease_words(&mut data[2..])?;
+                grease_words(&mut data[2..], &mut prng);
             }
             if *ty == 43 {
-                grease_words(&mut data[1..])?;
+                grease_words(&mut data[1..], &mut prng);
             }
             if *ty == 65037 {
                 // ECH GREASE 格式：outer type、KDF、AEAD、config ID、enc 向量、payload 向量。
                 if data.len() < 10 {
                     return Err(invalid("invalid ECH GREASE template"));
                 }
-                random(&mut data[5..6])?;
+                data[5] = prng.next_u8();
                 let enc_len = u16::from_be_bytes([data[6], data[7]]) as usize;
                 if 8 + enc_len + 2 > data.len() {
                     return Err(invalid("invalid ECH GREASE template"));
                 }
                 if enc_len == 32 {
                     let mut seed = [0; 32];
-                    random(&mut seed)?;
+                    prng.fill(&mut seed);
                     let secret = x25519_dalek::StaticSecret::from(seed);
                     seed.fill(0);
                     data[8..8 + enc_len]
                         .copy_from_slice(x25519_dalek::PublicKey::from(&secret).as_bytes());
                 } else {
-                    random(&mut data[8..8 + enc_len])?;
+                    prng.fill(&mut data[8..8 + enc_len]);
                 }
-                random(&mut data[10 + enc_len..])?;
+                prng.fill(&mut data[10 + enc_len..]);
             }
         }
         if self.profile == "chrome" {
             // Chrome 106+ 随机扩展顺序，GREASE 仍保持首 / 尾。
             let len = hello.extensions.len();
             for i in (2..len - 1).rev() {
-                let mut r = [0; 2];
-                random(&mut r)?;
-                let j = 1 + u16::from_be_bytes(r) as usize % i;
+                let j = 1 + prng.next_u16() as usize % i;
                 hello.extensions.swap(i, j);
             }
         }
@@ -280,10 +338,7 @@ impl OrynClientHello for BrowserHello {
         hello.prefix = current.prefix.clone();
         hello.replace(0, current.ext(0).map(<[u8]>::to_vec));
         hello.replace(16, current.ext(16).map(<[u8]>::to_vec));
-        if !current
-            .ext(16)
-            .is_some_and(|a| a.windows(2).any(|v| v == b"h2"))
-        {
+        if !current.ext(16).is_some_and(|a| alpn_contains(a, b"h2")) {
             hello.replace(17513, None);
         }
         if let Some(shares) = current.ext(51) {
@@ -316,6 +371,21 @@ impl OrynClientHello for BrowserHello {
             }
         } else {
             hello.replace(51, None);
+            // 当底层 rustls 仅协商 TLS 1.2（无 key_share 且无 supported_versions，如 ShadowTLS v1）时，
+            // 移除模板中的 TLS 1.3 扩展与密码套件，避免发出宣称 TLS 1.3 却无 key_share 的畸形 ClientHello。
+            if current.ext(43).is_none() {
+                hello.replace(43, None);
+                hello.replace(45, None);
+                hello.replace(65037, None);
+                let mut filtered = Vec::with_capacity(hello.ciphers.len());
+                for suite in hello.ciphers.chunks_exact(2) {
+                    let id = u16::from_be_bytes([suite[0], suite[1]]);
+                    if !(0x1301..=0x1305).contains(&id) {
+                        filtered.extend_from_slice(suite);
+                    }
+                }
+                hello.ciphers = filtered;
+            }
         }
         // HRR 的 cookie 来自 TLS 引擎，不复用首次发送的数据。
         hello.replace(44, current.ext(44).map(<[u8]>::to_vec));
@@ -324,7 +394,7 @@ impl OrynClientHello for BrowserHello {
         hello.replace(42, None);
         if let Some(i) = hello.extensions.iter().position(|(t, _)| *t == 21) {
             hello.extensions[i].1.clear();
-            let size = hello.encode()?.len() + 4;
+            let size = hello.encoded_len() + 4;
             if (256..512).contains(&size) {
                 hello.extensions[i].1.resize(512 - size, 0);
             } else {
@@ -483,7 +553,7 @@ mod tests {
                 tokio::time::timeout(std::time::Duration::from_secs(5), capture(profile, false))
                     .await
                     .unwrap();
-            let expected = Hello::parse(template(profile).unwrap()).unwrap();
+            let expected = parsed_template(profile).unwrap();
             assert_eq!(
                 normalize(&actual.ciphers),
                 normalize(&expected.ciphers),

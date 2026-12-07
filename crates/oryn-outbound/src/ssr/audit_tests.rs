@@ -13,7 +13,7 @@ fn stream(io: tokio::io::DuplexStream, encrypted: bool) -> SsrStream {
         iv_len: if encrypted { 16 } else { 0 },
         read_iv: Vec::new(),
         codec: protocol.stream(&[1; 16]),
-        undecoded: Vec::new(),
+        undecoded: BytesMut::new(),
         decoded: Vec::new(),
         decoded_pos: 0,
         out: Vec::new(),

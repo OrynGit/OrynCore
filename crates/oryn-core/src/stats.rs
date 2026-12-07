@@ -58,8 +58,8 @@ pub struct ConnInfo {
     /// 入口类型：`vif`（隧道）或 `local-proxy`（本地 HTTP / SOCKS 入站）。
     pub inbound: Cell<&'static str>,
     pub closed_at: Cell<Option<SystemTime>>,
-    /// 置为 `true` 即要求持有者结束该连接（策略切换等）。
-    pub cancel: tokio::sync::watch::Sender<bool>,
+    /// 置为 `true` 即要求持有者结束该连接（策略切换等）；连接结束后释放通道避免历史项占内存。
+    pub cancel: RefCell<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 #[derive(Serialize)]
@@ -91,6 +91,8 @@ pub struct ConnView {
 #[derive(Default)]
 pub struct ConnRegistry {
     map: RefCell<BTreeMap<u64, Rc<ConnInfo>>>,
+    tcp_active: Cell<usize>,
+    udp_active: Cell<usize>,
     /// 已结束的连接，旧的在前，容量有上限。
     history: RefCell<VecDeque<Rc<ConnInfo>>>,
 }
@@ -154,9 +156,11 @@ impl ConnGuard {
 
     /// 连接被要求结束时完成；中继、连接与 UDP 循环据此提前退出。
     pub fn cancelled(&self) -> impl std::future::Future<Output = ()> {
-        let mut rx = self.info.cancel.subscribe();
+        let rx = self.info.cancel.borrow().as_ref().map(|tx| tx.subscribe());
         async move {
-            let _ = rx.wait_for(|cancelled| *cancelled).await;
+            if let Some(mut rx) = rx {
+                let _ = rx.wait_for(|cancelled| *cancelled).await;
+            }
         }
     }
 
@@ -164,23 +168,34 @@ impl ConnGuard {
     pub fn set_error(&self, error: impl ToString) {
         let mut slot = self.info.error.borrow_mut();
         if slot.is_none() {
-            let mut text = error.to_string();
-            if text.len() > MAX_ERROR_LEN {
-                let mut end = MAX_ERROR_LEN;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-            }
-            *slot = Some(text);
+            *slot = Some(truncate_error(&error.to_string()));
         }
     }
 }
 
+fn truncate_error(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    if text.len() > MAX_ERROR_LEN {
+        let mut end = MAX_ERROR_LEN;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
 impl Drop for ConnGuard {
     fn drop(&mut self) {
+        *self.info.cancel.borrow_mut() = None;
         if let Some(r) = self.registry.upgrade() {
-            r.map.borrow_mut().remove(&self.info.id);
+            if r.map.borrow_mut().remove(&self.info.id).is_some() {
+                let counter = match self.info.network {
+                    Network::Tcp => &r.tcp_active,
+                    Network::Udp => &r.udp_active,
+                };
+                counter.set(counter.get().saturating_sub(1));
+            }
             self.info.closed_at.set(Some(SystemTime::now()));
             let mut history = r.history.borrow_mut();
             history.push_back(self.info.clone());
@@ -216,9 +231,15 @@ impl ConnRegistry {
             modified: Cell::new(false),
             inbound: Cell::new("vif"),
             closed_at: Cell::new(None),
-            cancel: tokio::sync::watch::channel(false).0,
+            cancel: RefCell::new(Some(tokio::sync::watch::channel(false).0)),
         });
-        self.map.borrow_mut().insert(ctx.id, info.clone());
+        if self.map.borrow_mut().insert(ctx.id, info.clone()).is_none() {
+            let counter = match ctx.network {
+                Network::Tcp => &self.tcp_active,
+                Network::Udp => &self.udp_active,
+            };
+            counter.set(counter.get() + 1);
+        }
         ConnGuard {
             info,
             registry: Rc::downgrade(self),
@@ -226,22 +247,28 @@ impl ConnRegistry {
     }
 
     pub fn count(&self, network: Network) -> usize {
-        self.map
+        match network {
+            Network::Tcp => self.tcp_active.get(),
+            Network::Udp => self.udp_active.get(),
+        }
+    }
+
+    fn signal_cancel(c: &ConnInfo) -> bool {
+        c.cancel
             .borrow()
-            .values()
-            .filter(|c| c.network == network)
-            .count()
+            .as_ref()
+            .is_some_and(|tx| !tx.send_replace(true))
     }
 
     /// 要求结束一个活动连接，返回是否找到。
     pub fn close_one(&self, id: u64) -> bool {
-        self.map.borrow().get(&id).is_some_and(|c| !c.cancel.send_replace(true))
+        self.map.borrow().get(&id).is_some_and(|c| Self::signal_cancel(c))
     }
 
     /// 要求结束全部活动连接，返回数量。
     pub fn close_all(&self) -> usize {
         let map = self.map.borrow();
-        map.values().filter(|c| !c.cancel.send_replace(true)).count()
+        map.values().filter(|c| Self::signal_cancel(c)).count()
     }
 
     /// 要求结束链路经过 `policy`（策略组或节点）的全部活动连接，返回数量。
@@ -249,7 +276,7 @@ impl ConnRegistry {
         let map = self.map.borrow();
         map.values()
             .filter(|c| c.chain.borrow().iter().any(|name| name == policy))
-            .filter(|c| !c.cancel.send_replace(true))
+            .filter(|c| Self::signal_cancel(c))
             .count()
     }
 
@@ -262,11 +289,11 @@ impl ConnRegistry {
         let map = self.map.borrow();
         map.values()
             .filter(|c| pred(c))
-            .filter(|c| !c.cancel.send_replace(true))
+            .filter(|c| Self::signal_cancel(c))
             .count()
     }
 
-    /// 登记后立即以失败状态结束的连接（被阻止或拒绝），只进入历史。
+    /// 登记后立即以失败状态结束的连接（被阻止或拒绝），直接进入历史，不分配 watch 通道。
     pub fn record_failed(
         self: &Rc<Self>,
         ctx: &FlowContext,
@@ -275,9 +302,31 @@ impl ConnRegistry {
         protocol: &'static str,
         error: &str,
     ) {
-        let guard = self.register(ctx, chain, rule);
-        guard.set_protocol(protocol);
-        guard.set_error(error);
+        let info = Rc::new(ConnInfo {
+            id: ctx.id,
+            network: ctx.network,
+            source: ctx.source,
+            destination: ctx.destination,
+            domain: RefCell::new(ctx.domain.clone()),
+            domain_source: ctx.domain_source.as_str(),
+            rule,
+            chain: RefCell::new(chain),
+            started_at: ctx.started_at,
+            upload: Cell::new(0),
+            download: Cell::new(0),
+            protocol: Cell::new(protocol),
+            connect_ms: Cell::new(None),
+            error: RefCell::new(Some(truncate_error(error))),
+            modified: Cell::new(false),
+            inbound: Cell::new("vif"),
+            closed_at: Cell::new(Some(SystemTime::now())),
+            cancel: RefCell::new(None),
+        });
+        let mut history = self.history.borrow_mut();
+        history.push_back(info);
+        while history.len() > MAX_CONN_HISTORY {
+            history.pop_front();
+        }
     }
 
     pub fn clear_history(&self) {

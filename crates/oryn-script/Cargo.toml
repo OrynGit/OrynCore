@@ -12,6 +12,7 @@ rquickjs = { version = "0.14", features = ["rust-alloc"] }
 serde_json.workspace = true
 base64.workspace = true
 sha2.workspace = true
+ring.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # iOS / Android 没有上游预生成绑定；交叉构建启用官方 bindgen（构建期工具，不进入客户端）。

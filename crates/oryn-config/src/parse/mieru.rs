@@ -12,8 +12,9 @@ pub(super) fn parse(
     name: &str,
     b: &mut super::Builder,
 ) -> Result<OutboundKind, ConfigError> {
-    for (field, _) in crate::yaml::entries(p) {
-        if ![
+    super::warn_unknown_keys(
+        p,
+        &[
             "name",
             "type",
             "server",
@@ -27,14 +28,13 @@ pub(super) fn parse(
             "handshake-mode",
             "traffic-pattern",
             "dialer-proxy",
-        ]
-        .contains(&field.as_str())
-        {
+        ],
+        |field| {
             b.warn(format!(
                 "proxy {name}: ignored unsupported Mieru option {field}"
-            ));
-        }
-    }
+            ))
+        },
+    );
     for field in ["multiplexing", "handshake-mode", "traffic-pattern"] {
         if get(p, field).is_some() && str_of(p, field).is_none() {
             return Err(error(name, &format!("invalid {field}")));

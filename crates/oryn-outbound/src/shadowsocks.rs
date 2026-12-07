@@ -55,12 +55,10 @@ impl ShadowsocksOutbound {
         }
     }
     fn config(&self) -> io::Result<Arc<ServerConfig>> {
-        self.config.as_ref().cloned().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid Shadowsocks configuration",
-            )
-        })
+        self.config
+            .as_ref()
+            .cloned()
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))
     }
 }
 #[async_trait]
@@ -102,6 +100,7 @@ impl Outbound for ShadowsocksOutbound {
             let stream = self.connect_tcp(&magic).await?;
             return Ok(Box::new(UotConn::new(stream, version, first_target)?));
         }
+        let config = self.config()?;
         let server = with_timeout(
             resolve_target(&*self.resolver, &self.server),
             "Shadowsocks UDP resolve",
@@ -115,7 +114,7 @@ impl Outbound for ShadowsocksOutbound {
         Ok(Box::new(SsPacketConn {
             socket,
             server,
-            config: self.config()?,
+            config,
             context: Context::new(ServerType::Local),
             state: Mutex::new(UdpState {
                 session: u64::from_be_bytes(random),
@@ -124,6 +123,7 @@ impl Outbound for ShadowsocksOutbound {
                 wall_high: None,
                 clock_failed: false,
             }),
+            send_buf: Mutex::new(BytesMut::new()),
             scratch: crate::RecvScratch::new(),
         }))
     }
@@ -225,12 +225,14 @@ struct SsPacketConn {
     config: Arc<ServerConfig>,
     context: Context,
     state: Mutex<UdpState>,
+    send_buf: Mutex<BytesMut>,
     scratch: crate::RecvScratch,
 }
 #[async_trait]
 impl PacketConn for SsPacketConn {
     async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> io::Result<()> {
-        if buf.len() > 65507 - 1024 {
+        const HEADROOM: usize = 1200;
+        if buf.len() > 65507 - HEADROOM {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Shadowsocks UDP payload too large",
@@ -251,7 +253,9 @@ impl PacketConn for SsPacketConn {
                 .ok_or_else(|| io::Error::other("Shadowsocks UDP packet counter exhausted"))?;
             c
         };
-        let mut packet = BytesMut::with_capacity(buf.len() + 1024);
+        let mut packet = self.send_buf.lock().unwrap();
+        packet.clear();
+        packet.reserve(buf.len() + HEADROOM);
         ss::crypto_io::encrypt_client_payload(
             &self.context,
             self.config.method(),

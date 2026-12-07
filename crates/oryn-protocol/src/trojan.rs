@@ -4,18 +4,27 @@ use oryn_config::TargetAddr;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub fn request(password: &str, target: &TargetAddr, udp: bool) -> io::Result<Vec<u8>> {
+/// 预计算 Trojan 密码的 SHA-224 小写十六进制摘要（56 字节），避免每次建连重复哈希与分配。
+pub fn password_hash(password: &str) -> [u8; 56] {
     use sha2::Digest;
     let digest = sha2::Sha224::digest(password.as_bytes());
-    let mut out = Vec::with_capacity(320);
-    for b in digest {
-        out.extend_from_slice(format!("{b:02x}").as_bytes());
-    }
+    let mut hex = Vec::with_capacity(56);
+    crate::hex_encode(&digest, &mut hex);
+    hex.try_into().unwrap()
+}
+
+pub fn request_with_hash(hash: &[u8; 56], target: &TargetAddr, udp: bool) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(hash);
     out.extend_from_slice(b"\r\n");
     out.push(if udp { 3 } else { 1 });
     socks5::encode_addr(target, &mut out)?;
     out.extend_from_slice(b"\r\n");
     Ok(out)
+}
+
+pub fn request(password: &str, target: &TargetAddr, udp: bool) -> io::Result<Vec<u8>> {
+    request_with_hash(&password_hash(password), target, udp)
 }
 pub fn encode_udp(target: &TargetAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
     let len =

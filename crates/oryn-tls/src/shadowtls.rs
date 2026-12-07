@@ -65,22 +65,30 @@ impl rustls::crypto::OrynClientHello for Hello {
     }
 }
 
-fn shadowtls_browser_hello(
+fn shadowtls_config_with_browser(
     spec: &oryn_config::ShadowTlsSpec,
-    config: &mut ClientConfig,
-) -> io::Result<Option<browser::BrowserHello>> {
-    let Some(fp) = spec.client_fingerprint.as_deref() else {
-        return Ok(None);
+    alpn: &[&[u8]],
+    versions: Versions,
+) -> io::Result<(ClientConfig, Option<browser::BrowserHello>)> {
+    let profile = spec
+        .client_fingerprint
+        .as_deref()
+        .map(browser::choose)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let versions = if profile == Some("android") {
+        Versions::Tls12
+    } else {
+        versions
     };
-    let profile = browser::choose(fp).map_err(io::Error::other)?;
-    if spec.alpn.is_empty() {
-        config.alpn_protocols = browser::default_alpn(profile);
-    }
-    Ok(Some(browser::BrowserHello::new(
-        profile,
-        None,
-        Arc::default(),
-    )))
+    let mut config = shadowtls_config(alpn, spec.skip_cert_verify, versions, profile)?;
+    let browser = profile.map(|p| {
+        if spec.alpn.is_empty() {
+            config.alpn_protocols = browser::default_alpn(p);
+        }
+        browser::BrowserHello::new(p, None, Arc::default())
+    });
+    Ok((config, browser))
 }
 struct Records<S> {
     stream: S,
@@ -201,8 +209,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     // TLS 1.3 启用时 rustls 总是发送 32 字节 session_id；若握手服务端仅支持 TLS 1.2
     // （ihciah --v3 默认 lossy 模式），仍可完成认证握手并进入 HMAC 保护的数据中继；
     // 若协商出 TLS 1.3，则严格校验握手期间服务端修改后的 ApplicationData 标签。
-    let mut config = shadowtls_config(&alpn, spec.skip_cert_verify, Versions::Default)?;
-    let browser = shadowtls_browser_hello(spec, &mut config)?;
+    let (mut config, browser) = shadowtls_config_with_browser(spec, &alpn, Versions::Default)?;
     config.oryn_client_hello = Some(Arc::new(Hello {
         password: spec.password.clone(),
         browser,
@@ -259,13 +266,23 @@ pub struct Verified<S> {
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> Verified<S> {
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.failed {
+            return Poll::Ready(Err(invalid("ShadowTLS failed")));
+        }
         while self.written < self.pending.len() {
-            let n =
-                ready!(Pin::new(&mut self.stream).poll_write(cx, &self.pending[self.written..]))?;
-            if n == 0 {
-                self.failed = true;
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
+            let n = match ready!(Pin::new(&mut self.stream)
+                .poll_write(cx, &self.pending[self.written..]))
+            {
+                Ok(0) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(e));
+                }
+            };
             self.written += n;
         }
         self.pending.clear();
@@ -279,9 +296,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Verified<S> {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.failed {
-            return Poll::Ready(Err(invalid("ShadowTLS failed")));
-        }
         ready!(self.drain(cx))?;
         if data.is_empty() {
             return Poll::Ready(Ok(0));
@@ -290,9 +304,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Verified<S> {
         self.write.update(&data[..n]);
         let mac = tag(&self.write);
         self.write.update(&mac);
-        self.pending = vec![23, 3, 3];
-        self.pending.extend(((n + 4) as u16).to_be_bytes());
-        self.pending.extend(mac);
+        self.pending.clear();
+        self.pending.reserve(9 + n);
+        self.pending.extend_from_slice(&[23, 3, 3]);
+        self.pending.extend_from_slice(&((n + 4) as u16).to_be_bytes());
+        self.pending.extend_from_slice(&mac);
         self.pending.extend_from_slice(&data[..n]);
         // 尽量立刻写出；未写完的留在 pending，下一次写入或 flush 继续，避免调用方不立即 flush 时停滞。
         match self.drain(cx) {
@@ -363,8 +379,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Verified<S> {
                     return Poll::Ready(Err(invalid("ShadowTLS record authentication failed")));
                 }
                 self.read.update(&mac);
-                self.payload = wire[9..].to_vec();
-                self.position = 0;
+                // 零拷贝：直接把已读完整 wire 交由 payload 切片，起始位置跳过 9 字节头部+MAC，同时回收旧 payload 容量供 wire 复用
+                let old_payload = std::mem::replace(&mut self.payload, wire);
+                self.wire = old_payload;
+                self.wire.clear();
+                self.position = 9;
                 continue;
             }
             let mut scratch = [0; 4096];
@@ -393,8 +412,8 @@ pub async fn connect_v1<S: AsyncRead + AsyncWrite + Unpin>(
     spec: &oryn_config::ShadowTlsSpec,
 ) -> io::Result<S> {
     let alpn: Vec<&[u8]> = spec.alpn.iter().map(|a| a.as_bytes()).collect();
-    let mut config = shadowtls_config(&alpn, spec.skip_cert_verify, Versions::Tls12)?;
-    if let Some(browser) = shadowtls_browser_hello(spec, &mut config)? {
+    let (mut config, browser) = shadowtls_config_with_browser(spec, &alpn, Versions::Tls12)?;
+    if let Some(browser) = browser {
         config.oryn_client_hello = Some(Arc::new(browser));
     }
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -450,13 +469,8 @@ pub async fn connect_v2<S: AsyncRead + AsyncWrite + Unpin>(
     spec: &oryn_config::ShadowTlsSpec,
 ) -> io::Result<V2Stream<S>> {
     let alpn: Vec<&[u8]> = spec.alpn.iter().map(|a| a.as_bytes()).collect();
-    let versions = if spec.client_fingerprint.as_deref() == Some("android") {
-        Versions::Tls12
-    } else {
-        Versions::Default
-    };
-    let mut config = shadowtls_config(&alpn, spec.skip_cert_verify, versions)?;
-    if let Some(browser) = shadowtls_browser_hello(spec, &mut config)? {
+    let (mut config, browser) = shadowtls_config_with_browser(spec, &alpn, Versions::Default)?;
+    if let Some(browser) = browser {
         config.oryn_client_hello = Some(Arc::new(browser));
     }
     let hashed = HashRead {
@@ -484,7 +498,7 @@ pub async fn connect_v2<S: AsyncRead + AsyncWrite + Unpin>(
         remaining: 0,
         pending: Vec::new(),
         written: 0,
-        accepted: 0,
+        failed: false,
     })
 }
 
@@ -504,8 +518,7 @@ pub struct V2Stream<S> {
     remaining: usize,
     pending: Vec<u8>,
     written: usize,
-    /// `pending` 里对应的明文字节数，写完才向调用方确认。
-    accepted: usize,
+    failed: bool,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for V2Stream<S> {
@@ -564,8 +577,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for V2Stream<S> {
                     if wire[0] != 23 {
                         return Poll::Ready(Err(invalid("unexpected ShadowTLS v2 record type")));
                     }
-                    self.filter_payload = wire[5..].to_vec();
-                    self.filter_pos = 0;
+                    self.filter_payload = wire;
+                    self.filter_pos = 5;
                     continue;
                 }
                 let mut scratch = [0u8; 4096];
@@ -624,17 +637,27 @@ impl<S: AsyncRead + Unpin> AsyncRead for V2Stream<S> {
 
 impl<S: AsyncWrite + Unpin> V2Stream<S> {
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.failed {
+            return Poll::Ready(Err(invalid("ShadowTLS v2 failed")));
+        }
         while self.written < self.pending.len() {
-            let n =
-                ready!(Pin::new(&mut self.stream).poll_write(cx, &self.pending[self.written..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
+            let n = match ready!(Pin::new(&mut self.stream)
+                .poll_write(cx, &self.pending[self.written..]))
+            {
+                Ok(0) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(e));
+                }
+            };
             self.written += n;
         }
         self.pending.clear();
         self.written = 0;
-        self.accepted = 0;
         Poll::Ready(Ok(()))
     }
 }
@@ -654,14 +677,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for V2Stream<S> {
         let limit = 16384 - prefix.map_or(0, |_| 8);
         let n = data.len().min(limit);
         let payload_len = n + prefix.map_or(0, |_| 8);
-        let mut record = vec![23, 3, 3];
-        record.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        self.pending.clear();
+        self.pending.reserve(5 + payload_len);
+        self.pending.extend_from_slice(&[23, 3, 3]);
+        self.pending
+            .extend_from_slice(&(payload_len as u16).to_be_bytes());
         if let Some(sum) = prefix {
-            record.extend_from_slice(&sum);
+            self.pending.extend_from_slice(&sum);
         }
-        record.extend_from_slice(&data[..n]);
-        self.pending = record;
-        self.accepted = n;
+        self.pending.extend_from_slice(&data[..n]);
         // 尽量写出；没写完的留在 pending，下一次写出或 flush 继续
         match self.drain(cx) {
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
@@ -739,7 +763,7 @@ mod tests {
             remaining: 0,
             pending: Vec::new(),
             written: 0,
-            accepted: 0,
+            failed: false,
         }
     }
 

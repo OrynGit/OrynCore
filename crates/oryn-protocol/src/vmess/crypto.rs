@@ -10,9 +10,7 @@ use ring::{
 };
 use sha2::Sha256;
 use std::io;
-pub fn bad(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
+pub(crate) use crate::invalid as bad;
 pub fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut b = [0; N];
     SystemRandom::new()

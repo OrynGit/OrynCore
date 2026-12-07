@@ -78,10 +78,16 @@ impl<S> HttpObfs<S> {
     fn request_for(&self, payload: &[u8]) -> Vec<u8> {
         let random = random_bytes(16);
         let key = base64::engine::general_purpose::URL_SAFE.encode(&random);
+        let clean_host: String = self
+            .host
+            .bytes()
+            .filter(|b| !matches!(b, b'\r' | b'\n' | 0))
+            .map(char::from)
+            .collect();
         let host = if self.port == 80 {
-            self.host.clone()
+            clean_host
         } else {
-            format!("{}:{}", self.host, self.port)
+            format!("{clean_host}:{}", self.port)
         };
         let seed = random_bytes(2);
         let mut out = format!(
@@ -115,6 +121,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HttpObfs<S> {
                 let start = self.spill_pos;
                 buf.put_slice(&self.spill[start..start + n]);
                 self.spill_pos += n;
+                if self.spill_pos == self.spill.len() {
+                    self.spill = Vec::new();
+                    self.spill_pos = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
             if self.head_done {
@@ -134,7 +144,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HttpObfs<S> {
             if let Some(i) = self.head[from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let end = from + i + 4;
                 self.spill = self.head.split_off(end);
-                self.head.clear();
+                self.head = Vec::new();
                 self.spill_pos = 0;
                 self.head_done = true;
             } else if self.head.len() > MAX_RESPONSE_HEAD {
@@ -338,6 +348,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for TlsObfs<S> {
                     ready!(Pin::new(&mut self.stream).poll_read(cx, &mut read))?;
                     let got = read.filled().len();
                     if got == 0 {
+                        // 首条握手记录之后、且正好在记录边界（尚未读到下一条记录首部任何字节）遇到 EOF，属干净关闭。
+                        if !self.first_read && n == NEXT_SKIP {
+                            return Poll::Ready(Ok(()));
+                        }
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
                     }
                     self.state = ReadState::Skip(n - got);
@@ -409,15 +423,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsObfs<S> {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let n = data.len().min(TLS_CHUNK);
+        let max_first = TLS_CHUNK.min(16384usize.saturating_sub(212 + self.server.len()).max(1));
+        let n = if self.first_write {
+            data.len().min(max_first)
+        } else {
+            data.len().min(TLS_CHUNK)
+        };
         if self.first_write {
             self.first_write = false;
             self.out = client_hello(&data[..n], &self.server);
         } else {
-            let mut record = vec![0x17, 0x03, 0x03];
-            record.extend_from_slice(&(n as u16).to_be_bytes());
-            record.extend_from_slice(&data[..n]);
-            self.out = record;
+            self.out.clear();
+            self.out.reserve(5 + n);
+            self.out.extend_from_slice(&[0x17, 0x03, 0x03]);
+            self.out.extend_from_slice(&(n as u16).to_be_bytes());
+            self.out.extend_from_slice(&data[..n]);
         }
         self.out_pos = 0;
         // 先尽量写出；写不完的留在 `out`，下一次写出或 flush 时继续

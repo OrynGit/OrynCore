@@ -10,6 +10,7 @@ use yaml_rust2::yaml::Hash;
 use yaml_rust2::Yaml;
 
 use crate::links::{ss_plugin, Parsed, MAX_LINKS};
+use crate::yaml::{set, set_str, st, yaml_list};
 
 /// 不是节点的出站类型，静默跳过。
 const NOT_NODES: [&str; 5] = ["direct", "block", "dns", "selector", "urltest"];
@@ -211,10 +212,13 @@ impl<'a> Obj<'a> {
     }
 }
 
-fn parse_duration_ms(text: &str) -> Option<u64> {
+pub(crate) fn parse_duration_ms(text: &str) -> Option<u64> {
     let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
     if let Ok(secs) = s.parse::<u64>() {
-        return Some(secs.saturating_mul(1000));
+        return secs.checked_mul(1000).filter(|&ms| ms <= i64::MAX as u64);
     }
     let mut total = 0f64;
     let mut rest = s;
@@ -235,23 +239,11 @@ fn parse_duration_ms(text: &str) -> Option<u64> {
         total += num * factor;
         rest = &rest[unit_len..];
     }
-    (total.is_finite() && total >= 0.0).then_some(total as u64)
-}
-
-fn st(s: impl Into<String>) -> Yaml {
-    Yaml::String(s.into())
-}
-
-fn set(h: &mut Hash, key: &str, value: Yaml) {
-    h.insert(st(key), value);
-}
-
-fn set_str(h: &mut Hash, key: &str, value: impl Into<String>) {
-    set(h, key, st(value));
+    (total.is_finite() && total >= 0.0 && total <= i64::MAX as f64).then_some(total as u64)
 }
 
 fn list(items: impl IntoIterator<Item = String>) -> Yaml {
-    Yaml::Array(items.into_iter().map(Yaml::String).collect())
+    yaml_list(items.into_iter().collect())
 }
 
 fn mbps(n: i64) -> Yaml {
@@ -339,31 +331,19 @@ fn outbound(
 
     match kind {
         "ss" => {
-            set_str(&mut h, "cipher", f.str("method").ok_or("missing method")?);
-            set_str(
-                &mut h,
-                "password",
-                f.str("password").ok_or("missing password")?,
-            );
+            let method = f.str("method").ok_or("missing method")?;
+            let password = if method == "none" {
+                f.str("password").unwrap_or_default()
+            } else {
+                f.str("password").ok_or("missing password")?
+            };
+            set_str(&mut h, "cipher", method);
+            set_str(&mut h, "password", password);
             if let Some(plugin) = f.str("plugin") {
                 let opts = f.str("plugin_opts").unwrap_or_default();
                 ss_plugin(&mut h, &format!("{plugin};{opts}"))?;
             }
-            match f.get("udp_over_tcp") {
-                Some(Value::Bool(true)) => set(&mut h, "udp-over-tcp", Yaml::Boolean(true)),
-                Some(Value::Object(m)) => {
-                    let mut u = Obj::new(m, "udp_over_tcp.");
-                    if u.bool("enabled") == Some(true) {
-                        set(&mut h, "udp-over-tcp", Yaml::Boolean(true));
-                        if let Some(v) = u.int("version") {
-                            set(&mut h, "udp-over-tcp-version", Yaml::Integer(v));
-                        }
-                    }
-                    u.ignore(&["version"]);
-                    u.finish()?;
-                }
-                _ => {}
-            }
+            parse_uot(&mut f, &mut h, "udp-over-tcp", true)?;
             multiplex(&mut f, &mut h)?;
             if let Some(stls) = detour
                 .as_deref()
@@ -527,7 +507,12 @@ fn outbound(
             if let Some(path) = f.str("path").filter(|p| p != "/") {
                 return Err(format!("the HTTP proxy path `{path}` is not supported"));
             }
-            headers(&mut f, &mut h, "headers", "headers")?;
+            if let Some(v) = f.get("headers") {
+                let map = v.as_object().ok_or("`headers` is not an object")?;
+                if !map.is_empty() {
+                    return Err("HTTP proxy `headers` are not supported".into());
+                }
+            }
             tls(&mut f, &mut h, "sni", true, false)?;
         }
         "naive" => {
@@ -535,21 +520,7 @@ fn outbound(
             headers(&mut f, &mut h, "extra_headers", "headers")?;
             // naive 的 UDP 只能经 UoT
             set(&mut h, "udp", Yaml::Boolean(false));
-            match f.get("udp_over_tcp") {
-                Some(Value::Bool(true)) => set(&mut h, "udp", Yaml::Boolean(udp)),
-                Some(Value::Object(m)) => {
-                    let mut u = Obj::new(m, "udp_over_tcp.");
-                    if u.bool("enabled") == Some(true) {
-                        set(&mut h, "udp", Yaml::Boolean(udp));
-                        if let Some(v) = u.int("version") {
-                            set(&mut h, "udp-over-tcp-version", Yaml::Integer(v));
-                        }
-                    }
-                    u.ignore(&["version"]);
-                    u.finish()?;
-                }
-                _ => {}
-            }
+            parse_uot(&mut f, &mut h, "udp", udp)?;
             if f.bool("quic") == Some(true) {
                 set(&mut h, "quic", Yaml::Boolean(true));
             }
@@ -611,6 +582,28 @@ fn outbound(
     }
     f.finish()?;
     Ok(h)
+}
+
+fn parse_uot(f: &mut Obj, h: &mut Hash, flag_key: &str, enabled_val: bool) -> Result<(), String> {
+    match f.get("udp_over_tcp") {
+        None | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => {
+            set(h, flag_key, Yaml::Boolean(enabled_val));
+            Ok(())
+        }
+        Some(Value::Object(m)) => {
+            let mut u = Obj::new(m, "udp_over_tcp.");
+            if u.bool("enabled") == Some(true) {
+                set(h, flag_key, Yaml::Boolean(enabled_val));
+                if let Some(v) = u.int("version") {
+                    set(h, "udp-over-tcp-version", Yaml::Integer(v));
+                }
+            }
+            u.ignore(&["version"]);
+            u.finish()
+        }
+        Some(_) => Err("invalid `udp_over_tcp`".into()),
+    }
 }
 
 /// `username` / `password`。sing-box 的 SSH 用户名键是 `user`。
@@ -690,6 +683,23 @@ fn tls(
                 tls_fields(&mut t, h, sni_key, flag)?;
                 true
             } else {
+                t.ignore(&[
+                    "server_name",
+                    "insecure",
+                    "alpn",
+                    "disable_sni",
+                    "min_version",
+                    "max_version",
+                    "cipher_suites",
+                    "curve_preferences",
+                    "fragment",
+                    "fragment_fallback_delay",
+                    "record_fragment",
+                    "utls",
+                    "reality",
+                    "ech",
+                ]);
+                t.finish()?;
                 false
             }
         }
@@ -992,75 +1002,13 @@ fn wireguard(mut f: Obj, tag: Option<String>) -> Result<Hash, String> {
         let list_v = v.as_array().ok_or("`peers` is not an array")?;
         for p in list_v {
             let mut po = Obj::child(p, "peers.")?;
-            let mut peer = Hash::new();
-            set_str(
-                &mut peer,
-                "server",
-                po.str("address")
-                    .or_else(|| po.str("server"))
-                    .ok_or("missing peer address")?,
-            );
-            let port = po
-                .int("port")
-                .or_else(|| po.int("server_port"))
-                .unwrap_or(0);
-            if !(1..=65535).contains(&port) {
-                return Err("the peer port must be between 1 and 65535".into());
-            }
-            set(&mut peer, "port", Yaml::Integer(port));
-            set_str(
-                &mut peer,
-                "public-key",
-                po.str("public_key").ok_or("missing peer public_key")?,
-            );
-            if let Some(psk) = po.str("pre_shared_key") {
-                set_str(&mut peer, "pre-shared-key", psk);
-            }
-            let allowed = po.strings("allowed_ips");
-            set(
-                &mut peer,
-                "allowed-ips",
-                list(if allowed.is_empty() {
-                    default_allowed()
-                } else {
-                    allowed
-                }),
-            );
-            if let Some(r) = po.get("reserved") {
-                set(&mut peer, "reserved", reserved(r)?);
-            }
-            if let Some(k) = po.int("persistent_keepalive_interval") {
-                set(&mut peer, "persistent-keepalive", Yaml::Integer(k));
-            }
+            let peer = wg_peer(&mut po, true)?;
             po.finish()?;
             peers.push(peer);
         }
     }
     if peers.is_empty() {
-        let mut peer = Hash::new();
-        set_str(
-            &mut peer,
-            "server",
-            f.str("server").ok_or("missing server")?,
-        );
-        let port = f.int("server_port").unwrap_or(0);
-        if !(1..=65535).contains(&port) {
-            return Err("the port must be between 1 and 65535".into());
-        }
-        set(&mut peer, "port", Yaml::Integer(port));
-        set_str(
-            &mut peer,
-            "public-key",
-            f.str("peer_public_key").ok_or("missing peer_public_key")?,
-        );
-        if let Some(psk) = f.str("pre_shared_key") {
-            set_str(&mut peer, "pre-shared-key", psk);
-        }
-        set(&mut peer, "allowed-ips", list(default_allowed()));
-        if let Some(r) = f.get("reserved") {
-            set(&mut peer, "reserved", reserved(r)?);
-        }
-        peers.push(peer);
+        peers.push(wg_peer(&mut f, false)?);
     } else {
         f.ignore(&[
             "server",
@@ -1118,6 +1066,57 @@ fn wireguard(mut f: Obj, tag: Option<String>) -> Result<Hash, String> {
     }
     f.finish()?;
     Ok(h)
+}
+
+fn wg_peer(o: &mut Obj, is_endpoint_peer: bool) -> Result<Hash, String> {
+    let mut peer = Hash::new();
+    let server = if is_endpoint_peer {
+        o.str("address")
+            .or_else(|| o.str("server"))
+            .ok_or("missing peer address")?
+    } else {
+        o.str("server").ok_or("missing server")?
+    };
+    set_str(&mut peer, "server", server);
+    let port = if is_endpoint_peer {
+        o.int("port").or_else(|| o.int("server_port")).unwrap_or(0)
+    } else {
+        o.int("server_port").unwrap_or(0)
+    };
+    if !(1..=65535).contains(&port) {
+        return Err(if is_endpoint_peer {
+            "the peer port must be between 1 and 65535"
+        } else {
+            "the port must be between 1 and 65535"
+        }
+        .into());
+    }
+    set(&mut peer, "port", Yaml::Integer(port));
+    let pk = if is_endpoint_peer {
+        o.str("public_key").ok_or("missing peer public_key")?
+    } else {
+        o.str("peer_public_key").ok_or("missing peer_public_key")?
+    };
+    set_str(&mut peer, "public-key", pk);
+    if let Some(psk) = o.str("pre_shared_key") {
+        set_str(&mut peer, "pre-shared-key", psk);
+    }
+    let allowed = if is_endpoint_peer {
+        let a = o.strings("allowed_ips");
+        if a.is_empty() { default_allowed() } else { a }
+    } else {
+        default_allowed()
+    };
+    set(&mut peer, "allowed-ips", list(allowed));
+    if let Some(r) = o.get("reserved") {
+        set(&mut peer, "reserved", reserved(r)?);
+    }
+    if is_endpoint_peer {
+        if let Some(k) = o.int("persistent_keepalive_interval") {
+            set(&mut peer, "persistent-keepalive", Yaml::Integer(k));
+        }
+    }
+    Ok(peer)
 }
 
 fn default_allowed() -> Vec<String> {

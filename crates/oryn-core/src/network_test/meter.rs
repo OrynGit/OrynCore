@@ -91,19 +91,24 @@ impl Meter {
         }
     }
 
-    /// 经过一个时间片。`settled` 是此刻之前不会再有字节记入的时间（秒）：下载为当前时间，
-    /// 上传为仍在途的请求里最早的开始时间。
-    pub fn tick(&mut self, settled: f64) -> Step {
-        self.ticks += 1;
-        let settled = ((settled.max(0.0) / self.tick_secs + 1e-6) as usize)
+    /// 把已确定时间推进到 `settled`（不超过已经过的时间片数）。
+    pub fn settle(&mut self, settled: f64) {
+        let target = ((settled.max(0.0) / self.tick_secs + 1e-6) as usize)
             .min(self.ticks)
             .min(MAX_TICKS);
-        while self.settled < settled {
+        while self.settled < target {
             self.settled += 1;
             let (average, mst) = self.estimate(self.settled);
             self.results
                 .push(mst.map_or(average, |mst| mst.max(average)));
         }
+    }
+
+    /// 经过一个时间片。`settled` 是此刻之前不会再有字节记入的时间（秒）：下载为当前时间，
+    /// 上传为仍在途的请求里最早的开始时间。
+    pub fn tick(&mut self, settled: f64) -> Step {
+        self.ticks += 1;
+        self.settle(settled);
         let (average, mst) = self.estimate(self.settled);
         // 进行中：越接近上限越偏向 MST，与 Speedtest 网页端相同。
         let mbps = match mst {

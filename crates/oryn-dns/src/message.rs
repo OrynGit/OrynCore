@@ -8,6 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use oryn_config::IpCidr;
 
+use crate::wire::{read_name_case, u16_at, u32_at};
+
 pub const TYPE_A: u16 = 1;
 pub const TYPE_NS: u16 = 2;
 pub const TYPE_CNAME: u16 = 5;
@@ -65,43 +67,8 @@ pub struct Message {
     pub additional: Vec<Record>,
 }
 
-fn u16_at(b: &[u8], p: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*b.get(p)?, *b.get(p + 1)?]))
-}
-
-fn read_name(b: &[u8], mut pos: usize) -> Option<(String, usize)> {
-    let mut labels: Vec<String> = Vec::new();
-    let mut end = None;
-    let mut jumps = 0;
-    let mut total = 0;
-    loop {
-        let len = *b.get(pos)? as usize;
-        if len & 0xC0 == 0xC0 {
-            end.get_or_insert(pos + 2);
-            jumps += 1;
-            let ptr = (u16_at(b, pos)? & 0x3FFF) as usize;
-            if jumps > 64 || ptr >= b.len() {
-                return None;
-            }
-            pos = ptr;
-            continue;
-        }
-        if len & 0xC0 != 0 {
-            return None;
-        }
-        if len == 0 {
-            pos += 1;
-            break;
-        }
-        let label = b.get(pos + 1..pos + 1 + len)?;
-        total += len + 1;
-        if total > 255 {
-            return None;
-        }
-        labels.push(String::from_utf8_lossy(label).into_owned());
-        pos += 1 + len;
-    }
-    Some((labels.join("."), end.unwrap_or(pos)))
+fn read_name(b: &[u8], pos: usize) -> Option<(String, usize)> {
+    read_name_case(b, pos, false)
 }
 
 impl Message {
@@ -140,6 +107,7 @@ impl Message {
         })
     }
 
+    #[cfg(test)]
     pub fn rcode(&self) -> u8 {
         (self.flags & 0x000F) as u8
     }
@@ -176,6 +144,7 @@ impl Message {
     }
 
     /// 所有 A / AAAA 应答中的地址。
+    #[cfg(test)]
     pub fn answer_ips(&self) -> Vec<IpAddr> {
         self.answers
             .iter()
@@ -196,6 +165,7 @@ impl Message {
     }
 
     /// 查询中的 ECS 选项（地址与源前缀长度）。
+    #[cfg(test)]
     pub fn ecs(&self) -> Option<IpCidr> {
         let opt = self.additional.iter().find(|r| r.rtype == TYPE_OPT)?;
         let RData::Raw(data) = &opt.data else {
@@ -244,7 +214,12 @@ impl Message {
                 while pos + 4 <= data.len() {
                     let code = u16::from_be_bytes([data[pos], data[pos + 1]]);
                     let len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-                    let end = (pos + 4 + len).min(data.len());
+                    let Some(end) = pos.checked_add(4).and_then(|p| p.checked_add(len)) else {
+                        break;
+                    };
+                    if end > data.len() {
+                        break;
+                    }
                     if code == OPTION_ECS {
                         had = true;
                         if !replace {
@@ -299,28 +274,53 @@ fn read_record(b: &[u8], pos: usize) -> Option<(Record, usize)> {
     let (name, p) = read_name(b, pos)?;
     let rtype = u16_at(b, p)?;
     let class = u16_at(b, p + 2)?;
-    let ttl = u32::from_be_bytes(b.get(p + 4..p + 8)?.try_into().ok()?);
+    let ttl = u32_at(b, p + 4)?;
     let len = u16_at(b, p + 8)? as usize;
     let start = p + 10;
-    let raw = b.get(start..start + len)?;
+    let end = start.checked_add(len)?;
+    let raw = b.get(start..end)?;
     let data = match rtype {
         TYPE_A if len == 4 => RData::A(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3])),
         TYPE_AAAA if len == 16 => RData::Aaaa(Ipv6Addr::from(<[u8; 16]>::try_from(raw).ok()?)),
-        TYPE_CNAME | TYPE_NS | TYPE_PTR | TYPE_DNAME => RData::Name(read_name(b, start)?.0),
-        TYPE_MX if len >= 3 => RData::Mx(u16_at(b, start)?, read_name(b, start + 2)?.0),
+        TYPE_CNAME | TYPE_NS | TYPE_PTR | TYPE_DNAME => {
+            let (target, p1) = read_name(b, start)?;
+            if p1 > end {
+                return None;
+            }
+            RData::Name(target)
+        }
+        TYPE_MX if len >= 3 => {
+            let (exchange, p1) = read_name(b, start + 2)?;
+            if p1 > end {
+                return None;
+            }
+            RData::Mx(u16_at(b, start)?, exchange)
+        }
         TYPE_SOA => {
             let (mname, p1) = read_name(b, start)?;
+            if p1 > end {
+                return None;
+            }
             let (rname, p2) = read_name(b, p1)?;
+            if p2 + 20 > end {
+                return None;
+            }
             RData::Soa {
                 mname,
                 rname,
                 fixed: b.get(p2..p2 + 20)?.try_into().ok()?,
             }
         }
-        TYPE_SRV if len >= 7 => RData::Srv {
-            fixed: raw[..6].try_into().ok()?,
-            target: read_name(b, start + 6)?.0,
-        },
+        TYPE_SRV if len >= 7 => {
+            let (target, p1) = read_name(b, start + 6)?;
+            if p1 > end {
+                return None;
+            }
+            RData::Srv {
+                fixed: raw[..6].try_into().ok()?,
+                target,
+            }
+        }
         _ => RData::Raw(raw.to_vec()),
     };
     Some((
@@ -377,7 +377,8 @@ impl Writer {
         match &r.data {
             RData::A(a) => self.out.extend_from_slice(&a.octets()),
             RData::Aaaa(a) => self.out.extend_from_slice(&a.octets()),
-            RData::Name(n) => self.name(n, true),
+            // RFC 6672 §2.4 禁止对 DNAME 目标名使用压缩指针。
+            RData::Name(n) => self.name(n, r.rtype != TYPE_DNAME),
             RData::Mx(pref, n) => {
                 self.out.extend_from_slice(&pref.to_be_bytes());
                 self.name(n, true);

@@ -1,5 +1,6 @@
 //! Hysteria2 出站。线格式按公开协议独立实现。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
@@ -9,25 +10,25 @@ use std::time::Duration;
 
 use crate::{
     inbox::{self, Inbox},
+    next_nonzero_u16,
     reassembly::Reassembly,
-    slots::{Counted, HeldStream, Slots},
+    resolve_target, server_host,
+    slots::{HeldStream, Slots},
+    BoxStream, Outbound, PacketConn, QuicAuthGuard, Resolver, SessionControl,
+    QUIC_FRAG_WAIT as FRAG_WAIT, QUIC_MAX_FRAGMENTS as MAX_FRAGMENTS,
+    QUIC_PENDING_PER_SESSION as PENDING_PER_SESSION,
+    QUIC_REASSEMBLY_BUDGET as REASSEMBLY_BUDGET, QUIC_UDP_MAX_SESSIONS as MAX_SESSIONS,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
 use oryn_config::{Hysteria2Spec, TargetAddr};
 use oryn_quic::{Congestion, Hop, QuicClient, QuicParams, MAX_BIDI};
+use rand::rngs::SmallRng;
+use rand::{RngCore, SeedableRng};
 use tokio::task::JoinHandle;
 
-use crate::{resolve_target, BoxStream, Outbound, PacketConn, Resolver, SessionControl};
-
-const MAX_SESSIONS: usize = 32;
-const REASSEMBLY_BUDGET: usize = 128 * 1024;
-const MAX_FRAGMENTS: usize = 16;
 /// 协议规定的 UDP 负载上限：服务端会截断更大的包，所以客户端直接拒绝。
 const MAX_UDP_PAYLOAD: usize = 4096;
-const FRAG_WAIT: Duration = Duration::from_secs(3);
-/// 每个会话同时等待重组的包数。
-const PENDING_PER_SESSION: usize = 4;
 
 pub struct Hysteria2Outbound {
     name: String,
@@ -44,14 +45,22 @@ pub struct Hysteria2Outbound {
     udp: Mutex<Option<Arc<UdpHub>>>,
 }
 
-#[derive(Debug)]
 struct AuthCache {
     id: usize,
     udp: bool,
     task: JoinHandle<()>,
     /// h3 的 `SendRequest` 句柄。最后一个句柄释放时 h3 会以 H3_NO_ERROR 关闭整条 QUIC 连接，
     /// 而认证之后的 TCP / UDP 都复用这条连接，所以句柄必须与连接同寿命。
-    _send: Mutex<Box<dyn std::any::Any + Send>>,
+    _send: Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
+}
+
+impl std::fmt::Debug for AuthCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthCache")
+            .field("id", &self.id)
+            .field("udp", &self.udp)
+            .finish()
+    }
 }
 
 impl Drop for AuthCache {
@@ -60,30 +69,12 @@ impl Drop for AuthCache {
     }
 }
 
-// 仅单飞拥有者持有：所有认证 await（包括 h3 初始化）失败/取消均回滚。
-struct AuthAttempt {
-    conn: quinn::Connection,
-    driver: Option<tokio::task::AbortHandle>,
-    published: bool,
-}
-
-impl Drop for AuthAttempt {
-    fn drop(&mut self) {
-        if !self.published {
-            self.conn.close(0u32.into(), b"auth interrupted");
-            if let Some(driver) = &self.driver {
-                driver.abort();
-            }
-        }
-    }
-}
-
-type SessionInbox = Arc<Inbox<(Vec<u8>, String)>>;
+type SessionInbox = Arc<Inbox<(Vec<u8>, TargetAddr)>>;
 
 struct UdpHub {
     conn: quinn::Connection,
     sessions: Mutex<HashMap<u32, SessionInbox>>,
-    reassembly: Mutex<Reassembly<u32, String>>,
+    reassembly: Mutex<Reassembly<u32, TargetAddr>>,
 }
 
 impl Hysteria2Outbound {
@@ -115,28 +106,25 @@ impl Hysteria2Outbound {
             .iter()
             .map(|item| item.as_bytes().to_vec())
             .collect();
-        let quic = QuicClient::new(QuicParams {
-            datagrams,
-            alpn,
-            skip_verify: spec.tls.skip_cert_verify,
-            fingerprint: spec.tls.fingerprint,
-            disable_sni: false,
-            congestion: Congestion::Bbr,
-            brutal_rate: brutal.clone(),
-            obfs: spec.obfs_password.as_ref().map(|pw| match spec.gecko {
-                Some((min, max)) => oryn_quic::Obfs::Gecko {
-                    key: pw.as_bytes().to_vec(),
-                    min: min as usize,
-                    max: max as usize,
-                },
-                None => oryn_quic::Obfs::Salamander(pw.as_bytes().to_vec()),
-            }),
-            hop,
-            rendezvous,
-            zero_rtt: false,
-            // 与官方客户端一致：服务端空闲超时（默认 30 s）前保活，长连接上的流不会因空闲被拆
-            keep_alive: Some(oryn_quic::KEEP_ALIVE),
+        let mut params = QuicParams::new(datagrams);
+        params.alpn = alpn;
+        params.skip_verify = spec.tls.skip_cert_verify;
+        params.fingerprint = spec.tls.fingerprint;
+        params.congestion = Congestion::Bbr;
+        params.brutal_rate = brutal.clone();
+        params.obfs = spec.obfs_password.as_ref().map(|pw| match spec.gecko {
+            Some((min, max)) => oryn_quic::Obfs::Gecko {
+                key: pw.as_bytes().to_vec(),
+                min: min as usize,
+                max: max as usize,
+            },
+            None => oryn_quic::Obfs::Salamander(pw.as_bytes().to_vec()),
         });
+        params.hop = hop;
+        params.rendezvous = rendezvous;
+        // 与官方客户端一致：服务端空闲超时（默认 30 s）前保活，长连接上的流不会因空闲被拆
+        params.keep_alive = Some(oryn_quic::KEEP_ALIVE);
+        let quic = QuicClient::new(params);
         Arc::new(Self {
             name,
             spec,
@@ -153,32 +141,15 @@ impl Hysteria2Outbound {
     }
 
     async fn peer(&self) -> io::Result<(IpAddr, u16, String)> {
+        let name = server_host(&self.spec.server, self.spec.tls.sni.as_deref());
         if self.spec.realm.is_some() {
             // 实际对端由打洞决定；这里的地址只用来判断是否复用现有连接
-            let name = self
-                .spec
-                .tls
-                .sni
-                .clone()
-                .unwrap_or_else(|| match &self.spec.server {
-                    TargetAddr::Domain(host, _) => host.clone(),
-                    TargetAddr::Ip(ip) => ip.ip().to_string(),
-                });
             return Ok((IpAddr::from([0, 0, 0, 0]), 0, name));
         }
         let addrs = resolve_target(self.resolver.as_ref(), &self.spec.server).await?;
         let addr = *addrs
             .first()
             .ok_or_else(|| io::Error::other("cannot resolve hysteria2 server"))?;
-        let name = self
-            .spec
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| match &self.spec.server {
-                TargetAddr::Domain(host, _) => host.clone(),
-                TargetAddr::Ip(ip) => ip.ip().to_string(),
-            });
         Ok((addr.ip(), addr.port(), name))
     }
 
@@ -186,8 +157,13 @@ impl Hysteria2Outbound {
         // 认证改变 BBR / Brutal 模式时重建一次；稳定响应不重复关闭。
         // 服务端连续改变模式时仍最多两次尝试，避免无限重连。
         for _ in 0..2 {
-            let (ip, port, name) = self.peer().await?;
-            let conn = self.quic.connection(ip, &name, port).await?;
+            let conn = self
+                .quic
+                .connection_with(|| async {
+                    let (ip, port, name) = self.peer().await?;
+                    Ok((ip, name, port))
+                })
+                .await?;
             let (udp, auth) = self.authenticate(&conn).await?;
             if conn.close_reason().is_none() {
                 return Ok((conn, udp, auth));
@@ -225,11 +201,7 @@ impl Hysteria2Outbound {
                 "hysteria2 connection closed before authentication",
             ));
         }
-        let mut attempt = AuthAttempt {
-            conn: conn.clone(),
-            driver: None,
-            published: false,
-        };
+        let mut attempt = QuicAuthGuard::new(conn.clone(), 0, b"auth interrupted");
         let down = self.spec.down_bps.unwrap_or(0);
         let padding = padding();
         let request = http::Request::builder()
@@ -240,21 +212,29 @@ impl Hysteria2Outbound {
             .header("hysteria-padding", padding)
             .body(())
             .map_err(io::Error::other)?;
-        let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
-            .await
-            .map_err(io::Error::other)?;
-        let task = tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-        attempt.driver = Some(task.abort_handle());
-        #[cfg(test)]
-        self.auth_driver
-            .lock()
-            .unwrap()
-            .replace(task.abort_handle());
-        let mut stream = send.send_request(request).await.map_err(io::Error::other)?;
-        stream.finish().await.map_err(io::Error::other)?;
-        let response = stream.recv_response().await.map_err(io::Error::other)?;
+        let (task, send, response) = crate::with_timeout(
+            async {
+                let (mut driver, mut send) =
+                    h3::client::new(h3_quinn::Connection::new(conn.clone()))
+                        .await
+                        .map_err(io::Error::other)?;
+                let task = tokio::spawn(async move {
+                    let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+                });
+                attempt.set_driver(task.abort_handle());
+                #[cfg(test)]
+                self.auth_driver
+                    .lock()
+                    .unwrap()
+                    .replace(task.abort_handle());
+                let mut stream = send.send_request(request).await.map_err(io::Error::other)?;
+                stream.finish().await.map_err(io::Error::other)?;
+                let response = stream.recv_response().await.map_err(io::Error::other)?;
+                Ok((task, send, response))
+            },
+            "hysteria2 authentication",
+        )
+        .await?;
         if response.status().as_u16() != 233 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -274,10 +254,10 @@ impl Hysteria2Outbound {
             id,
             udp,
             task,
-            _send: Mutex::new(Box::new(send)),
+            _send: Mutex::new(send),
         });
         *self.auth.lock().unwrap() = Some(keep.clone());
-        attempt.published = true;
+        attempt.disarm();
         self.udp.lock().unwrap().take();
         Ok((udp, keep))
     }
@@ -324,8 +304,8 @@ impl Outbound for Hysteria2Outbound {
             .ok_or_else(|| io::Error::other("hysteria2 stream limit reached"))?;
         let (conn, _, auth) = self.ready().await?;
         Ok(HeldStream::boxed(
-            Counted::boxed(open_tcp(&conn, target).await?, slot),
-            (self.quic.clone(), auth),
+            open_tcp(&conn, target).await?,
+            (slot, self.quic.clone(), auth),
         ))
     }
     async fn bind_udp(&self, _first: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
@@ -344,43 +324,62 @@ impl Outbound for Hysteria2Outbound {
     }
 }
 
-async fn open_tcp(conn: &quinn::Connection, target: &TargetAddr) -> io::Result<BoxStream> {
+async fn open_tcp(
+    conn: &quinn::Connection,
+    target: &TargetAddr,
+) -> io::Result<tokio::io::Join<ResponseHeaderReader, quinn::SendStream>> {
     let (mut send, recv) = conn.open_bi().await.map_err(io::Error::other)?;
-    let mut request = Vec::new();
-    put_varint(&mut request, 0x401);
     let addr = host_port(target);
+    let pad = padding();
+    let mut request = Vec::with_capacity(
+        2 + varint_len(addr.len() as u64) + addr.len() + varint_len(pad.len() as u64) + pad.len(),
+    );
+    put_varint(&mut request, 0x401);
     put_varint(&mut request, addr.len() as u64);
     request.extend_from_slice(addr.as_bytes());
-    let pad = padding();
     put_varint(&mut request, pad.len() as u64);
     request.extend_from_slice(pad.as_bytes());
     send.write_all(&request).await.map_err(io::Error::other)?;
     // 不在这里等 TCP 响应：官方服务端拨号成功后马上回，但 mihomo / sing-quic 的服务端把它和第一份回程数据
     // 一起发，目标又是「客户端先说话」的协议（HTTP、TLS）时，在这里等就是死锁。
     // 与 sing-quic 的客户端一样，写入立即放行，响应头在第一次读时读取并校验。
-    Ok(Box::new(tokio::io::join(
+    Ok(tokio::io::join(
         ResponseHeaderReader {
             recv,
-            header: Vec::new(),
-            state: HeaderState::Reading,
+            phase: HeaderPhase::Status,
+            status: 0,
+            buf: [0; 8],
+            have: 0,
+            need: 1,
+            err_msg: Vec::new(),
         },
         send,
-    )))
+    ))
 }
 
-/// TCP 响应头：status(1) + 消息（变长整数长度）+ 填充（变长整数长度）。
-#[derive(PartialEq)]
-enum HeaderState {
-    Reading,
+/// TCP 响应头增量状态机：按确切剩余字节批量读取（绝不多读载荷字节），
+/// status == 0 时零堆分配，读完即进入直通。
+enum HeaderPhase {
+    Status,
+    MsgLen,
+    Msg(usize),
+    PadLen,
+    Pad(usize),
     Done,
     Rejected(String),
 }
+
 struct ResponseHeaderReader {
     recv: quinn::RecvStream,
-    header: Vec<u8>,
-    state: HeaderState,
+    phase: HeaderPhase,
+    status: u8,
+    buf: [u8; 8],
+    have: usize,
+    need: usize,
+    err_msg: Vec<u8>,
 }
-/// 已读入的字节是否构成完整响应头：`Ok(None)` 还不完整，`Ok(Some((status, 消息)))` 完整。
+
+#[cfg(test)]
 fn parse_response_header(buf: &[u8]) -> io::Result<Option<(u8, Vec<u8>)>> {
     let Some((&status, rest)) = buf.split_first() else {
         return Ok(None);
@@ -406,6 +405,83 @@ fn parse_response_header(buf: &[u8]) -> io::Result<Option<(u8, Vec<u8>)>> {
     }
     Ok(Some((status, message.to_vec())))
 }
+
+impl ResponseHeaderReader {
+    fn poll_exact(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        len: usize,
+    ) -> std::task::Poll<io::Result<()>> {
+        use std::task::{ready, Poll};
+        use tokio::io::AsyncRead;
+        while self.have < len {
+            let mut rb = tokio::io::ReadBuf::new(&mut self.buf[self.have..len]);
+            ready!(AsyncRead::poll_read(
+                std::pin::Pin::new(&mut self.recv),
+                cx,
+                &mut rb
+            ))?;
+            let n = rb.filled().len();
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "hysteria2 tcp response truncated",
+                )));
+            }
+            self.have += n;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_varint(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<usize>> {
+        use std::task::{ready, Poll};
+        if self.have == 0 {
+            ready!(self.poll_exact(cx, 1))?;
+            self.need = 1 << (self.buf[0] >> 6);
+        }
+        ready!(self.poll_exact(cx, self.need))?;
+        let (val, _) = take_varint(&self.buf[..self.need]).expect("varint bytes ready");
+        self.have = 0;
+        self.need = 1;
+        if val > 4096 {
+            return Poll::Ready(Err(io::Error::other("hysteria2 header too large")));
+        }
+        Poll::Ready(Ok(val as usize))
+    }
+
+    fn poll_drain(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        left: &mut usize,
+        collect: bool,
+    ) -> std::task::Poll<io::Result<()>> {
+        use std::task::{ready, Poll};
+        use tokio::io::AsyncRead;
+        let mut scratch = [0u8; 256];
+        while *left > 0 {
+            let take = (*left).min(scratch.len());
+            let mut rb = tokio::io::ReadBuf::new(&mut scratch[..take]);
+            ready!(AsyncRead::poll_read(
+                std::pin::Pin::new(&mut self.recv),
+                cx,
+                &mut rb
+            ))?;
+            let filled = rb.filled();
+            if filled.is_empty() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "hysteria2 tcp response truncated",
+                )));
+            }
+            if collect {
+                self.err_msg.extend_from_slice(filled);
+            }
+            *left -= filled.len();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl tokio::io::AsyncRead for ResponseHeaderReader {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -413,33 +489,66 @@ impl tokio::io::AsyncRead for ResponseHeaderReader {
         out: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
         use std::task::{ready, Poll};
-        while self.state == HeaderState::Reading {
-            // 逐字节读：头部很短，且绝不能多读到数据
-            let mut byte = [0u8; 1];
-            let mut one = tokio::io::ReadBuf::new(&mut byte);
-            ready!(std::pin::Pin::new(&mut self.recv).poll_read(cx, &mut one))?;
-            if one.filled().is_empty() {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "hysteria2 tcp response truncated",
-                )));
-            }
-            self.header.push(byte[0]);
-            if let Some((status, message)) = parse_response_header(&self.header)? {
-                self.state = if status == 0 {
-                    HeaderState::Done
-                } else {
-                    HeaderState::Rejected(format!(
-                        "hysteria2 tcp rejected: {}",
-                        String::from_utf8_lossy(&message)
-                    ))
-                };
+        let this = &mut *self;
+        loop {
+            match this.phase {
+                HeaderPhase::Done => {
+                    return std::pin::Pin::new(&mut this.recv).poll_read(cx, out);
+                }
+                HeaderPhase::Rejected(ref text) => {
+                    return Poll::Ready(Err(io::Error::other(text.clone())));
+                }
+                HeaderPhase::Status => {
+                    ready!(this.poll_exact(cx, 1))?;
+                    this.status = this.buf[0];
+                    this.have = 0;
+                    this.phase = HeaderPhase::MsgLen;
+                }
+                HeaderPhase::MsgLen => {
+                    let len = ready!(this.poll_varint(cx))?;
+                    this.phase = if len == 0 {
+                        HeaderPhase::PadLen
+                    } else {
+                        HeaderPhase::Msg(len)
+                    };
+                }
+                HeaderPhase::Msg(mut left) => {
+                    let collect = this.status != 0;
+                    let res = this.poll_drain(cx, &mut left, collect);
+                    this.phase = HeaderPhase::Msg(left);
+                    ready!(res)?;
+                    this.phase = HeaderPhase::PadLen;
+                }
+                HeaderPhase::PadLen => {
+                    let len = ready!(this.poll_varint(cx))?;
+                    this.phase = if len == 0 {
+                        this.finish_header()
+                    } else {
+                        HeaderPhase::Pad(len)
+                    };
+                }
+                HeaderPhase::Pad(mut left) => {
+                    let res = this.poll_drain(cx, &mut left, false);
+                    this.phase = HeaderPhase::Pad(left);
+                    ready!(res)?;
+                    this.phase = this.finish_header();
+                }
             }
         }
-        if let HeaderState::Rejected(text) = &self.state {
-            return Poll::Ready(Err(io::Error::other(text.clone())));
+    }
+}
+
+impl ResponseHeaderReader {
+    fn finish_header(&mut self) -> HeaderPhase {
+        if self.status == 0 {
+            HeaderPhase::Done
+        } else {
+            let msg = std::mem::take(&mut self.err_msg);
+            HeaderPhase::Rejected(format!(
+                "hysteria2 tcp rejected: {}",
+                String::from_utf8_lossy(&msg)
+            ))
         }
-        std::pin::Pin::new(&mut self.recv).poll_read(cx, out)
     }
 }
 
@@ -452,13 +561,19 @@ fn host_port(target: &TargetAddr) -> String {
 }
 
 fn padding() -> String {
-    let n = 16
-        + (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as usize)
-            .unwrap_or(0)
-            % 49);
-    "a".repeat(n)
+    const ALPHABET: &[u8; 64] =
+        b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    thread_local! {
+        static RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+    }
+    let mut raw = [0u8; 65];
+    RNG.with(|rng| rng.borrow_mut().fill_bytes(&mut raw));
+    let n = 16 + (raw[0] as usize % 49);
+    let mut out = String::with_capacity(n);
+    for &b in &raw[1..=n] {
+        out.push(ALPHABET[(b & 63) as usize] as char);
+    }
+    out
 }
 
 fn put_varint(out: &mut Vec<u8>, value: u64) {
@@ -486,7 +601,7 @@ impl Hysteria2Outbound {
                     reassembly: Mutex::new(Reassembly::new(
                         REASSEMBLY_BUDGET,
                         PENDING_PER_SESSION,
-                        MAX_FRAGMENTS as u8,
+                        MAX_FRAGMENTS,
                         FRAG_WAIT,
                     )),
                 });
@@ -514,21 +629,32 @@ impl UdpHub {
     }
 
     fn ingest(&self, datagram: &[u8]) {
-        let Some((session, packet, frag, total, addr, payload)) = parse_udp(datagram) else {
+        let Some((session, packet, frag, total, addr_str, payload)) = parse_udp_ref(datagram)
+        else {
             return;
         };
-        // 未知或已移除关联不能占共享重组预算；持会话锁到入表完成，防止 Drop 穿过检查。
+        // 未知或已移除关联不能占共享重组预算；未知会话在拷贝载荷/分配地址前直接丢弃。
         let sessions = self.sessions.lock().unwrap();
         let Some(tx) = sessions.get(&session).cloned() else {
             return;
         };
+        let addr =
+            parse_host_port(addr_str).unwrap_or_else(|| TargetAddr::Domain(addr_str.to_string(), 0));
+        if total == 1 {
+            drop(sessions);
+            if frag == 0 && payload.len() <= REASSEMBLY_BUDGET {
+                let bytes = payload.len();
+                let _ = tx.try_send_sized((payload.to_vec(), addr), bytes);
+            }
+            return;
+        }
         let done = self.reassembly.lock().unwrap().insert(
             session,
             packet,
             frag,
             total,
             Some(addr),
-            payload,
+            payload.to_vec(),
         );
         drop(sessions);
         if let Some((body, addr)) = done {
@@ -592,30 +718,37 @@ impl PacketConn for HyPacket {
         let addr = host_port(target);
         let max = self.conn.max_datagram_size().unwrap_or(1200);
         let header = 8 + varint_len(addr.len() as u64) + addr.len();
-        let room = max.saturating_sub(header).max(1);
-        let pieces = buf.chunks(room).collect::<Vec<_>>();
-        let pieces = if pieces.is_empty() { vec![buf] } else { pieces };
-        if pieces.len() > MAX_FRAGMENTS {
+        if header >= max {
+            return Err(io::Error::other("hysteria2 udp host exceeds datagram size"));
+        }
+        let room = max - header;
+        let total = if buf.is_empty() {
+            1
+        } else {
+            buf.len().div_ceil(room)
+        };
+        if total > usize::from(MAX_FRAGMENTS) {
             return Err(io::Error::other("hysteria2 udp packet is too large"));
         }
-        let total = pieces.len() as u8;
+        let total_u8 = total as u8;
         // 未分片的包 ID 为 0；分片包每次换一个非 0 的 ID，避免丢片后与下一个包的分片拼在一起
-        let packet = if total == 1 {
+        let packet = if total_u8 == 1 {
             0
         } else {
-            loop {
-                let id = self.packet.fetch_add(1, Ordering::Relaxed);
-                if id != 0 {
-                    break id;
-                }
-            }
+            next_nonzero_u16(&self.packet)
         };
-        for (index, piece) in pieces.iter().enumerate() {
-            let mut frame = Vec::new();
+        for index in 0..total {
+            let piece = if buf.is_empty() {
+                buf
+            } else {
+                let start = index * room;
+                &buf[start..(start + room).min(buf.len())]
+            };
+            let mut frame = Vec::with_capacity(header + piece.len());
             frame.extend_from_slice(&self.id.to_be_bytes());
             frame.extend_from_slice(&packet.to_be_bytes());
             frame.push(index as u8);
-            frame.push(total);
+            frame.push(total_u8);
             put_varint(&mut frame, addr.len() as u64);
             frame.extend_from_slice(addr.as_bytes());
             frame.extend_from_slice(piece);
@@ -634,10 +767,7 @@ impl PacketConn for HyPacket {
             ));
         };
         let n = crate::copy_datagram(&payload, buf, "Hysteria2");
-        Ok((
-            n,
-            parse_host_port(&addr).unwrap_or(TargetAddr::Domain(addr, 0)),
-        ))
+        Ok((n, addr))
     }
 }
 
@@ -647,7 +777,9 @@ impl Drop for HyPacket {
     }
 }
 
-fn parse_udp(data: &[u8]) -> Option<(u32, u16, u8, u8, String, Vec<u8>)> {
+type ParsedUdp<'a> = (u32, u16, u8, u8, &'a str, &'a [u8]);
+
+fn parse_udp_ref(data: &[u8]) -> Option<ParsedUdp<'_>> {
     if data.len() < 8 {
         return None;
     }
@@ -660,8 +792,8 @@ fn parse_udp(data: &[u8]) -> Option<(u32, u16, u8, u8, String, Vec<u8>)> {
     if rest.len() < addr_len {
         return None;
     }
-    let addr = String::from_utf8(rest[..addr_len].to_vec()).ok()?;
-    let payload = rest[addr_len..].to_vec();
+    let addr = std::str::from_utf8(&rest[..addr_len]).ok()?;
+    let payload = &rest[addr_len..];
     Some((session, packet, frag, total, addr, payload))
 }
 

@@ -1,58 +1,31 @@
 // Sudoku UoT 格式参考 MetaCubeX/mihomo transport/sudoku/uot.go @ 88dcbf7f1614a67c3b36b848ee3592dfa92ada36。
 // GPL-3.0；原文件未单列版权声明。读取与发送缓冲跨取消保留，避免错位。
 use super::bad;
-use crate::{BoxStream, PacketConn, Resolver};
+use crate::{BoxStream, FrameReader, FrameWriter, PacketConn, Resolver};
 use async_trait::async_trait;
+use bytes::Buf;
 use oryn_config::TargetAddr;
 use oryn_protocol::socks5;
-use std::{io, sync::Arc};
+use std::{io, net::SocketAddr, sync::{Arc, Mutex as StdMutex}};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
+    io::{ReadHalf, WriteHalf},
     sync::Mutex,
 };
-struct Read {
-    inner: ReadHalf<BoxStream>,
-    pending: Vec<u8>,
-}
-struct Write {
-    inner: WriteHalf<BoxStream>,
-    pending: Vec<u8>,
-    offset: usize,
-}
 pub struct Packet {
-    read: Mutex<Read>,
-    write: Mutex<Write>,
+    read: Mutex<FrameReader<ReadHalf<BoxStream>>>,
+    write: Mutex<FrameWriter<WriteHalf<BoxStream>>>,
     resolver: Arc<dyn Resolver>,
+    resolved_cache: StdMutex<Option<(String, u16, SocketAddr)>>,
 }
 impl Packet {
     pub fn new(stream: BoxStream, resolver: Arc<dyn Resolver>) -> Self {
         let (r, w) = tokio::io::split(stream);
         Self {
-            read: Mutex::new(Read {
-                inner: r,
-                pending: vec![],
-            }),
-            write: Mutex::new(Write {
-                inner: w,
-                pending: vec![],
-                offset: 0,
-            }),
+            read: Mutex::new(FrameReader::new(r)),
+            write: Mutex::new(FrameWriter::new(w)),
             resolver,
+            resolved_cache: StdMutex::new(None),
         }
-    }
-}
-impl Write {
-    async fn flush(&mut self) -> io::Result<()> {
-        while self.offset < self.pending.len() {
-            let n = self.inner.write(&self.pending[self.offset..]).await?;
-            if n == 0 {
-                return Err(bad("Sudoku UoT write closed"));
-            }
-            self.offset += n;
-        }
-        self.pending.clear();
-        self.offset = 0;
-        self.inner.flush().await
     }
 }
 #[async_trait]
@@ -61,48 +34,63 @@ impl PacketConn for Packet {
         if data.len() > 8192 {
             return Err(bad("Sudoku UDP payload exceeds 8192 bytes"));
         }
-        let addresses = crate::resolve_target(self.resolver.as_ref(), target).await?;
-        let mut addr = vec![];
-        socks5::encode_addr(&TargetAddr::Ip(addresses[0]), &mut addr)?;
-        let mut w = self.write.lock().await;
-        w.flush().await?;
-        w.pending
-            .extend_from_slice(&(addr.len() as u16).to_be_bytes());
-        w.pending
-            .extend_from_slice(&(data.len() as u16).to_be_bytes());
-        w.pending.extend_from_slice(&addr);
-        w.pending.extend_from_slice(data);
-        w.flush().await
+        let dest = match target {
+            TargetAddr::Ip(addr) => TargetAddr::Ip(*addr),
+            TargetAddr::Domain(host, port) => {
+                let cached = self
+                    .resolved_cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(h, p, _)| h == host && *p == *port)
+                    .map(|(_, _, addr)| *addr);
+                let addr = match cached {
+                    Some(addr) => addr,
+                    None => {
+                        let addresses =
+                            crate::resolve_target(self.resolver.as_ref(), target).await?;
+                        let addr = addresses[0];
+                        *self.resolved_cache.lock().unwrap() = Some((host.clone(), *port, addr));
+                        addr
+                    }
+                };
+                TargetAddr::Ip(addr)
+            }
+        };
+        let mut addr = Vec::with_capacity(20);
+        socks5::encode_addr(&dest, &mut addr)?;
+        let mut frame = Vec::with_capacity(4 + addr.len() + data.len());
+        frame.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&addr);
+        frame.extend_from_slice(data);
+        self.write.lock().await.send(frame).await
     }
     async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        let mut r = self.read.lock().await;
-        loop {
-            if r.pending.len() >= 4 {
-                let a = usize::from(u16::from_be_bytes([r.pending[0], r.pending[1]]));
-                let n = usize::from(u16::from_be_bytes([r.pending[2], r.pending[3]]));
+        self.read
+            .lock()
+            .await
+            .read_frame("Sudoku UoT stream closed", |pending| {
+                if pending.len() < 4 {
+                    return Ok(None);
+                }
+                let a = usize::from(u16::from_be_bytes([pending[0], pending[1]]));
+                let n = usize::from(u16::from_be_bytes([pending[2], pending[3]]));
                 if !(7..=259).contains(&a) || n > 8192 {
                     return Err(bad("invalid Sudoku UoT frame length"));
                 }
-                if r.pending.len() >= 4 + a + n {
-                    let (addr, used) = socks5::decode_addr(&r.pending[4..4 + a])
-                        .ok_or_else(|| bad("invalid Sudoku UoT address"))?;
-                    if used != a {
-                        return Err(bad("invalid Sudoku UoT address length"));
-                    }
-                    let len = crate::copy_datagram(&r.pending[4 + a..4 + a + n], out, "Sudoku");
-                    r.pending.drain(..4 + a + n);
-                    return Ok((len, addr));
+                if pending.len() < 4 + a + n {
+                    return Ok(None);
                 }
-            }
-            let mut scratch = [0; 2048];
-            let n = r.inner.read(&mut scratch).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Sudoku UoT stream closed",
-                ));
-            }
-            r.pending.extend_from_slice(&scratch[..n]);
-        }
+                let (addr, used) = socks5::decode_addr(&pending[4..4 + a])
+                    .ok_or_else(|| bad("invalid Sudoku UoT address"))?;
+                if used != a {
+                    return Err(bad("invalid Sudoku UoT address length"));
+                }
+                let len = crate::copy_datagram(&pending[4 + a..4 + a + n], out, "Sudoku");
+                pending.advance(4 + a + n);
+                Ok(Some((len, addr)))
+            })
+            .await
     }
 }

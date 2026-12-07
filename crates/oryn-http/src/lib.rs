@@ -4,9 +4,10 @@
 //! 默认每个请求一个连接（`Connection: close`），统一延迟探测复用连接；支持 HTTPS、重定向、`Content-Length`、分块传输与大小上限。
 //! 连接经由 [`Connector`] 建立，因此可以走任意出站。
 
+use std::fmt::Write as _;
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use oryn_config::TargetAddr;
@@ -28,10 +29,10 @@ pub struct Url {
 impl Url {
     pub fn parse(s: &str) -> io::Result<Url> {
         let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("invalid URL `{s}`"));
-        let (https, rest) = if let Some(r) = s.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = s.strip_prefix("http://") {
-            (false, r)
+        let (https, rest) = if s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+            (true, &s[8..])
+        } else if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+            (false, &s[7..])
         } else {
             return Err(bad());
         };
@@ -49,18 +50,25 @@ impl Url {
         let default_port = if https { 443 } else { 80 };
         let (host, port) = if let Some(r) = authority.strip_prefix('[') {
             let (h, after) = r.split_once(']').ok_or_else(bad)?;
-            let port = match after.strip_prefix(':') {
-                Some(p) => p.parse().map_err(|_| bad())?,
-                None => default_port,
+            let port = if let Some(p) = after.strip_prefix(':') {
+                p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(bad)?
+            } else if after.is_empty() {
+                default_port
+            } else {
+                return Err(bad());
             };
             (h.to_string(), port)
         } else {
             match authority.rsplit_once(':') {
-                Some((h, p)) => (h.to_string(), p.parse().map_err(|_| bad())?),
+                Some((h, p)) if !h.contains(':') => (
+                    h.to_string(),
+                    p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(bad)?,
+                ),
+                Some(_) => return Err(bad()),
                 None => (authority.to_string(), default_port),
             }
         };
-        if host.is_empty() {
+        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(bad());
         }
         Ok(Url {
@@ -86,9 +94,11 @@ impl Url {
         }
     }
 
-    /// 解析相对重定向地址。
+    /// 解析相对重定向地址（RFC 3986 §5.2.2）。
     fn join(&self, location: &str) -> io::Result<Url> {
-        if location.starts_with("http://") || location.starts_with("https://") {
+        if location.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || location.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
             return Url::parse(location);
         }
         let scheme = if self.https { "https" } else { "http" };
@@ -96,8 +106,15 @@ impl Url {
         if location.starts_with("//") {
             return Url::parse(&format!("{scheme}:{location}"));
         }
+        if location.is_empty() || location.starts_with('#') {
+            return Ok(self.clone());
+        }
+        if location.starts_with('?') {
+            let base_path = self.path.split(['?', '#']).next().unwrap_or("/");
+            return Url::parse(&format!("{base}{base_path}{location}"));
+        }
         if location.starts_with('/') {
-            return Url::parse(&format!("{base}{location}"));
+            return Url::parse(&format!("{base}{}", remove_dot_segments(location)));
         }
         let path = self.path.split(['?', '#']).next().unwrap_or("/");
         let dir = match path.rfind('/') {
@@ -118,7 +135,7 @@ fn encode_target(target: &str) -> String {
         if b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -225,49 +242,31 @@ fn timeout_err() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out")
 }
 
+async fn run_fetch<W: AsyncWrite + Unpin>(
+    connector: &dyn Connector,
+    req: Request<'_>,
+    opts: &Options,
+    target: &mut BodyTarget<'_, W>,
+) -> io::Result<(Response, usize)> {
+    tokio::time::timeout(opts.timeout, fetch_inner(connector, req, opts, target))
+        .await
+        .map_err(|_| timeout_err())?
+}
+
 /// 发送请求并跟随重定向。
 pub async fn fetch(
     connector: &dyn Connector,
     req: Request<'_>,
     opts: &Options,
 ) -> io::Result<Response> {
-    match tokio::time::timeout(
-        opts.timeout,
-        fetch_inner(
-            connector,
-            req,
-            opts,
-            &mut BodyTarget::<tokio::io::Sink>::Collect,
-        ),
+    run_fetch(
+        connector,
+        req,
+        opts,
+        &mut BodyTarget::<tokio::io::Sink>::Collect,
     )
     .await
-    {
-        Ok(r) => r.map(|(resp, _)| resp),
-        Err(_) => Err(timeout_err()),
-    }
-}
-
-/// 与 [`fetch`] 相同，但响应体只计数、不保留：返回的 `body` 为空，第二项是实际收到的字节数。
-/// 用于测速这类大响应体，内存不随响应体大小增长。
-pub async fn fetch_discard(
-    connector: &dyn Connector,
-    req: Request<'_>,
-    opts: &Options,
-) -> io::Result<(Response, usize)> {
-    match tokio::time::timeout(
-        opts.timeout,
-        fetch_inner(
-            connector,
-            req,
-            opts,
-            &mut BodyTarget::<tokio::io::Sink>::Discard,
-        ),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(timeout_err()),
-    }
+    .map(|(resp, _)| resp)
 }
 
 /// 仅最终 HTTP 200 正文写入 writer，返回空 body 和写入字节数。
@@ -280,15 +279,7 @@ pub async fn fetch_to_writer<W: AsyncWrite + Unpin>(
     opts: &Options,
     writer: &mut W,
 ) -> io::Result<(Response, usize)> {
-    match tokio::time::timeout(
-        opts.timeout,
-        fetch_inner(connector, req, opts, &mut BodyTarget::Writer(writer)),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(timeout_err()),
-    }
+    run_fetch(connector, req, opts, &mut BodyTarget::Writer(writer)).await
 }
 
 enum BodyTarget<'a, W> {
@@ -306,25 +297,32 @@ async fn fetch_inner<W: AsyncWrite + Unpin>(
     let mut url = Url::parse(req.url)?;
     let mut method = req.method.to_string();
     let mut body = req.body;
+    let mut drop_entity_headers = false;
     let origin = (url.https, url.host.clone(), url.port);
-    // 跳到其他主机后不再带凭据类请求头（与浏览器 / curl 一致）。
-    let stripped: Vec<(&str, &str)> = req
-        .headers
-        .iter()
-        .copied()
-        .filter(|(k, _)| {
-            !["authorization", "proxy-authorization", "cookie"]
-                .iter()
-                .any(|s| k.eq_ignore_ascii_case(s))
-        })
-        .collect();
     for _ in 0..=opts.max_redirects {
         let same_origin =
             (url.https, url.host.as_str(), url.port) == (origin.0, origin.1.as_str(), origin.2);
-        let headers = if same_origin {
+        let filtered: Vec<(&str, &str)>;
+        let headers = if same_origin && !drop_entity_headers {
             req.headers
         } else {
-            &stripped[..]
+            filtered = req
+                .headers
+                .iter()
+                .copied()
+                .filter(|(k, _)| {
+                    let keep_auth = same_origin
+                        || !["authorization", "proxy-authorization", "cookie"]
+                            .iter()
+                            .any(|s| k.eq_ignore_ascii_case(s));
+                    let keep_entity = !drop_entity_headers
+                        || !["content-type", "content-length", "content-encoding", "transfer-encoding"]
+                            .iter()
+                            .any(|s| k.eq_ignore_ascii_case(s));
+                    keep_auth && keep_entity
+                })
+                .collect();
+            &filtered[..]
         };
         let (resp, len) = once(connector, &method, &url, headers, body, opts, target).await?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
@@ -342,6 +340,7 @@ async fn fetch_inner<W: AsyncWrite + Unpin>(
                 {
                     method = "GET".into();
                     body = &[];
+                    drop_entity_headers = true;
                 }
                 continue;
             }
@@ -454,23 +453,34 @@ pub async fn write_head<S: AsyncWrite + Unpin>(
     headers: &[(&str, &str)],
     content_length: Option<usize>,
 ) -> io::Result<()> {
-    let mut req = format!(
-        "{method} {} HTTP/1.1\r\nHost: {}\r\n",
-        url.path,
-        url.host_header()
-    );
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP method"));
+    }
     let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    let mut req = String::with_capacity(128 + url.path.len() + headers.len() * 32);
+    let _ = write!(req, "{method} {} HTTP/1.1\r\n", url.path);
+    if !has("host") {
+        let _ = write!(req, "Host: {}\r\n", url.host_header());
+    }
     if !has("user-agent") {
-        req.push_str(&format!("User-Agent: {USER_AGENT}\r\n"));
+        let _ = write!(req, "User-Agent: {USER_AGENT}\r\n");
     }
     if !has("accept") {
         req.push_str("Accept: */*\r\n");
     }
     for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        if k.is_empty()
+            || !k.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+            || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTP header"));
+        }
+        let _ = write!(req, "{k}: {v}\r\n");
     }
     if let Some(length) = content_length {
-        req.push_str(&format!("Content-Length: {length}\r\n"));
+        if !has("content-length") {
+            let _ = write!(req, "Content-Length: {length}\r\n");
+        }
     }
     if !has("connection") {
         req.push_str("Connection: close\r\n");
@@ -505,8 +515,10 @@ async fn read_response_into<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut buf = Vec::with_capacity(4096);
     // 跳过 1xx 中间响应（100 Continue、103 Early Hints）；101 由调用方处理。
     let mut interim = 0;
+    let mut scan_from = 0usize;
     let header_end = loop {
-        if let Some(i) = find(&buf, b"\r\n\r\n") {
+        if let Some(rel) = find(&buf[scan_from..], b"\r\n\r\n") {
+            let i = scan_from + rel;
             let code = buf
                 .get(9..12)
                 .and_then(|c| std::str::from_utf8(c).ok())
@@ -517,6 +529,7 @@ async fn read_response_into<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             {
                 interim += 1;
                 buf.drain(..i + 4);
+                scan_from = 0;
                 continue;
             }
             break i;
@@ -524,6 +537,7 @@ async fn read_response_into<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if buf.len() > MAX_HEADER {
             return Err(io::Error::other("HTTP response header too large"));
         }
+        let prev_len = buf.len();
         let mut chunk = [0u8; 4096];
         let n = s.read(&mut chunk).await?;
         if n == 0 {
@@ -533,6 +547,7 @@ async fn read_response_into<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
+        scan_from = prev_len.saturating_sub(3);
     };
     let head_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
     let mut lines = head_text.split("\r\n");
@@ -560,12 +575,32 @@ async fn read_response_into<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     if head || (100..200).contains(&status) || status == 204 || status == 304 {
         return Ok((resp, 0));
     }
-    let chunked = resp
-        .header("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let length = resp
-        .header("content-length")
-        .and_then(|v| v.parse::<usize>().ok());
+    let chunked = resp.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding")
+            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+    });
+    let length = if chunked {
+        None
+    } else {
+        let mut parsed: Option<usize> = None;
+        for (_, v) in resp
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        {
+            for item in v.split(',') {
+                let n = item
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| io::Error::other("malformed Content-Length"))?;
+                if parsed.is_some_and(|prev| prev != n) {
+                    return Err(io::Error::other("conflicting Content-Length headers"));
+                }
+                parsed = Some(n);
+            }
+        }
+        parsed
+    };
     let mut reader = Prefixed {
         prefix: rest,
         pos: 0,
@@ -611,18 +646,31 @@ impl<S: AsyncRead + Unpin> Prefixed<'_, S> {
 
     async fn read_line(&mut self) -> io::Result<String> {
         let mut line = Vec::new();
-        let mut b = [0u8; 1];
         loop {
-            if self.read(&mut b).await? == 0 {
+            if self.pos < self.prefix.len() {
+                let avail = &self.prefix[self.pos..];
+                if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                    if line.len() + nl > 1024 {
+                        return Err(io::Error::other("chunk header too long"));
+                    }
+                    line.extend_from_slice(&avail[..nl]);
+                    self.pos += nl + 1;
+                    break;
+                }
+                if line.len() + avail.len() > 1024 {
+                    return Err(io::Error::other("chunk header too long"));
+                }
+                line.extend_from_slice(avail);
+                self.pos = self.prefix.len();
+            }
+            self.prefix.clear();
+            self.pos = 0;
+            let mut chunk = [0u8; 4096];
+            let n = self.inner.read(&mut chunk).await?;
+            if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            if b[0] == b'\n' {
-                break;
-            }
-            line.push(b[0]);
-            if line.len() > 1024 {
-                return Err(io::Error::other("chunk header too long"));
-            }
+            self.prefix.extend_from_slice(&chunk[..n]);
         }
         Ok(String::from_utf8_lossy(&line).trim().to_string())
     }
@@ -652,7 +700,19 @@ async fn consume_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
                 .map_err(|_| io::Error::other("invalid chunk size"))?;
             if size == 0 {
-                while !r.read_line().await?.is_empty() {}
+                let mut trailer_lines = 0usize;
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let t = r.read_line().await?;
+                    if t.is_empty() {
+                        break;
+                    }
+                    trailer_lines += 1;
+                    trailer_bytes = trailer_bytes.saturating_add(t.len());
+                    if trailer_lines > 64 || trailer_bytes > MAX_HEADER {
+                        return Err(io::Error::other("HTTP chunked trailers too large"));
+                    }
+                }
                 return Ok(total);
             }
             Some(size)
@@ -661,14 +721,9 @@ async fn consume_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         };
         if let Some(size) = size {
             checked_body_size(total, size, max)?;
-            // Content-Length 一次预留；多 chunk 保留摊销增长，避免逐块精确扩容复制。
-            // writer/discard 不分配正文。
+            // 首次预留封顶 64 KiB，防止恶意超大 Content-Length / chunk 声明在读到数据前 OOM。
             if matches!(target, BodyTarget::Collect) {
-                if chunked {
-                    body.reserve(size);
-                } else {
-                    body.reserve_exact(size);
-                }
+                body.reserve(size.min(64 * 1024));
             }
         }
         let mut remaining = size;
@@ -697,36 +752,10 @@ async fn consume_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if !chunked {
             return Ok(total);
         }
-        r.read_line().await?;
+        if !r.read_line().await?.is_empty() {
+            return Err(io::Error::other("malformed chunk terminator"));
+        }
     }
-}
-
-/// 健康检查：从开始连接到收到响应头的耗时。任何 HTTP 响应都视为成功。
-pub async fn probe(
-    connector: &dyn Connector,
-    url: &str,
-    timeout: Duration,
-    skip_verify: bool,
-) -> io::Result<Duration> {
-    let start = Instant::now();
-    let opts = Options {
-        timeout,
-        max_body: 64 * 1024,
-        max_redirects: 0,
-        skip_verify,
-    };
-    fetch(
-        connector,
-        Request {
-            method: "HEAD",
-            url,
-            headers: &[],
-            body: &[],
-        },
-        &opts,
-    )
-    .await?;
-    Ok(start.elapsed())
 }
 
 /// 统一延迟：首次 HEAD 预热后，在同一连接上测第二次 HEAD 的响应头耗时。
@@ -1048,7 +1077,14 @@ mod tests {
                 headers: &[],
                 body: &[],
             };
-            let (r, n) = fetch_discard(&Local, request, &opts).await.unwrap();
+            let (r, n) = run_fetch(
+                &Local,
+                request,
+                &opts,
+                &mut BodyTarget::<tokio::io::Sink>::Discard,
+            )
+            .await
+            .unwrap();
             assert_eq!((r.status, n, r.body.len()), (200, len, 0), "{path}");
         }
         let request = Request {
@@ -1057,11 +1093,34 @@ mod tests {
             headers: &[],
             body: &[],
         };
-        assert!(fetch_discard(&Local, request, &small).await.is_err());
+        assert!(run_fetch(
+            &Local,
+            request,
+            &small,
+            &mut BodyTarget::<tokio::io::Sink>::Discard,
+        )
+        .await
+        .is_err());
         assert!(
-            probe(&Local, &url("/204"), Duration::from_secs(2), false)
+            probe_unified(&Local, &url("/204"), Duration::from_secs(2), false)
                 .await
                 .is_ok()
         );
+        // 安全与 RFC 3986 回归校验
+        assert!(Url::parse("http://a.com\r\nEvil/p").is_err());
+        assert!(Url::parse("http://[::1]garbage/x").is_err());
+        assert!(Url::parse("HTTPS://Example.com/p").is_ok());
+        let base = Url::parse("https://a.com/dir/file.txt").unwrap();
+        assert_eq!(base.join("?q=2").unwrap().path, "/dir/file.txt?q=2");
+        assert_eq!(base.join("/a/../b").unwrap().path, "/b");
+        assert!(write_head(
+            &mut Vec::new(),
+            "GET",
+            &base,
+            &[("X-A", "1\r\nEvil: 2")],
+            None,
+        )
+        .await
+        .is_err());
     }
 }

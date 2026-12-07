@@ -15,8 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use oryn_config::{OutboundKind, TargetAddr};
-use oryn_outbound::{resolve, BoxStream, Outbound, PacketConn, PickMeta};
-use oryn_router::{FlowContext, Network};
+use oryn_outbound::{BoxStream, Outbound, PacketConn};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
@@ -33,13 +32,25 @@ fn pattern() -> &'static [u8; PATTERN_SIZE] {
     P.get_or_init(|| {
         let mut out = [0_u8; PATTERN_SIZE];
         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
-        for chunk in out.chunks_exact_mut(8) {
+        for chunk in out.as_chunks_mut::<8>().0 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            chunk.copy_from_slice(&x.to_le_bytes());
+            *chunk = x.to_le_bytes();
         }
         out
+    })
+}
+
+fn upload_frame() -> &'static [u8] {
+    static F: OnceLock<Vec<u8>> = OnceLock::new();
+    F.get_or_init(|| {
+        let mut frame = vec![0_u8; 4 + FRAME];
+        frame[..4].copy_from_slice(&(FRAME as u32).to_be_bytes());
+        for (i, b) in frame[4..].iter_mut().enumerate() {
+            *b = pattern()[i % PATTERN_SIZE];
+        }
+        frame
     })
 }
 
@@ -193,12 +204,16 @@ impl Cfg {
             return Err("invalid port".into());
         }
         let label: String = {
-            let l = text("label");
-            let l = if l.is_empty() { "run".to_string() } else { l };
-            l.chars()
+            let cleaned: String = text("label")
+                .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
                 .take(40)
-                .collect()
+                .collect();
+            if cleaned.is_empty() {
+                "run".to_string()
+            } else {
+                cleaned
+            }
         };
         Ok(Self {
             out: std::env::temp_dir().join(format!("oryn-selftest-{label}.jsonl")),
@@ -250,6 +265,12 @@ pub struct Manager {
     current: RefCell<Option<Rc<RefCell<Run>>>>,
     cancel: RefCell<Option<Rc<Cell<bool>>>>,
     task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.cancel("engine stopped");
+    }
 }
 
 impl Manager {
@@ -316,7 +337,11 @@ struct Node {
 fn collect_nodes(ctx: &Rc<EngineCtx>, cfg: &Cfg) -> Result<Vec<Node>, String> {
     let state = ctx.state();
     let mut nodes = Vec::new();
+    let target = TargetAddr::from_host(&cfg.proxy_host, cfg.port);
     for spec in &state.config.outbounds {
+        if nodes.len() >= cfg.limit {
+            break;
+        }
         if matches!(spec.kind, OutboundKind::Group(_) | OutboundKind::Reject) {
             continue;
         }
@@ -324,26 +349,12 @@ fn collect_nodes(ctx: &Rc<EngineCtx>, cfg: &Cfg) -> Result<Vec<Node>, String> {
         if !is_direct && !cfg.selected(&spec.name) {
             continue;
         }
-        let Some(index) = state.config.outbound_index(&spec.name) else {
-            continue;
-        };
-        let target = TargetAddr::from_host(&cfg.proxy_host, cfg.port);
-        let destination = format!("0.0.0.0:{}", cfg.port)
-            .parse()
-            .map_err(|_| "invalid destination".to_string())?;
-        let mut flow = FlowContext::new(0, Network::Tcp, "0.0.0.0:0".parse().unwrap(), destination);
-        let Some(decision) = state.router().route_explicit(&mut flow, index) else {
-            continue;
-        };
-        let Some(start) = state.routing.outbounds.get(decision.outbound).cloned() else {
-            continue;
-        };
-        let meta = PickMeta {
-            source: None,
-            target: &target,
-            network: Network::Tcp,
-        };
-        let Some(resolved) = resolve(&start, &meta) else {
+        let Ok((_, resolved)) = crate::download::resolve_explicit_outbound(
+            &state,
+            &spec.name,
+            &target,
+            "outbound rejected",
+        ) else {
             continue;
         };
         nodes.push(Node {
@@ -353,9 +364,6 @@ fn collect_nodes(ctx: &Rc<EngineCtx>, cfg: &Cfg) -> Result<Vec<Node>, String> {
             chain: resolved.chain,
             is_direct,
         });
-        if nodes.len() > cfg.limit {
-            break;
-        }
     }
     // DIRECT 作为基线放在最前面
     nodes.sort_by_key(|n| !n.is_direct);
@@ -468,10 +476,18 @@ async fn test_node(cfg: &Cfg, node: &Node) -> Value {
     });
     let started = Instant::now();
     let before = proc_stat();
-    // 采样峰值内存
+    // 采样峰值内存；Drop 守卫确保单节点超时取消时立刻终止采样任务。
+    struct SamplerGuard(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for SamplerGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
     let peak = Rc::new(Cell::new(before.footprint_mb));
     let stop = Rc::new(Cell::new(false));
-    let sampler = {
+    let mut sampler = SamplerGuard(Some({
         let (peak, stop) = (peak.clone(), stop.clone());
         tokio::task::spawn_local(async move {
             while !stop.get() {
@@ -479,7 +495,7 @@ async fn test_node(cfg: &Cfg, node: &Node) -> Value {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         })
-    };
+    }));
 
     let mut row = Map::new();
     row.insert("name".into(), json!(node.name));
@@ -551,7 +567,10 @@ async fn test_node(cfg: &Cfg, node: &Node) -> Value {
     }
 
     stop.set(true);
-    let _ = sampler.await;
+    if let Some(handle) = sampler.0.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
     let mieru_after = oryn_outbound::mieru_counters();
     if mieru_after != mieru_before {
         // Mieru UDP 会话的收发统计（增量）：数据报数、窗口外丢弃、重复、重传
@@ -598,11 +617,14 @@ async fn open(env: &Env, mode: u8) -> Result<BoxStream, String> {
         .await
         .map_err(|_| "connect timed out".to_string())?
         .map_err(|e| format!("connect: {e}"))?;
-    s.write_all(&[mode])
-        .await
-        .map_err(|e| format!("write: {e}"))?;
     // 有些出站（如 VMess）把写入缓在内部，直到 flush 才发出；真实转发路径每次写完都会 flush
-    s.flush().await.map_err(|e| format!("write: {e}"))?;
+    tokio::time::timeout(STEP_TIMEOUT, async {
+        s.write_all(&[mode]).await?;
+        s.flush().await
+    })
+    .await
+    .map_err(|_| "write timed out".to_string())?
+    .map_err(|e| format!("write: {e}"))?;
     Ok(s)
 }
 
@@ -651,6 +673,7 @@ async fn t_pingpong(env: &Env) -> Result<Value, String> {
     let mut out = Map::new();
     for (size, count) in [(64_usize, 60_usize), (1024, 40), (16 * 1024, 20)] {
         let mut buf = vec![0_u8; size];
+        let mut back = vec![0_u8; size];
         let mut rtts = Vec::new();
         let mut error = None;
         for i in 0..count {
@@ -658,7 +681,6 @@ async fn t_pingpong(env: &Env) -> Result<Value, String> {
                 .enumerate()
                 .for_each(|(k, b)| *b = (k + i) as u8);
             let t0 = Instant::now();
-            let mut back = vec![0_u8; size];
             let r = tokio::time::timeout(STEP_TIMEOUT, async {
                 s.write_all(&buf).await?;
                 s.flush().await?;
@@ -793,16 +815,12 @@ async fn up_one(env: Rc<Env>, secs: u64) -> Flow {
             return flow;
         }
     };
-    let mut frame = vec![0_u8; 4 + FRAME];
-    frame[..4].copy_from_slice(&(FRAME as u32).to_be_bytes());
-    for (i, b) in frame[4..].iter_mut().enumerate() {
-        *b = pattern()[i % PATTERN_SIZE];
-    }
+    let frame = upload_frame();
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_secs(secs);
     while Instant::now() < deadline {
         let sent = async {
-            s.write_all(&frame).await?;
+            s.write_all(frame).await?;
             s.flush().await
         };
         let w0 = Instant::now();
@@ -828,8 +846,11 @@ async fn up_one(env: Rc<Env>, secs: u64) -> Flow {
     flow.written = flow.bytes;
     flow.write_s = t0.elapsed().as_secs_f64();
     if flow.error.is_none() {
-        let _ = s.write_all(&0_u32.to_be_bytes()).await;
-        let _ = s.flush().await;
+        let _ = tokio::time::timeout(STEP_TIMEOUT, async {
+            s.write_all(&0_u32.to_be_bytes()).await?;
+            s.flush().await
+        })
+        .await;
         let mut ack = [0_u8; 16];
         match tokio::time::timeout(Duration::from_secs(20), s.read_exact(&mut ack)).await {
             Ok(Ok(_)) => {
@@ -994,7 +1015,7 @@ fn echo_packet(size: usize, seq: u32) -> Vec<u8> {
 /// 一发一收的回显，连续丢 4 个就判定这个大小不通。
 async fn echo_series(pc: &dyn PacketConn, env: &Env, size: usize, count: usize) -> Value {
     let mut rtts = Vec::new();
-    let mut buf = vec![0_u8; 65535];
+    let mut buf = vec![0_u8; (size + 64).clamp(2048, 65535)];
     let mut consecutive = 0;
     let mut sent = 0;
     let mut send_error: Option<String> = None;
@@ -1248,7 +1269,7 @@ async fn t_udp_flood_up(env: &Rc<Env>) -> Result<Value, String> {
         if let Ok(Ok((n, _))) =
             tokio::time::timeout(Duration::from_millis(1500), pc.recv_from(&mut buf)).await
         {
-            if n >= 21 && buf[0] == 0x84 {
+            if n >= 21 && buf[0] == 0x84 && buf[1..5] == sess.to_be_bytes() {
                 let got = u32::from_be_bytes(buf[5..9].try_into().unwrap());
                 let got_bytes = u64::from_be_bytes(buf[9..17].try_into().unwrap());
                 return Ok(json!({

@@ -46,28 +46,16 @@ static CLOSE_WAITERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new
 /// mKCP 的包输入输出。裸 UDP 与 Mekya HTTP 外层共用同一状态机；外层
 /// 只负责将完整认证包交给这里，禁止把 HTTP 字节直接混入 KCP 解析器。
 pub trait PacketIo: Send + 'static {
-    fn send<'a>(
-        &'a self,
-        packet: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
-    fn recv<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 }
 
 impl PacketIo for UdpSocket {
-    fn send<'a>(
-        &'a self,
-        packet: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move { UdpSocket::send(self, packet).await.map(|_| ()) })
+    async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        UdpSocket::send(self, packet).await.map(|_| ())
     }
-    fn recv<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(async move { UdpSocket::recv(self, buf).await })
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        UdpSocket::recv(self, buf).await
     }
 }
 
@@ -500,7 +488,11 @@ impl SendControl {
             }
         }
     }
-    fn loss(&mut self) {
+    fn loss(&mut self, timeout: bool) {
+        if timeout {
+            // 超时重传按标准 KCP / TCP 指数退避（上限 3 s），防止 16 次重传在 1.6 s 内耗尽。
+            self.rto_ms = self.rto_ms.saturating_mul(2).clamp(self.min_rto_ms, 3000);
+        }
         if self.enabled {
             self.threshold = (self.window / 2).max(2);
             self.window = self.threshold;
@@ -630,6 +622,7 @@ async fn run(
             }
         };
     }
+    let mut selective = Vec::<u32>::new();
     loop {
         // 同时推进已排序队列和 AsyncRead 队列。即使对端已无新 DATA，读取
         // 腾出的窗口仍会在下一次 tick 通知对端，避免零窗口永久停滞。
@@ -680,10 +673,15 @@ async fn run(
             last_ack_at = Instant::now();
         }
         if peer_terminated {
-            // Terminate 可能与读端回压同时到达，必须交完已确认的数据再 EOF。
+            if let Some(done) = barrier.take() {
+                let _ = done.send(Ok(()));
+            }
+            // Terminate 可能与读端回压同时到达，必须交完已确认的数据再 EOF；同时监听流关闭防止死锁。
             for data in delivered.drain(..) {
-                if tx.send(Ok(data)).await.is_err() {
-                    return Ok(());
+                tokio::select! {
+                    biased;
+                    _ = closing.notified() => return Ok(()),
+                    res = tx.send(Ok(data)) => if res.is_err() { return Ok(()); },
                 }
             }
             return Ok(());
@@ -699,22 +697,25 @@ async fn run(
             }
         }
         let first = first_unacked(&sent, pending.front().map_or(send_next, |seg| seg.number));
-        // 信用是绝对序号，选择确认产生的空洞不能放行窗口以外的新序号。
-        if sent.len() < control.limit()
-            && pending
-                .front()
-                .is_some_and(|s| seq_before(s.number, remote_window))
-        {
-            let mut seg = pending.pop_front().unwrap();
-            seg.sending_next = first;
-            seg.timestamp = elapsed_ms(started);
-            socket
-                .send(&seal(&put_data(conv, &seg), &mut header, key.as_ref())?)
-                .await?;
-            seg.received_at = Instant::now();
-            seg.transmitted = 1;
-            sent.push_back(Sent { seg, fast_acks: 0 });
-            continue;
+        // 信用是绝对序号，选择确认产生的空洞不能放行窗口以外的新序号；每轮最多连发 8 段再进 select! 避免饿死收包/ACK。
+        for _ in 0..8 {
+            if sent.len() < control.limit()
+                && pending
+                    .front()
+                    .is_some_and(|s| seq_before(s.number, remote_window))
+            {
+                let mut seg = pending.pop_front().unwrap();
+                seg.sending_next = first;
+                seg.timestamp = elapsed_ms(started);
+                socket
+                    .send(&seal(&put_data(conv, &seg), &mut header, key.as_ref())?)
+                    .await?;
+                seg.received_at = Instant::now();
+                seg.transmitted = 1;
+                sent.push_back(Sent { seg, fast_acks: 0 });
+            } else {
+                break;
+            }
         }
         tokio::select! {
             _ = tx.closed() => return Ok(()),
@@ -773,17 +774,18 @@ async fn run(
                     match seg.command {
                         CMD_DATA => {
                             let offset = seg.number.wrapping_sub(receive_next);
-                            // 窗口内（含已经通告过、之后又收缩的部分）的新包都收下；内存仍有界：
-                            // 乱序缓存与待读队列各自不超过一个接收窗口。
-                            if offset < advertised.wrapping_sub(receive_next)
+                            let seg_ts = seg.timestamp;
+                            // 窗口内（含已经通告过、之后又收缩的部分）的非空新包收下；跳过 0 长度 DATA 防止被读端误判为 EOF。
+                            if !seg.payload.is_empty()
+                                && offset < advertised.wrapping_sub(receive_next)
                                 && recv.len() < max_recv
                                 && delivered.len() <= max_recv
                             {
-                                recv.entry(seg.number).or_insert(seg.clone());
+                                recv.entry(seg.number).or_insert(seg);
                             }
                             // 旧 DATA 的重传也要得到确认（修复 ACK 丢失），一样合并到下一个确认里。
                             ack_count += 1;
-                            ack_timestamp = seg.timestamp;
+                            ack_timestamp = seg_ts;
                             mark_ack!();
                         }
                         CMD_ACK => {
@@ -793,21 +795,35 @@ async fn run(
                             if seq_before(remote_window, seg.sending_next) {
                                 remote_window = seg.sending_next;
                             }
-                            let mut selective: Vec<u32> = seg.payload.chunks_exact(4)
-                                .map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect();
-                            // 每个数据报都会收到一个确认，在途窗口最多 1024 段：线性查找是「段数 × 确认数」，二分查找便宜得多
+                            selective.clear();
+                            selective.extend(
+                                seg.payload
+                                    .chunks_exact(4)
+                                    .map(|c| u32::from_be_bytes(c.try_into().unwrap())),
+                            );
                             selective.sort_unstable();
-                            let acknowledged = |item: &Sent| seq_before(item.seg.number, seg.number)
-                                || selective.binary_search(&item.seg.number).is_ok();
                             let now_ms = elapsed_ms(started);
-                            let sample = sent.iter().find(|item| acknowledged(item)
-                                && item.seg.transmitted == 1 && item.seg.timestamp == seg.timestamp)
-                                .map(|_| now_ms.wrapping_sub(seg.timestamp));
-                            let max_ack = sent.iter().filter(|item| acknowledged(item))
-                                .map(|item| item.seg.number).next_back();
-                            let before = sent.len();
-                            sent.retain(|item| !acknowledged(item));
-                            control.ack(before - sent.len(), sample);
+                            let mut sample = None;
+                            let mut max_ack = None;
+                            let mut acked_count = 0usize;
+                            sent.retain(|item| {
+                                let is_ack = seq_before(item.seg.number, seg.number)
+                                    || selective.binary_search(&item.seg.number).is_ok();
+                                if is_ack {
+                                    acked_count += 1;
+                                    if sample.is_none()
+                                        && item.seg.transmitted == 1
+                                        && item.seg.timestamp == seg.timestamp
+                                    {
+                                        sample = Some(now_ms.wrapping_sub(seg.timestamp));
+                                    }
+                                    max_ack = Some(item.seg.number);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            control.ack(acked_count, sample);
                             if let Some(max_ack) = max_ack {
                                 for item in &mut sent {
                                     if seq_before(item.seg.number, max_ack) {
@@ -842,9 +858,12 @@ async fn run(
                 let rto = Duration::from_millis(u64::from(control.rto_ms));
                 let first = first_unacked(&sent, pending.front().map_or(send_next, |seg| seg.number));
                 let mut loss = false;
+                let mut timed_out = false;
                 for item in &mut sent {
-                    if now.duration_since(item.seg.received_at) >= rto || item.fast_acks >= 3 {
+                    let is_rto = now.duration_since(item.seg.received_at) >= rto;
+                    if is_rto || item.fast_acks >= 3 {
                         loss = true;
+                        timed_out |= is_rto;
                         item.fast_acks = 0;
                         if item.seg.transmitted >= 16 {
                             return Err(io::Error::new(io::ErrorKind::TimedOut, "mKCP retry budget exhausted"));
@@ -856,7 +875,7 @@ async fn run(
                         socket.send(&seal(&put_data(conv, &item.seg), &mut header, key.as_ref())?).await?;
                     }
                 }
-                if loss { control.loss(); }
+                if loss { control.loss(timed_out); }
                 if last_incoming.elapsed() > Duration::from_secs(30) {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "mKCP peer idle timeout"));
                 }
@@ -880,7 +899,7 @@ fn elapsed_ms(since: Instant) -> u32 {
 pub struct KcpStream {
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
-    current: Vec<u8>,
+    current: bytes::Bytes,
     closed: bool,
     reserve: Option<ReserveFuture>,
     max_write: usize,
@@ -916,7 +935,7 @@ impl KcpStream {
             closing,
             tx,
             rx,
-            current: Vec::new(),
+            current: bytes::Bytes::new(),
             closed: false,
             reserve: None,
             max_write: mss,
@@ -975,7 +994,7 @@ impl AsyncRead for KcpStream {
         if !self.current.is_empty() {
             let n = self.current.len().min(buf.remaining());
             buf.put_slice(&self.current[..n]);
-            self.current.drain(..n);
+            bytes::Buf::advance(&mut self.current, n);
             return Poll::Ready(Ok(()));
         }
         if self.closed {
@@ -987,10 +1006,10 @@ impl AsyncRead for KcpStream {
                     self.closed = true;
                     return Poll::Ready(Ok(()));
                 }
-                self.current = data;
+                self.current = bytes::Bytes::from(data);
                 let n = self.current.len().min(buf.remaining());
                 buf.put_slice(&self.current[..n]);
-                self.current.drain(..n);
+                bytes::Buf::advance(&mut self.current, n);
                 Poll::Ready(Ok(()))
             }
             Some(Err(error)) => {
@@ -1022,32 +1041,17 @@ impl AsyncWrite for KcpStream {
         // 每个命令只承载一个 mKCP segment，避免后台任务在窗口满载时丢弃同一
         // 次写入的后续分片；调用方会在下一次 poll_write 继续提交余下字节。
         let n = data.len().min(self.max_write);
-        if self.reserve.is_none() {
-            self.reserve = Some(Box::pin(self.tx.clone().reserve_owned()));
-        }
-        match self
-            .reserve
-            .as_mut()
-            .expect("reserve future")
-            .as_mut()
-            .poll(cx)
-        {
-            Poll::Ready(Ok(permit)) => {
-                self.reserve = None;
-                permit.send(Command::Write(data[..n].to_vec()));
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Err(_)) => {
-                self.closed = true;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "mKCP transport closed",
-                )))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        let permit = ready!(self.poll_permit(cx))?;
+        permit.send(Command::Write(data[..n].to_vec()));
+        Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mKCP transport closed",
+            )));
+        }
         if self.write_closed {
             return Poll::Ready(Ok(()));
         }
@@ -1067,6 +1071,12 @@ impl AsyncWrite for KcpStream {
         }))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mKCP transport closed",
+            )));
+        }
         if self.write_closed && self.shutdown_wait.is_none() {
             return Poll::Ready(Ok(()));
         }
@@ -1102,6 +1112,7 @@ impl KcpStream {
             }
             Err(_) => {
                 self.reserve = None;
+                self.closed = true;
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "mKCP transport closed",
@@ -1125,17 +1136,11 @@ mod tests {
         }
     }
     impl PacketIo for IdlePacketIo {
-        fn send<'a>(
-            &'a self,
-            _: &'a [u8],
-        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-            Box::pin(async { Ok(()) })
+        async fn send(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
         }
-        fn recv<'a>(
-            &'a mut self,
-            _: &'a mut [u8],
-        ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-            Box::pin(std::future::pending())
+        async fn recv(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            std::future::pending().await
         }
     }
     #[tokio::test]
@@ -1166,7 +1171,7 @@ mod tests {
         assert_eq!(control.limit(), 8);
         control.ack(8, Some(30));
         assert_eq!(control.limit(), 16);
-        control.loss();
+        control.loss(true);
         assert_eq!(control.limit(), 8);
         control.ack(8, Some(50));
         assert_eq!(control.limit(), 9);
@@ -1176,7 +1181,7 @@ mod tests {
         assert!(control.limit() <= 32);
         assert_eq!(control.rto_ms, 3000);
         let mut disabled = SendControl::new(false, 32, 10);
-        disabled.loss();
+        disabled.loss(true);
         assert_eq!(disabled.limit(), 32);
     }
     #[test]

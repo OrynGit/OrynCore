@@ -108,7 +108,7 @@ fn read_config(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
-fn data_dir(args: &Args) -> Result<PathBuf, String> {
+fn data_dir(args: &Args, create: bool) -> Result<PathBuf, String> {
     let dir = match &args.data_dir {
         Some(d) => d.clone(),
         None => args
@@ -119,7 +119,10 @@ fn data_dir(args: &Args) -> Result<PathBuf, String> {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from(".")),
     };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create data dir {}: {e}", dir.display()))?;
+    if create {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create data dir {}: {e}", dir.display()))?;
+    }
     Ok(dir)
 }
 
@@ -142,7 +145,6 @@ fn engine_options(desktop: &DesktopSettings, data_dir: &Path) -> Vec<u8> {
     let mut options = json!({
         "data_dir": data_dir,
         "local_proxy": local_proxy_json(desktop),
-        "system_version": std::env::consts::OS,
     });
     // 桌面额度只在 macOS / Linux 上存在（见 oryn_core::ResourceProfile）
     if cfg!(any(target_os = "macos", target_os = "linux")) {
@@ -171,23 +173,23 @@ fn engine_options(desktop: &DesktopSettings, data_dir: &Path) -> Vec<u8> {
     serde_json::to_vec(&options).expect("options serialize")
 }
 
-fn load(args: &Args) -> Result<(String, DesktopSettings, Engine), String> {
+fn load(args: &Args, create_dir: bool) -> Result<(PathBuf, DesktopSettings, Engine), String> {
     let text = read_config(&args.config)?;
     let desktop = parse_desktop(&text).map_err(|e| format!("invalid config: {e}"))?;
     for w in &desktop.warnings {
         log::warn!("{w}");
     }
-    let dir = data_dir(args)?;
+    let dir = data_dir(args, create_dir)?;
     let engine = Engine::new(text.as_bytes(), &engine_options(&desktop, &dir))
         .map_err(|e| format!("invalid config: {e}"))?;
     for w in engine.warnings() {
         log::warn!("{w}");
     }
-    Ok((text, desktop, engine))
+    Ok((dir, desktop, engine))
 }
 
 fn check(args: &Args) -> Result<(), String> {
-    let (_, desktop, _) = load(args)?;
+    let (_, desktop, _) = load(args, false)?;
     let mode = match &desktop.tun {
         Some(t) => format!("TUN ({})", t.device.as_deref().unwrap_or("default device")),
         None => "proxy only".into(),
@@ -241,8 +243,7 @@ fn block_signals() -> mpsc::Receiver<Signal> {
 }
 
 fn run(args: &Args, signals: mpsc::Receiver<Signal>) -> Result<(), String> {
-    let (_, desktop, mut engine) = load(args)?;
-    let state_dir = data_dir(args)?;
+    let (state_dir, desktop, mut engine) = load(args, true)?;
     // 先建 TUN 与路由，再设出站防回环，最后启动 Engine：Core 启动期间的下载已经带标记 / 绑定
     let tunnel = match &desktop.tun {
         Some(tun) => Some(
@@ -280,6 +281,8 @@ fn run(args: &Args, signals: mpsc::Receiver<Signal>) -> Result<(), String> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err("signal thread exited".into()),
         }
     };
+    // 先释放接收端，让停机期间收到的第二次退出信号立即经由信号线程强制退出。
+    drop(signals);
     engine.stop();
     // 停止监测，再删路由规则并关闭 TUN（Linux 上两者都有 Drop；其他平台是空壳）
     #[allow(clippy::drop_non_drop)]
@@ -316,6 +319,9 @@ fn reload(engine: &Engine, args: &Args, current: &mut DesktopSettings) {
             return;
         }
     };
+    for w in &next.warnings {
+        log::warn!("{w}");
+    }
     let (tun_changed, local_proxy_changed) = desktop_diff(current, &next);
     if tun_changed {
         log::warn!("tun, routing-mark and interface-name changes take effect after a restart");
@@ -329,6 +335,11 @@ fn reload(engine: &Engine, args: &Args, current: &mut DesktopSettings) {
             log::error!("reload failed: {e}");
         }
         return;
+    }
+    if let Some(warnings) = reply.get("warnings").and_then(|w| w.as_array()) {
+        for w in warnings.iter().filter_map(|v| v.as_str()) {
+            log::warn!("{w}");
+        }
     }
     log::info!("config reloaded from {}", args.config.display());
     if local_proxy_changed {

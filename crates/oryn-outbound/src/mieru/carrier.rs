@@ -119,10 +119,23 @@ impl Carrier {
             let stop = carrier.stop.clone();
             tokio::spawn(async move {
                 let work = async {
+                    let expected_ip = peer.ip().to_canonical();
+                    let expected_port = peer.port();
                     let mut buf = [0; 1501];
                     loop {
-                        let (n, from) = socket.recv_from(&mut buf).await?;
-                        if from != peer {
+                        let (n, from) = match socket.recv_from(&mut buf).await {
+                            Ok(v) => v,
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        if from.ip().to_canonical() != expected_ip || from.port() != expected_port {
                             continue;
                         }
                         let Ok(frame) = recv_codec.decode(&buf[..n]) else {
@@ -183,9 +196,26 @@ impl Carrier {
                         let Some(c) = weak.upgrade() else {
                             break;
                         };
-                        let tx = c.sessions.lock().unwrap().get(&frame.id).cloned();
+                        let id = frame.id;
+                        let tx = c.sessions.lock().unwrap().get(&id).cloned();
                         if let Some(tx) = tx {
-                            let _ = tx.send(frame).await;
+                            // 仅本会话活跃时无限背压（与 TCP 零窗口一致）；共享载体上存在其他会话时，
+                            // 停滞超过 10 秒踢出该慢流，避免单条死流永久卡住共享 TCP 读驱动。
+                            let send = tx.send(frame);
+                            tokio::pin!(send);
+                            loop {
+                                tokio::select! {
+                                    _ = &mut send => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                                        let mut sessions = c.sessions.lock().unwrap();
+                                        if sessions.keys().any(|other| *other != id) {
+                                            sessions.remove(&id);
+                                            let _ = c.send.try_send(Frame::new(4, id, 0, vec![]));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok::<_, io::Error>(())

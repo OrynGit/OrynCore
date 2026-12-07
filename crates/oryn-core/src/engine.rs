@@ -327,10 +327,14 @@ impl Engine {
 
     /// 执行一条控制命令（JSON），返回 JSON。
     pub fn command(&self, request: &[u8]) -> Value {
-        if serde_json::from_slice::<Value>(request).ok().is_some_and(|v| v["cmd"] == "virtual_interface_plan") {
+        let req: Value = match serde_json::from_slice(request) {
+            Ok(v) => v,
+            Err(e) => return json!({ "error": format!("invalid command JSON: {e}") }),
+        };
+        if req.get("cmd").and_then(Value::as_str) == Some("virtual_interface_plan") {
             return json!(self.virtual_interface_plan());
         }
-        run_command(self.handle().as_ref(), request)
+        run_command_value(self.handle().as_ref(), req)
     }
 
     pub fn stop(&mut self) {
@@ -358,6 +362,10 @@ pub fn run_command(handle: Option<&EngineHandle>, request: &[u8]) -> Value {
         Ok(v) => v,
         Err(e) => return json!({ "error": format!("invalid command JSON: {e}") }),
     };
+    run_command_value(handle, req)
+}
+
+fn run_command_value(handle: Option<&EngineHandle>, req: Value) -> Value {
     match req.get("cmd").and_then(Value::as_str) {
         Some("version") => return json!({ "version": crate::VERSION }),
         Some("logs") => {
@@ -537,6 +545,7 @@ async fn event_loop(
                         for p in &batch {
                             ctx.stack.input_packet(p);
                         }
+                        ctx.stack.flush_acks();
                         if ctx.stack.has_pending_dispatch() {
                             dispatch(&ctx);
                         }
@@ -758,7 +767,14 @@ fn dispatch_command(ctx: &Rc<EngineCtx>, req: Value, reply: std_mpsc::SyncSender
         let _ = reply.send(json!({"error": "engine is busy"}));
         return;
     };
+    struct ReloadCompileGuard(Rc<EngineCtx>);
+    impl Drop for ReloadCompileGuard {
+        fn drop(&mut self) {
+            self.0.reload_compiling.set(false);
+        }
+    }
     ctx.reload_compiling.set(true);
+    let compile_guard = ReloadCompileGuard(ctx.clone());
     let revisions = (ctx.selection_revision.get(), ctx.mode_revision.get());
     let text = text.to_owned();
     let overlay = req.get("inspection_config").and_then(Value::as_str).map(str::to_owned);
@@ -771,6 +787,7 @@ fn dispatch_command(ctx: &Rc<EngineCtx>, req: Value, reply: std_mpsc::SyncSender
     });
     let c = ctx.clone();
     tokio::task::spawn_local(async move {
+        let compile_guard = compile_guard;
         let mut req = req;
         let result = match work.await {
             Ok(result) => {
@@ -784,10 +801,19 @@ fn dispatch_command(ctx: &Rc<EngineCtx>, req: Value, reply: std_mpsc::SyncSender
         // 有维护事件时保留本地单飞槽，等待有效 prepare 完成后合并一次补偿。
         if c.reload_provider_dirty.get() || c.reload_modules_dirty.get() {
             while c.pending_reload.borrow().as_ref().is_some_and(|p| !p.is_finished()) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                let notified = c.pending_reload_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !c.pending_reload.borrow().as_ref().is_some_and(|p| !p.is_finished()) {
+                    break;
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
             }
         }
-        c.reload_compiling.set(false);
+        drop(compile_guard);
         let providers = c.reload_provider_dirty.replace(false);
         let modules = c.reload_modules_dirty.replace(false);
         if providers && c.config_source.borrow().is_some() {
@@ -832,14 +858,19 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
     match str_arg(req, "cmd").unwrap_or("") {
         #[cfg(feature = "inspection")]
         "script_status" => {
-            json!({"scripts":state.http_plan.scripts.iter().map(|s|json!({"name":s.name,"kind":s.kind,"result":state.scripts.results.lock().unwrap().get(&s.name).cloned()})).collect::<Vec<_>>() })
+            let results = state
+                .scripts
+                .results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            json!({"scripts":state.http_plan.scripts.iter().map(|s|json!({"name":s.name,"kind":s.kind,"result":results.get(&s.name).cloned()})).collect::<Vec<_>>() })
         }
         #[cfg(not(feature = "inspection"))]
         "script_status" => json!({"scripts": []}),
         "events" => json!({ "events": crate::events::drain() }),
         #[cfg(feature = "inspection")]
         "script_notifications" => {
-            json!({"notifications":state.scripts.notifications.lock().unwrap().drain(..).collect::<Vec<_>>()})
+            json!({"notifications":state.scripts.notifications.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect::<Vec<_>>()})
         }
         #[cfg(not(feature = "inspection"))]
         "script_notifications" => json!({"notifications": []}),
@@ -961,14 +992,20 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
             let with_history = req.get("history").and_then(Value::as_bool).unwrap_or(false);
             let mut connections = ctx.conns.snapshot(limit, with_history);
-            for connection in &mut connections {
-                connection.server = state
+            if !connections.is_empty() {
+                let servers: std::collections::HashMap<&str, Option<&oryn_config::TargetAddr>> = state
                     .config
                     .outbounds
                     .iter()
-                    .find(|o| o.name == connection.outbound)
-                    .and_then(|o| o.kind.server_addr())
-                    .map(ToString::to_string);
+                    .map(|o| (o.name.as_str(), o.kind.server_addr()))
+                    .collect();
+                for connection in &mut connections {
+                    connection.server = servers
+                        .get(connection.outbound.as_str())
+                        .copied()
+                        .flatten()
+                        .map(ToString::to_string);
+                }
             }
             json!({ "connections": connections })
         }
@@ -1121,9 +1158,12 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 .unwrap_or_else(|| ctx.proxy_test_url())
                 .to_string();
-            if health::begin_proxy_probe() {
+            if let Some(generation) = health::begin_proxy_probe() {
                 let routing = state.routing.clone();
-                state.spawn(async move { health::run_proxy_probe(routing, url, timeout).await });
+                let dns = ctx.dns.clone();
+                state.spawn(async move {
+                    health::run_proxy_probe(routing, dns, url, timeout, generation).await
+                });
             }
             json!({ "ok": true })
         }
@@ -1220,8 +1260,11 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                     oryn_config::ProxyProviderSource::Http { .. } => {
                         let (c, s) = (ctx.clone(), state.clone());
                         state.spawn(async move {
-                            if let Ok(true) = crate::proxy_providers::download(&c, &s, i).await {
-                                crate::proxy_providers::schedule_reload(&c);
+                            let loaded = s.config.proxy_providers.get(i).is_some_and(|p| p.loaded);
+                            if let Ok(changed) = crate::proxy_providers::download(&c, &s, i).await {
+                                if changed || !loaded {
+                                    crate::proxy_providers::schedule_reload(&c);
+                                }
                             }
                         });
                     }
@@ -1360,8 +1403,11 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                     if !updating {
                         let (c, s) = (ctx.clone(), state.clone());
                         state.spawn(async move {
-                            if let Ok(true) = crate::proxy_providers::download(&c, &s, i).await {
-                                crate::proxy_providers::schedule_reload(&c);
+                            let loaded = s.config.proxy_providers.get(i).is_some_and(|p| p.loaded);
+                            if let Ok(changed) = crate::proxy_providers::download(&c, &s, i).await {
+                                if changed || !loaded {
+                                    crate::proxy_providers::schedule_reload(&c);
+                                }
                             }
                         });
                     }
@@ -1425,15 +1471,12 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                 ctx.apply_partial(config);
                 crate::scripts::event(&ctx.state(), "profile-reloaded");
             } else {
-                if let Some(previous) = ctx.pending_reload.borrow_mut().take() {
-                    previous.abort();
-                }
                 let c = ctx.clone();
-                *ctx.pending_reload.borrow_mut() = Some(tokio::task::spawn_local(async move {
+                ctx.replace_pending_reload(async move {
                     let prepared = crate::modules::prepare_for_apply(&c, config).await;
                     c.apply_prepared_partial(prepared);
                     crate::scripts::event(&c.state(), "profile-reloaded");
-                }));
+                });
             }
             json!({
                 "ok": true,
@@ -1473,10 +1516,11 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             if let Some(prefer) = req.get("proxy_prefer_ipv6").and_then(Value::as_bool) {
                 ctx.dns.set_proxy_prefer_ipv6(prefer);
             }
-            if let (Some(support), Some(prefer)) = (
-                req.get("ipv6_support").and_then(Value::as_bool),
-                req.get("prefer_ipv6").and_then(Value::as_bool),
-            ) {
+            let ipv6_support = req.get("ipv6_support").and_then(Value::as_bool);
+            let prefer_ipv6 = req.get("prefer_ipv6").and_then(Value::as_bool);
+            if ipv6_support.is_some() || prefer_ipv6.is_some() {
+                let support = ipv6_support.unwrap_or_else(|| ctx.dns.target_ipv6_supported());
+                let prefer = prefer_ipv6.unwrap_or_else(|| ctx.dns.target_prefer_ipv6());
                 ctx.dns.set_target_ipv6(support, prefer);
                 ctx.state().router().set_ipv6_support(support);
             }
@@ -1608,14 +1652,11 @@ fn finish_reload(ctx: &Rc<EngineCtx>, req: &Value, result: Result<RuntimeConfig,
                     ctx.module_retry_attempt.set(0);
                     *ctx.module_retry_specs.borrow_mut() = None;
                     let c = ctx.clone();
-                    if let Some(previous) = ctx.pending_reload.borrow_mut().take() {
-                        previous.abort();
-                    }
-                    *ctx.pending_reload.borrow_mut() = Some(tokio::task::spawn_local(async move {
+                    ctx.replace_pending_reload(async move {
                         let prepared = crate::modules::prepare_for_apply(&c, config).await;
                         c.apply_prepared(prepared);
                         crate::scripts::event(&c.state(), "profile-reloaded");
-                    }));
+                    });
                     info!("configuration reload scheduled");
                     json!({ "ok": true, "warnings": warnings })
                 }
@@ -1979,6 +2020,48 @@ mod utun_tests {
         assert_eq!(after["lwip_mem"]["used"].as_u64().unwrap(), 0);
         assert_eq!(after["lwip_mem"]["mapped"].as_u64().unwrap(), 0);
         engine.stop();
+    }
+
+    #[test]
+    fn apply_settings_updates_single_ipv6_fields() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let config = oryn_config::parse_config("rules: ['MATCH,DIRECT']").unwrap();
+            let ctx = EngineCtx::new(
+                LwipStack::new(1500).unwrap(),
+                config,
+                EngineOptions {
+                    ipv6_support: true,
+                    prefer_ipv6: false,
+                    ..Default::default()
+                },
+                Arc::new(Stats::default()),
+            );
+            assert!(ctx.dns.target_ipv6_supported());
+            assert!(!ctx.dns.target_prefer_ipv6());
+
+            // 仅传 ipv6_support 时必须生效，且保留 prefer_ipv6。
+            let r = handle_command(&ctx, &json!({"cmd":"apply_settings","ipv6_support":false}));
+            assert_eq!(r["ok"], true);
+            assert!(!ctx.dns.target_ipv6_supported());
+            assert!(!ctx.dns.target_prefer_ipv6());
+
+            // 仅传 prefer_ipv6 时保留 ipv6_support。
+            let r = handle_command(&ctx, &json!({"cmd":"apply_settings","prefer_ipv6":true}));
+            assert_eq!(r["ok"], true);
+            assert!(!ctx.dns.target_ipv6_supported());
+            assert!(ctx.dns.target_prefer_ipv6());
+
+            // 再单独打开 ipv6_support，prefer_ipv6 保持为 true。
+            let r = handle_command(&ctx, &json!({"cmd":"apply_settings","ipv6_support":true}));
+            assert_eq!(r["ok"], true);
+            assert!(ctx.dns.target_ipv6_supported());
+            assert!(ctx.dns.target_prefer_ipv6());
+        });
     }
 }
 

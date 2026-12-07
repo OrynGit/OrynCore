@@ -7,7 +7,7 @@
 mod udpgw;
 use std::io;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,12 +16,16 @@ use ring::rand::{SecureRandom, SystemRandom};
 use russh::client;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 
-use crate::{BoxStream, Dialer, Outbound, PacketConn};
+use crate::{
+    slots::{HeldStream, Slots},
+    with_timeout, BoxStream, Dialer, Outbound, PacketConn, SessionControl,
+};
 
 /// 每个通道的接收窗口：并发通道数 × 窗口决定最坏情况的内存占用。
 /// 512 KiB 时单流吞吐明显受限（arm64 实测 2 MiB 提升约 85%），故取 2 MiB；
-/// 32 通道 × 2 MiB ≈ 64 MiB 最坏情况，仍受出站级信号量约束。
+/// 32 通道 × 2 MiB ≈ 64 MiB 最坏情况，受 `tcp_slots` 上限约束。
 const CHANNEL_WINDOW: u32 = 2 * 1024 * 1024;
+const MAX_TCP_CHANNELS: usize = 32;
 /// 通道消息缓冲：32 时多流易反压抖动，100（russh 默认）实测更稳。
 const CHANNEL_BUFFER: usize = 100;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -105,12 +109,14 @@ pub(crate) struct SshOutbound {
     spec: SshSpec,
     dialer: Arc<dyn Dialer>,
     resolver: Arc<dyn crate::Resolver>,
+    tcp_slots: Slots,
     udp_slots: Arc<tokio::sync::Semaphore>,
     key: Option<Arc<PrivateKey>>,
     host_keys: Arc<Vec<PublicKey>>,
     known_hosts: Option<std::path::PathBuf>,
     config: Arc<client::Config>,
-    session: tokio::sync::Mutex<Option<Arc<client::Handle<Verifier>>>>,
+    session: Arc<StdMutex<Option<Arc<client::Handle<Verifier>>>>>,
+    connect_flight: tokio::sync::Mutex<()>,
 }
 
 /// 按失败原因映射错误类型，上层据此决定是否重试：主机公钥不符是 PermissionDenied，
@@ -192,6 +198,7 @@ impl SshOutbound {
         Ok(Arc::new(Self {
             name,
             resolver,
+            tcp_slots: Slots::default(),
             udp_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             spec,
             dialer,
@@ -199,7 +206,8 @@ impl SshOutbound {
             host_keys: Arc::new(host_keys),
             known_hosts: data_dir.map(|dir| dir.join(KNOWN_HOSTS)),
             config: Arc::new(config),
-            session: tokio::sync::Mutex::new(None),
+            session: Arc::new(StdMutex::new(None)),
+            connect_flight: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -221,12 +229,12 @@ impl SshOutbound {
             let hash = handle
                 .best_supported_rsa_hash()
                 .await
-                .map_err(io::Error::other)?
+                .map_err(|e| ssh_error("ssh auth hash", e))?
                 .flatten();
             let result = handle
                 .authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(key.clone(), hash))
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(|e| ssh_error("ssh publickey auth", e))?;
             if result.success() {
                 return Ok(handle);
             }
@@ -235,7 +243,7 @@ impl SshOutbound {
             let result = handle
                 .authenticate_password(user, password.clone())
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(|e| ssh_error("ssh password auth", e))?;
             if result.success() {
                 return Ok(handle);
             }
@@ -246,21 +254,74 @@ impl SshOutbound {
         ))
     }
 
-    /// 复用现有连接；它已关闭（或 `fresh`）则重新握手。并发 Flow 等同一次握手。
-    async fn session(&self, fresh: bool) -> io::Result<Arc<client::Handle<Verifier>>> {
-        let mut guard = self.session.lock().await;
-        if let Some(handle) = guard.as_ref() {
-            if !fresh && !handle.is_closed() {
-                return Ok(handle.clone());
-            }
+    /// 复用现有连接；它已关闭（或等于调用方刚失败的 `failed`）则重新握手。并发 Flow 等同一次握手。
+    async fn session(
+        &self,
+        failed: Option<&Arc<client::Handle<Verifier>>>,
+    ) -> io::Result<Arc<client::Handle<Verifier>>> {
+        let usable = |h: &Arc<client::Handle<Verifier>>| {
+            !h.is_closed() && failed.is_none_or(|bad| !Arc::ptr_eq(h, bad))
+        };
+        if let Some(handle) = self.session.lock().unwrap().as_ref().filter(|h| usable(h)) {
+            return Ok(handle.clone());
         }
-        *guard = None;
+        let _flight = self.connect_flight.lock().await;
+        if let Some(handle) = self.session.lock().unwrap().as_ref().filter(|h| usable(h)) {
+            return Ok(handle.clone());
+        }
+        *self.session.lock().unwrap() = None;
         let handle = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.handshake())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ssh handshake timed out"))??;
         let handle = Arc::new(handle);
-        *guard = Some(handle.clone());
+        *self.session.lock().unwrap() = Some(handle.clone());
         Ok(handle)
+    }
+
+    async fn open_channel(&self, target: &TargetAddr) -> io::Result<BoxStream> {
+        let (host, port) = match target {
+            TargetAddr::Domain(host, port) => (host.clone(), *port),
+            TargetAddr::Ip(addr) => (addr.ip().to_string(), addr.port()),
+        };
+        let mut failed: Option<Arc<client::Handle<Verifier>>> = None;
+        loop {
+            let handle = self.session(failed.as_ref()).await?;
+            match with_timeout(
+                async {
+                    handle
+                        .channel_open_direct_tcpip(host.clone(), u32::from(port), "127.0.0.1", 0)
+                        .await
+                        .map_err(|err| ssh_error("ssh direct-tcpip", err))
+                },
+                "ssh direct-tcpip",
+            )
+            .await
+            {
+                Ok(channel) => return Ok(Box::new(channel.into_stream())),
+                // 连接已断（网络切换、服务端重启）：仅当尚未重连过时重新握手一次
+                Err(_) if handle.is_closed() && failed.is_none() => failed = Some(handle),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+struct SshControl(Arc<StdMutex<Option<Arc<client::Handle<Verifier>>>>>);
+impl SshControl {
+    fn clear(&self) {
+        self.0.lock().unwrap().take();
+    }
+}
+impl SessionControl for SshControl {
+    fn on_network_changed(&self) {
+        self.clear();
+    }
+    fn on_sleep(&self) {}
+    fn on_wake(&self) {
+        self.clear();
+    }
+    fn on_config_replaced(&self) {
+        self.clear();
     }
 }
 
@@ -273,26 +334,17 @@ impl Outbound for SshOutbound {
         "ssh"
     }
     fn session_control(&self) -> Option<Arc<dyn crate::SessionControl>> {
-        None
+        Some(Arc::new(SshControl(self.session.clone())))
     }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
-        let (host, port) = match target {
-            TargetAddr::Domain(host, port) => (host.clone(), *port),
-            TargetAddr::Ip(addr) => (addr.ip().to_string(), addr.port()),
-        };
-        let mut fresh = false;
-        loop {
-            let handle = self.session(fresh).await?;
-            match handle
-                .channel_open_direct_tcpip(host.clone(), u32::from(port), "127.0.0.1", 0)
-                .await
-            {
-                Ok(channel) => return Ok(Box::new(channel.into_stream())),
-                // 连接已断（网络切换、服务端重启）：重新握手一次
-                Err(_) if handle.is_closed() && !fresh => fresh = true,
-                Err(err) => return Err(ssh_error("ssh direct-tcpip", err)),
-            }
-        }
+        let slot = self.tcp_slots.acquire(MAX_TCP_CHANNELS).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "SSH TCP channel limit reached",
+            )
+        })?;
+        let stream = self.open_channel(target).await?;
+        Ok(HeldStream::boxed(stream, slot))
     }
     async fn bind_udp(&self, _: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
         let gateway = self.spec.udp_gateway.ok_or_else(|| {
@@ -305,7 +357,7 @@ impl Outbound for SshOutbound {
             .map_err(|_| io::Error::other("SSH UDP gateway channel limit reached"))?;
         let stream = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            self.connect_tcp(&TargetAddr::Ip(gateway.server)),
+            self.open_channel(&TargetAddr::Ip(gateway.server)),
         )
         .await
         .map_err(|_| {

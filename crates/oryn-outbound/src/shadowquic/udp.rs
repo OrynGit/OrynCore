@@ -2,7 +2,11 @@
 // @ 88dcbf7f1614a67c3b36b848ee3592dfa92ada36。Copyright (C) MetaCubeX contributors.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Modified for Oryn: 所有映射、未知 ID 暂存、后台任务和队列均有硬上限。
-use crate::{slots::Slot, PacketConn, Resolver};
+use crate::{
+    inbox::{self, Inbox},
+    slots::Slot,
+    PacketConn, Resolver,
+};
 use async_trait::async_trait;
 use oryn_config::TargetAddr;
 use oryn_protocol::socks5;
@@ -17,7 +21,7 @@ use std::{
 };
 use tokio::{
     io::AsyncReadExt,
-    sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify},
+    sync::{oneshot, Mutex as AsyncMutex},
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
@@ -28,9 +32,10 @@ mod lifecycle_tests;
 const MAX_IDS: usize = 512;
 const MAX_DESTINATIONS: usize = 128;
 const MAX_PAYLOAD: usize = 8192;
+type RecvInbox = Arc<Inbox<(Vec<u8>, TargetAddr)>>;
 struct Receiver {
     id: u64,
-    tx: mpsc::Sender<(Vec<u8>, TargetAddr)>,
+    inbox: RecvInbox,
     stop: CancellationToken,
 }
 struct Route {
@@ -56,7 +61,6 @@ struct Routes {
 pub(super) struct Hub {
     pub conn: quinn::Connection,
     routes: Mutex<Routes>,
-    notify: Notify,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     next: AtomicU64,
 }
@@ -72,7 +76,6 @@ impl Hub {
         let hub = Arc::new(Self {
             conn: conn.clone(),
             routes: Mutex::new(Routes::default()),
-            notify: Notify::new(),
             tasks: Mutex::new(Vec::new()),
             next: AtomicU64::new(1),
         });
@@ -114,7 +117,7 @@ impl Hub {
                                             if n > MAX_PAYLOAD { break; }
                                             let mut data = vec![0; n];
                                             if stream.read_exact(&mut data).await.is_err() { break; }
-                                            let _ = receiver.tx.try_send((data, target.clone()));
+                                            let _ = receiver.inbox.try_send_sized((data, target.clone()), n);
                                         }
                                     };
                                     tokio::select! {
@@ -150,7 +153,10 @@ impl Hub {
         let mut r = self.routes.lock().unwrap();
         if let Some(route) = r.recv.get(&id) {
             if let Some(receiver) = route.receiver.upgrade() {
-                let _ = receiver.tx.try_send((data, route.target.clone()));
+                let target = route.target.clone();
+                let bytes = data.len();
+                drop(r);
+                let _ = receiver.inbox.try_send_sized((data, target), bytes);
             }
             return;
         }
@@ -201,13 +207,13 @@ impl Hub {
                 continue;
             }
             if p.id == id {
-                let _ = receiver.tx.try_send((p.data, target.clone()));
+                let bytes = p.data.len();
+                let _ = receiver.inbox.try_send_sized((p.data, target.clone()), bytes);
             } else {
                 keep.push_back(p);
             }
         }
         r.pending = keep;
-        self.notify.notify_waiters();
         Ok(())
     }
     fn id(&self) -> io::Result<u16> {
@@ -227,13 +233,14 @@ impl Hub {
 }
 struct Writer {
     control: quinn::SendStream,
+    /// 按目的地址缓存已解析的 IP，避免域名目标每包触发 DNS 查询（受 MAX_DESTINATIONS 约束）。
+    resolved: HashMap<TargetAddr, TargetAddr>,
     ids: HashMap<TargetAddr, u16>,
     streams: HashMap<u16, quinn::SendStream>,
 }
 struct Packet {
     hub: Arc<Hub>,
     receiver: Arc<Receiver>,
-    read: AsyncMutex<mpsc::Receiver<(Vec<u8>, TargetAddr)>>,
     write: AsyncMutex<Writer>,
     task: JoinHandle<()>,
     uos: bool,
@@ -245,6 +252,7 @@ struct Packet {
 impl Drop for Packet {
     fn drop(&mut self) {
         self.receiver.stop.cancel();
+        self.receiver.inbox.close();
         self.task.abort();
         let writer = self.write.get_mut();
         let _ = writer.control.reset(0u32.into());
@@ -276,10 +284,13 @@ pub(super) async fn open(
         .write_all(&[if uos { 4 } else { 3 }, 1, 0, 0, 0, 0, 0, 0])
         .await
         .map_err(io::Error::other)?;
-    let (tx, rx) = mpsc::channel(8);
+    let inbox = Arc::new(Inbox::with_bytes(
+        inbox::SESSION_PACKETS,
+        inbox::SESSION_BYTES,
+    ));
     let receiver = Arc::new(Receiver {
         id: hub.next.fetch_add(1, Ordering::Relaxed),
-        tx,
+        inbox,
         stop: CancellationToken::new(),
     });
     let recv = receiver.clone();
@@ -297,14 +308,15 @@ pub(super) async fn open(
         };
         tokio::select! {_=recv.stop.cancelled()=>{},r=work=>{let _:io::Result<()>=r;}}
         recv.stop.cancel();
+        recv.inbox.close();
         let _ = incoming.stop(0u32.into());
     });
     Ok(Box::new(Packet {
         hub,
         receiver,
-        read: AsyncMutex::new(rx),
         write: AsyncMutex::new(Writer {
             control,
+            resolved: HashMap::new(),
             ids: HashMap::new(),
             streams: HashMap::new(),
         }),
@@ -324,6 +336,14 @@ impl Drop for CancelGuard {
     fn drop(&mut self) {
         if self.armed {
             self.stop.cancel();
+        }
+    }
+}
+struct StreamResetGuard(Option<quinn::SendStream>);
+impl Drop for StreamResetGuard {
+    fn drop(&mut self) {
+        if let Some(mut stream) = self.0.take() {
+            let _ = stream.reset(0u32.into());
         }
     }
 }
@@ -352,62 +372,93 @@ impl PacketConn for Packet {
                 "ShadowQUIC UDP payload exceeds carrier limit",
             ));
         }
-        let addresses = crate::resolve_target(self.resolver.as_ref(), target).await?;
-        let target = TargetAddr::Ip(addresses[0]);
+        let resolved_target = match target {
+            TargetAddr::Ip(_) => target.clone(),
+            TargetAddr::Domain(_, _) => {
+                let cached = self.write.lock().await.resolved.get(target).cloned();
+                if let Some(ip) = cached {
+                    ip
+                } else {
+                    let addresses = crate::resolve_target(self.resolver.as_ref(), target).await?;
+                    TargetAddr::Ip(addresses[0])
+                }
+            }
+        };
         let mut w = self.write.lock().await;
-        let id = if let Some(id) = w.ids.get(&target) {
-            *id
+        let (id, need_register) = if let Some(&id) = w.ids.get(&resolved_target) {
+            (id, false)
         } else {
             // 目的地满、ID 用尽只是这一个包失败，不能拆掉整个关联
             if w.ids.len() >= MAX_DESTINATIONS {
                 return Err(io::Error::other("ShadowQUIC destination limit reached"));
             }
-            self.hub.id()?
+            (self.hub.id()?, true)
         };
-        // 守卫只覆盖会写流的部分：控制流 / UoS 流上的部分写入（出错或被取消）会破坏帧边界，
-        // 这时整个关联必须作废；数据报发送失败只影响这一个包。
+        if matches!(target, TargetAddr::Domain(_, _))
+            && !w.resolved.contains_key(target)
+            && w.resolved.len() < MAX_DESTINATIONS
+        {
+            w.resolved.insert(target.clone(), resolved_target.clone());
+        }
+        // 守卫只覆盖会写已有流的部分：控制流 / UoS 流上的部分写入（出错或被取消）会破坏帧边界，
+        // 这时整个关联必须作废；open_uni() 与数据报发送失败不破坏任何帧边界。
         let mut guard = CancelGuard {
             stop: self.receiver.stop.clone(),
-            armed: true,
+            armed: false,
         };
-        if !w.ids.contains_key(&target) {
-            w.ids.insert(target.clone(), id);
-            let mut header = Vec::new();
-            socks5::encode_addr(&target, &mut header)?;
+        if need_register {
+            w.ids.insert(resolved_target.clone(), id);
+            let mut header = Vec::with_capacity(24);
+            socks5::encode_addr(&resolved_target, &mut header)?;
             header.extend_from_slice(&id.to_be_bytes());
+            guard.armed = true;
             w.control
                 .write_all(&header)
                 .await
                 .map_err(io::Error::other)?;
+            guard.armed = false;
         }
         if self.uos {
-            if let std::collections::hash_map::Entry::Vacant(e) = w.streams.entry(id) {
-                let mut stream = self.hub.conn.open_uni().await.map_err(io::Error::other)?;
-                stream
-                    .write_all(&id.to_be_bytes())
-                    .await
-                    .map_err(io::Error::other)?;
-                e.insert(stream);
-            }
-            let stream = w.streams.get_mut(&id).unwrap();
-            let mut packet = (buf.len() as u16).to_be_bytes().to_vec();
+            let stream = match w.streams.entry(id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    // open_uni 在 CancelGuard 外执行：被取消不损坏已注册控制流；新建流半写时仅 reset 本流。
+                    let stream = self.hub.conn.open_uni().await.map_err(io::Error::other)?;
+                    let mut reset_guard = StreamResetGuard(Some(stream));
+                    reset_guard
+                        .0
+                        .as_mut()
+                        .unwrap()
+                        .write_all(&id.to_be_bytes())
+                        .await
+                        .map_err(io::Error::other)?;
+                    e.insert(reset_guard.0.take().unwrap())
+                }
+            };
+            let mut packet = Vec::with_capacity(2 + buf.len());
+            packet.extend_from_slice(&(buf.len() as u16).to_be_bytes());
             packet.extend_from_slice(buf);
+            guard.armed = true;
             stream.write_all(&packet).await.map_err(io::Error::other)?;
-        } else {
             guard.armed = false;
-            let mut packet = id.to_be_bytes().to_vec();
+        } else {
+            let mut packet = Vec::with_capacity(2 + buf.len());
+            packet.extend_from_slice(&id.to_be_bytes());
             packet.extend_from_slice(buf);
             self.hub
                 .conn
                 .send_datagram(packet.into())
                 .map_err(io::Error::other)?;
         }
-        guard.armed = false;
         Ok(())
     }
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        let mut rx = self.read.lock().await;
-        let result = tokio::select! {_=self.receiver.stop.cancelled()=>None,_=self.hub.conn.closed()=>None,item=rx.recv()=>item};
+        let result = tokio::select! {
+            biased;
+            _ = self.receiver.stop.cancelled() => None,
+            _ = self.hub.conn.closed() => None,
+            item = self.receiver.inbox.recv() => item,
+        };
         let (data, target) = result.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::BrokenPipe,

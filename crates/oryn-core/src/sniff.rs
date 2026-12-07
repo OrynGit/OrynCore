@@ -7,7 +7,7 @@ use oryn_config::SnifferSpec;
 use oryn_netstack::LwipTcpStream;
 use oryn_router::{DomainSource, FlowContext, HttpRequestInfo};
 use oryn_sniff::{sniff_http, sniff_tls, Head, QuicSniffer, Sniff};
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncBufReadExt;
 
 /// 等待首包的最长时间。
 pub const SNIFF_TIMEOUT: Duration = Duration::from_millis(300);
@@ -64,6 +64,60 @@ fn accept(spec: &SnifferSpec, domain: String, override_destination: bool) -> Opt
     })
 }
 
+/// 在截止时间前从 `LwipTcpStream` 借用缓冲零分配读取一次数据追加到 `dst`（至多到 `max_len` 字节）。
+/// 返回 `Ok(0)` 表示 EOF 或 I/O 错误，`Ok(n)` 表示读到 `n` 字节，`Err(())` 表示超时。
+pub(crate) async fn read_once_into(
+    stream: &mut LwipTcpStream,
+    dst: &mut Vec<u8>,
+    deadline: tokio::time::Instant,
+    max_len: usize,
+) -> Result<usize, ()> {
+    let cap = max_len.saturating_sub(dst.len());
+    if cap == 0 {
+        return Ok(0);
+    }
+    match tokio::time::timeout_at(deadline, stream.fill_buf()).await {
+        Ok(Ok(slice)) if !slice.is_empty() => {
+            let take = slice.len().min(cap);
+            dst.extend_from_slice(&slice[..take]);
+            stream.consume(take);
+            Ok(take)
+        }
+        Ok(_) => Ok(0),
+        Err(_) => Err(()),
+    }
+}
+
+async fn sniff_tcp_loop(
+    stream: &mut LwipTcpStream,
+    tls: bool,
+    http: bool,
+) -> (Option<(String, bool)>, Vec<u8>) {
+    let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
+    let mut buf = Vec::new();
+    loop {
+        match read_once_into(stream, &mut buf, deadline, SNIFF_MAX).await {
+            Ok(n) if n > 0 => {}
+            _ => return (None, buf),
+        }
+        let mut need_more = false;
+        for (is_tls, enabled) in [(true, tls), (false, http)] {
+            if !enabled {
+                continue;
+            }
+            let result = if is_tls { sniff_tls(&buf) } else { sniff_http(&buf) };
+            match result {
+                Sniff::Found(domain) => return (Some((domain, is_tls)), buf),
+                Sniff::NeedMore => need_more = true,
+                Sniff::NotMatch => {}
+            }
+        }
+        if !need_more || buf.len() >= SNIFF_MAX {
+            return (None, buf);
+        }
+    }
+}
+
 /// TCP：读取首批数据尝试解析 TLS SNI 或 HTTP Host。已读取的数据通过返回值交回，必须原样转发。
 pub async fn sniff_tcp(
     stream: &mut LwipTcpStream,
@@ -75,81 +129,28 @@ pub async fn sniff_tcp(
     if !(tls || http) || !eligible(spec, flow) {
         return (None, Vec::new());
     }
-    let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
-    let mut buf = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => return (None, buf),
+    let (found, buf) = sniff_tcp_loop(stream, tls, http).await;
+    let sniffed = found.and_then(|(domain, is_tls)| {
+        let over = if is_tls {
+            spec.tls.override_destination
+        } else {
+            spec.http.override_destination
         };
-        buf.extend_from_slice(&chunk[..n]);
-        let mut need_more = false;
-        for (enabled, result, over) in [
-            (
-                tls,
-                if tls {
-                    sniff_tls(&buf)
-                } else {
-                    Sniff::NotMatch
-                },
-                spec.tls.override_destination,
-            ),
-            (
-                http,
-                if http {
-                    sniff_http(&buf)
-                } else {
-                    Sniff::NotMatch
-                },
-                spec.http.override_destination,
-            ),
-        ] {
-            if !enabled {
-                continue;
-            }
-            match result {
-                Sniff::Found(d) => return (accept(spec, d, over), buf),
-                Sniff::NeedMore => need_more = true,
-                Sniff::NotMatch => {}
-            }
-        }
-        if !need_more || buf.len() >= SNIFF_MAX {
-            return (None, buf);
-        }
-    }
+        accept(spec, domain, over)
+    });
+    (sniffed, buf)
 }
 
 /// Fake-IP 映射缺失时恢复域名。不看嗅探开关：系统 DNS 缓存可能还拿着旧地址。
 pub async fn recover_tcp_domain(stream: &mut LwipTcpStream) -> (Option<String>, Vec<u8>) {
-    let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
-    let mut buf = Vec::new();
-    let mut chunk = vec![0u8; 4096];
-    loop {
-        let n = match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => return (None, buf),
-        };
-        buf.extend_from_slice(&chunk[..n]);
-        let mut need_more = false;
-        for result in [sniff_tls(&buf), sniff_http(&buf)] {
-            match result {
-                Sniff::Found(domain) => return (Some(domain), buf),
-                Sniff::NeedMore => need_more = true,
-                Sniff::NotMatch => {}
-            }
-        }
-        if !need_more || buf.len() >= SNIFF_MAX {
-            return (None, buf);
-        }
-    }
+    let (found, buf) = sniff_tcp_loop(stream, true, true).await;
+    (found.map(|(domain, _)| domain), buf)
 }
 
 /// 规则要看首包时（`Router::needs_payload`）补读首批数据并填入 Flow：TLS 记录头即可判断，
 /// 明文 HTTP 读到请求头结束。读到的数据追加到 `first`，必须原样转发。
 pub async fn read_payload(stream: &mut LwipTcpStream, first: &mut Vec<u8>, flow: &mut FlowContext) {
     let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
-    let mut chunk = vec![0u8; 4096];
     let mut last = false;
     loop {
         if !first.is_empty() && first[0] == 22 {
@@ -165,8 +166,8 @@ pub async fn read_payload(stream: &mut LwipTcpStream, first: &mut Vec<u8>, flow:
             Head::NeedMore if last => return,
             Head::NeedMore => {}
         }
-        match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => first.extend_from_slice(&chunk[..n]),
+        match read_once_into(stream, first, deadline, SNIFF_MAX).await {
+            Ok(n) if n > 0 => {}
             _ => last = true,
         }
     }

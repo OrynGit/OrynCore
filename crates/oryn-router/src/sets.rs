@@ -104,6 +104,9 @@ impl DomainSet {
 
     /// `domain` 须已规范化（小写、无末尾点）。
     pub fn contains(&self, domain: &str) -> bool {
+        if domain.is_empty() {
+            return false;
+        }
         if self.exact.contains(domain) || self.suffix.contains(domain) {
             return true;
         }

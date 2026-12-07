@@ -2,7 +2,7 @@
 //! commit 1c5ed1c7731c23e0308870b3ce05708e38a208f2（v0.3.3）。
 //! Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
 //! SPDX-License-Identifier: GPL-3.0-or-later
-use crate::{unsupported, with_timeout, BoxStream, Outbound, PacketConn};
+use crate::{invalid, unsupported, with_timeout, BoxStream, Outbound, PacketConn, SessionControl};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use oryn_config::{MuxProtocol, MuxSpec, TargetAddr};
@@ -78,7 +78,7 @@ impl Session {
                 // yamux 的单流窗口从 256 KiB 起按往返时延自动翻倍，但每条流能超出 256 KiB 的部分
                 // 来自「连接窗口 − 流数上限 × 256 KiB」：恰好等于时余量为 0，窗口永远长不上去，
                 // 往返 6 ms 时单流下载只有 ~213 Mbit/s。所以再留一份余量让活跃的流分享（只是上限，不预分配）。
-                let streams = spec.max_streams.saturating_mul(2);
+                let streams = spec.max_streams.clamp(1, 64).saturating_mul(2);
                 config
                     .set_max_num_streams(streams)
                     .set_max_connection_receive_window(Some(
@@ -156,7 +156,18 @@ impl Session {
             }
         }
     }
-    /// 会话里的流数变了：h2mux 重新计算单流接收窗口，其它多路复用没有这个概念。
+    /// 会话里的流数变了：h2mux 在 watch 锁内读取最新流数再更新单流接收窗口，避免并发增减写回过期值。
+    fn retune_from(&self, active: &AtomicUsize) {
+        if let Self::H2 { window, .. } = self {
+            window.send_if_modified(|current| {
+                let target = oryn_transport::h2_stream_window(active.load(Ordering::Acquire));
+                let changed = *current != target;
+                *current = target;
+                changed
+            });
+        }
+    }
+    #[cfg(test)]
     fn retune(&self, streams: usize) {
         if let Self::H2 { window, .. } = self {
             let target = oryn_transport::h2_stream_window(streams);
@@ -211,8 +222,8 @@ impl Session {
     }
 }
 /// yamux 连接接收窗口在「流数上限 × 256 KiB」之外的余量：单流窗口可以自动长到 256 KiB + 这个值，
-/// 一个会话缓存的未读数据上限随之多出这么多（与 h2mux 的 4 MiB 预算同量级）。
-const YAMUX_WINDOW_HEADROOM: usize = 4 * 1024 * 1024;
+/// 2 MiB 在 6 ms RTT 下仍可跑满数 Gbps，同时降低每会话内存上限。
+const YAMUX_WINDOW_HEADROOM: usize = 2 * 1024 * 1024;
 /// AnyTLS 每个出站的会话上限：超过后按负载共享会话。
 /// 每个会话约为一条 TLS 连接加两个任务，与 Trojan 等每 Flow 一条连接的协议同量级。
 const ANY_MAX_SESSIONS: usize = 128;
@@ -224,7 +235,7 @@ struct Entry {
 pub struct MuxOutbound {
     inner: Arc<dyn Outbound>,
     spec: MuxSpec,
-    pool: Arc<Mutex<Vec<Entry>>>,
+    pool: Arc<StdMutex<Vec<Entry>>>,
     /// 正在建立（握手中）的会话数。
     connecting: Arc<AtomicUsize>,
     /// 握手结束（成功或失败）时通知。
@@ -238,7 +249,7 @@ impl MuxOutbound {
         Self {
             inner,
             spec,
-            pool: Arc::new(Mutex::new(Vec::new())),
+            pool: Arc::new(StdMutex::new(Vec::new())),
             connecting: Arc::new(AtomicUsize::new(0)),
             ready: Arc::new(Notify::new()),
             cleaner: StdMutex::new(None),
@@ -286,7 +297,7 @@ impl MuxOutbound {
                 let Some(pool) = pool.upgrade() else {
                     break;
                 };
-                let mut pool = pool.lock().await;
+                let mut pool = pool.lock().unwrap();
                 let mut idle = pool
                     .iter()
                     .filter(|e| e.active.load(Ordering::Acquire) == 0 && !e.session.closed())
@@ -314,11 +325,10 @@ impl MuxOutbound {
             async {
                 let lease = self.lease().await?;
                 let mut stream = lease.session.open().await?;
-                let mut header = if self.any.is_some() {
-                    Vec::new()
-                } else {
-                    (if udp { 3u16 } else { 0 }).to_be_bytes().to_vec()
-                };
+                let mut header = Vec::with_capacity(32);
+                if self.any.is_none() {
+                    header.extend_from_slice(&(if udp { 3u16 } else { 0 }).to_be_bytes());
+                }
                 oryn_protocol::socks5::encode_addr(target, &mut header)?;
                 stream.write_all(&header).await?;
                 stream.flush().await?;
@@ -343,35 +353,38 @@ impl MuxOutbound {
             let ready = self.ready.notified();
             tokio::pin!(ready);
             ready.as_mut().enable();
-            let mut pool = self.pool.lock().await;
-            pool.retain(|e| !e.session.closed());
-            let total = pool.len() + self.connecting.load(Ordering::Acquire);
-            let reusable = pool
-                .iter()
-                .position(|e| e.active.load(Ordering::Acquire) < self.spec.min_streams)
-                .or_else(|| {
-                    if total < self.spec.max_connections {
-                        return None;
-                    }
-                    // 会话已满：选负载最小的会话，避免流集中到第一个会话上
-                    pool.iter()
-                        .enumerate()
-                        .map(|(i, e)| (i, e.active.load(Ordering::Acquire)))
-                        .filter(|&(_, active)| active < self.spec.max_streams)
-                        .min_by_key(|&(_, active)| active)
-                        .map(|(i, _)| i)
-                });
-            if let Some(i) = reusable {
-                return Ok(Lease::new(&pool[i], &self.ready));
-            }
-            if total < self.spec.max_connections {
+            let next_action = {
+                let mut pool = self.pool.lock().unwrap();
+                pool.retain(|e| !e.session.closed());
+                let total = pool.len() + self.connecting.load(Ordering::Acquire);
+                let reusable = pool
+                    .iter()
+                    .position(|e| e.active.load(Ordering::Acquire) < self.spec.min_streams)
+                    .or_else(|| {
+                        if total < self.spec.max_connections {
+                            return None;
+                        }
+                        // 会话已满：选负载最小的会话，避免流集中到第一个会话上
+                        pool.iter()
+                            .enumerate()
+                            .map(|(i, e)| (i, e.active.load(Ordering::Acquire)))
+                            .filter(|&(_, active)| active < self.spec.max_streams)
+                            .min_by_key(|&(_, active)| active)
+                            .map(|(i, _)| i)
+                    });
+                if let Some(i) = reusable {
+                    return Ok(Lease::new(&pool[i], &self.ready));
+                }
+                (total < self.spec.max_connections)
+                    .then(|| Connecting::new(&self.connecting, &self.ready))
+            };
+            if let Some(guard) = next_action {
                 // 取消（超时）时由守卫归还名额
-                break Connecting::new(&self.connecting, &self.ready);
+                break guard;
             }
             // 所有会话都已满，或名额被握手中的会话占用：等有流结束或握手完成后再选，
             // 而不是立即拒绝（sing-mux 同样不拒绝，只是把流压到负载最小的会话上）；
             // 等待受外层的连接超时约束，所以仍然有界。
-            drop(pool);
             ready.await;
         };
         let session = self.connect_session().await?;
@@ -381,7 +394,7 @@ impl MuxOutbound {
             last: Arc::new(StdMutex::new(Instant::now())),
         };
         let lease = Lease::new(&entry, &self.ready);
-        self.pool.lock().await.push(entry);
+        self.pool.lock().unwrap().push(entry);
         drop(connecting);
         Ok(lease)
     }
@@ -473,8 +486,8 @@ struct Lease {
 }
 impl Lease {
     fn new(entry: &Entry, ready: &Arc<Notify>) -> Self {
-        let streams = entry.active.fetch_add(1, Ordering::AcqRel) + 1;
-        entry.session.retune(streams);
+        entry.active.fetch_add(1, Ordering::AcqRel);
+        entry.session.retune_from(&entry.active);
         Self {
             active: entry.active.clone(),
             last: entry.last.clone(),
@@ -485,8 +498,8 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let streams = self.active.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-        self.session.retune(streams);
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.session.retune_from(&self.active);
         *self.last.lock().unwrap() = Instant::now();
         self.ready.notify_waiters();
     }
@@ -535,6 +548,42 @@ impl AsyncWrite for MuxStream {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
+struct MuxControl {
+    pool: Arc<StdMutex<Vec<Entry>>>,
+    ready: Arc<Notify>,
+    inner: Option<Arc<dyn SessionControl>>,
+}
+impl MuxControl {
+    fn clear(&self) {
+        self.pool.lock().unwrap().clear();
+        self.ready.notify_waiters();
+    }
+}
+impl SessionControl for MuxControl {
+    fn on_network_changed(&self) {
+        self.clear();
+        if let Some(inner) = &self.inner {
+            inner.on_network_changed();
+        }
+    }
+    fn on_sleep(&self) {
+        if let Some(inner) = &self.inner {
+            inner.on_sleep();
+        }
+    }
+    fn on_wake(&self) {
+        self.clear();
+        if let Some(inner) = &self.inner {
+            inner.on_wake();
+        }
+    }
+    fn on_config_replaced(&self) {
+        self.clear();
+        if let Some(inner) = &self.inner {
+            inner.on_config_replaced();
+        }
+    }
+}
 #[async_trait]
 impl Outbound for MuxOutbound {
     fn tag(&self) -> &str {
@@ -542,6 +591,13 @@ impl Outbound for MuxOutbound {
     }
     fn kind(&self) -> &'static str {
         self.inner.kind()
+    }
+    fn session_control(&self) -> Option<Arc<dyn SessionControl>> {
+        Some(Arc::new(MuxControl {
+            pool: self.pool.clone(),
+            ready: self.ready.clone(),
+            inner: self.inner.session_control(),
+        }))
     }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
         self.open(target, false).await
@@ -564,14 +620,14 @@ impl Outbound for MuxOutbound {
     }
 }
 struct MuxPackets {
-    read: Mutex<(tokio::io::ReadHalf<BoxStream>, Vec<u8>)>,
+    read: Mutex<crate::FrameReader<tokio::io::ReadHalf<BoxStream>>>,
     write: Mutex<crate::FrameWriter<tokio::io::WriteHalf<BoxStream>>>,
 }
 impl MuxPackets {
     fn new(s: BoxStream) -> Self {
         let (r, w) = tokio::io::split(s);
         Self {
-            read: Mutex::new((r, Vec::new())),
+            read: Mutex::new(crate::FrameReader::new(r)),
             write: Mutex::new(crate::FrameWriter::new(w)),
         }
     }
@@ -579,36 +635,39 @@ impl MuxPackets {
 #[async_trait]
 impl PacketConn for MuxPackets {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> io::Result<()> {
-        let mut wire = Vec::new();
-        oryn_protocol::socks5::encode_addr(target, &mut wire)?;
         let len = u16::try_from(data.len()).map_err(|_| unsupported("mux datagram too large"))?;
+        let mut wire = Vec::with_capacity(data.len() + 24);
+        oryn_protocol::socks5::encode_addr(target, &mut wire)?;
         wire.extend(len.to_be_bytes());
         wire.extend(data);
         self.write.lock().await.send(wire).await
     }
     async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        let mut r = self.read.lock().await;
-        loop {
-            if let Some((a, h)) = oryn_protocol::socks5::decode_addr(&r.1) {
-                if r.1.len() >= h + 2 {
-                    let n = u16::from_be_bytes(r.1[h..h + 2].try_into().unwrap()) as usize;
-                    if r.1.len() >= h + 2 + n {
-                        let count = crate::copy_datagram(&r.1[h + 2..h + 2 + n], out, "mux");
-                        r.1.drain(..h + 2 + n);
-                        return Ok((count, a));
+        self.read
+            .lock()
+            .await
+            .read_frame("mux datagram closed", |buf| {
+                if let Some(&atyp) = buf.first() {
+                    if !matches!(atyp, 1 | 3 | 4) || (atyp == 3 && buf.len() >= 2 && buf[1] == 0) {
+                        return Err(invalid("invalid mux datagram"));
                     }
                 }
-            }
-            if r.1.len() > 65535 + 262 {
-                return Err(err("invalid mux datagram"));
-            }
-            let mut scratch = [0; 4096];
-            let n = r.0.read(&mut scratch).await?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            r.1.extend_from_slice(&scratch[..n]);
-        }
+                if let Some((a, h)) = oryn_protocol::socks5::decode_addr(buf) {
+                    if buf.len() >= h + 2 {
+                        let n = u16::from_be_bytes(buf[h..h + 2].try_into().unwrap()) as usize;
+                        if buf.len() >= h + 2 + n {
+                            let count = crate::copy_datagram(&buf[h + 2..h + 2 + n], out, "mux");
+                            buf.advance(h + 2 + n);
+                            return Ok(Some((count, a)));
+                        }
+                    }
+                }
+                if buf.len() > 65535 + 262 {
+                    return Err(invalid("invalid mux datagram"));
+                }
+                Ok(None)
+            })
+            .await
     }
 }
 struct H2Stream {
@@ -649,12 +708,13 @@ impl AsyncRead for H2Stream {
         }
         if let Some(r) = &mut self.response {
             use std::future::Future;
-            let r = ready!(Pin::new(r).poll(cx)).map_err(io::Error::other)?;
+            let r = ready!(Pin::new(r).poll(cx));
+            self.response = None;
+            let r = r.map_err(io::Error::other)?;
             if r.status() != 200 {
                 return Poll::Ready(Err(err("h2mux request rejected")));
             }
             self.recv = Some(r.into_body());
-            self.response = None;
         }
         loop {
             if !self.read.is_empty() {
@@ -663,7 +723,9 @@ impl AsyncRead for H2Stream {
                 self.read.advance(n);
                 return Poll::Ready(Ok(()));
             }
-            let recv = self.recv.as_mut().unwrap();
+            let Some(recv) = self.recv.as_mut() else {
+                return Poll::Ready(Err(err("h2mux response failed")));
+            };
             match ready!(recv.poll_data(cx)) {
                 Some(Ok(data)) => {
                     recv.flow_control()
@@ -707,48 +769,14 @@ impl AsyncWrite for H2Stream {
     }
 }
 mod any_padding;
-mod padding;
-mod smux;
+pub(crate) mod padding;
+pub(crate) mod smux;
 
 /// gost-plugin 的复用：在承载流上建立一个 smux v1 会话，只开一个流；流关闭时会话随之关闭。
 pub(crate) async fn smux_single(carrier: BoxStream) -> io::Result<BoxStream> {
     let session = smux::Session::new(carrier);
     let stream = session.open().await?;
-    Ok(Box::new(SingleSession {
-        _session: session,
-        stream,
-    }))
-}
-
-struct SingleSession {
-    _session: smux::Session,
-    stream: BoxStream,
-}
-
-impl AsyncRead for SingleSession {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for SingleSession {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
+    Ok(crate::slots::HeldStream::boxed(stream, session))
 }
 
 #[cfg(test)]
@@ -974,9 +1002,10 @@ mod tests {
             live.push(out.connect_tcp(&target).await.unwrap());
         }
         assert_eq!(count.load(Ordering::Relaxed), ANY_MAX_SESSIONS);
-        let pool = out.pool.lock().await;
-        assert!(pool.iter().all(|e| e.active.load(Ordering::Acquire) == 2));
-        drop(pool);
+        {
+            let pool = out.pool.lock().unwrap();
+            assert!(pool.iter().all(|e| e.active.load(Ordering::Acquire) == 2));
+        }
         // 流结束后会话空闲，下一条流复用它而不是新建
         live.clear();
         drop(out.connect_tcp(&target).await.unwrap());

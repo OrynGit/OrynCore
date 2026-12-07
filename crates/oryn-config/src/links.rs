@@ -8,6 +8,8 @@ use base64::Engine;
 use yaml_rust2::yaml::Hash;
 use yaml_rust2::Yaml;
 
+use crate::yaml::{set, set_str, st, yaml_list};
+
 /// 一次最多处理的链接数，防止异常内容耗尽内存。
 pub(crate) const MAX_LINKS: usize = 20_000;
 
@@ -133,20 +135,8 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn st(s: impl Into<String>) -> Yaml {
-    Yaml::String(s.into())
-}
-
-fn set(h: &mut Hash, key: &str, value: Yaml) {
-    h.insert(st(key), value);
-}
-
-fn set_str(h: &mut Hash, key: &str, value: impl Into<String>) {
-    set(h, key, st(value));
-}
-
 fn list(items: impl IntoIterator<Item = String>) -> Yaml {
-    Yaml::Array(items.into_iter().map(Yaml::String).collect())
+    yaml_list(items.into_iter().collect())
 }
 
 fn csv(text: &str) -> Vec<String> {
@@ -162,7 +152,6 @@ struct Parts {
     host: String,
     port: Option<u16>,
     raw_port: Option<String>,
-    path: String,
     query: Query,
     fragment: Option<String>,
 }
@@ -170,7 +159,7 @@ struct Parts {
 fn split(rest: &str) -> Result<Parts, String> {
     let mut body = rest.to_string();
     let mut fragment = None;
-    if let Some(i) = body.rfind('#') {
+    if let Some(i) = body.find('#') {
         fragment = Some(percent_decode(&body[i + 1..]));
         body.truncate(i);
     }
@@ -179,9 +168,9 @@ fn split(rest: &str) -> Result<Parts, String> {
         query_text = body[i + 1..].to_string();
         body.truncate(i);
     }
-    let (authority, path) = match body.find('/') {
-        Some(i) => (body[..i].to_string(), body[i..].to_string()),
-        None => (body.clone(), String::new()),
+    let authority = match body.find('/') {
+        Some(i) => body[..i].to_string(),
+        None => body,
     };
     let (userinfo, authority) = match authority.rfind('@') {
         Some(i) => (
@@ -201,7 +190,7 @@ fn split(rest: &str) -> Result<Parts, String> {
             Some(authority[i + 1..].to_string()),
         )
     } else {
-        (authority.clone(), None)
+        (authority, None)
     };
     let port = raw_port.as_deref().and_then(|p| p.parse::<u16>().ok());
     Ok(Parts {
@@ -209,7 +198,6 @@ fn split(rest: &str) -> Result<Parts, String> {
         host,
         port,
         raw_port,
-        path,
         query: Query::new(&query_text),
         fragment,
     })
@@ -260,11 +248,31 @@ impl Query {
         self.items.get(key).filter(|v| !v.is_empty()).cloned()
     }
 
+    /// 依次查找别名键，同时把全部别名记为已消费，避免短路导致同义参数触发 `unsupported parameter`。
+    fn first(&mut self, keys: &[&str]) -> Option<String> {
+        let mut found = None;
+        for &k in keys {
+            let v = self.get(k);
+            if found.is_none() {
+                found = v;
+            }
+        }
+        found
+    }
+
     fn flag(&mut self, key: &str) -> bool {
         matches!(
             self.get(key).map(|v| v.to_ascii_lowercase()).as_deref(),
             Some("1" | "true")
         )
+    }
+
+    fn any_flag(&mut self, keys: &[&str]) -> bool {
+        let mut any = false;
+        for &k in keys {
+            any |= self.flag(k);
+        }
+        any
     }
 
     fn ignore(&mut self, keys: &[&str]) {
@@ -338,24 +346,16 @@ fn apply_tls(h: &mut Hash, q: &mut Query, sni_key: &str, with_tls_flag: bool) {
     if with_tls_flag {
         set(h, "tls", Yaml::Boolean(true));
     }
-    if let Some(sni) = q
-        .get("sni")
-        .or_else(|| q.get("peer"))
-        .or_else(|| q.get("servername"))
-    {
+    if let Some(sni) = q.first(&["sni", "peer", "servername"]) {
         set_str(h, sni_key, sni);
     }
-    if q.flag("allowInsecure")
-        || q.flag("insecure")
-        || q.flag("allow_insecure")
-        || q.flag("skip-cert-verify")
-    {
+    if q.any_flag(&["allowInsecure", "insecure", "allow_insecure", "skip-cert-verify"]) {
         set(h, "skip-cert-verify", Yaml::Boolean(true));
     }
     if let Some(alpn) = q.get("alpn") {
         set(h, "alpn", list(csv(&alpn)));
     }
-    if let Some(fp) = q.get("fp").or_else(|| q.get("fingerprint")) {
+    if let Some(fp) = q.first(&["fp", "fingerprint"]) {
         if fp != "none" {
             set_str(h, "client-fingerprint", fp.to_ascii_lowercase());
         }
@@ -578,24 +578,16 @@ fn shadowsocks(rest: &str) -> Result<Hash, String> {
     if let Some(plugin) = q.get("plugin") {
         ss_plugin(&mut h, &plugin)?;
     }
-    if q.flag("uot") || q.flag("udp-over-tcp") {
+    if q.any_flag(&["uot", "udp-over-tcp"]) {
         set(&mut h, "udp-over-tcp", Yaml::Boolean(true));
         let version = q
-            .get("uot-version")
-            .or_else(|| q.get("udp-over-tcp-version"))
+            .first(&["uot-version", "udp-over-tcp-version"])
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(1);
         set(&mut h, "udp-over-tcp-version", Yaml::Integer(version));
     }
     q.udp(&mut h);
-    q.ignore(&[
-        "type",
-        "group",
-        "uot-version",
-        "udp-over-tcp-version",
-        "udp-relay",
-        "shadow-tls",
-    ]);
+    q.ignore(&["type", "uot-version", "udp-over-tcp-version", "udp-relay", "shadow-tls"]);
     q.finish()?;
     Ok(h)
 }
@@ -706,7 +698,7 @@ fn shadowsocks_r(rest: &str) -> Result<Hash, String> {
     let invalid = || "invalid ShadowsocksR link".to_string();
     let mut body = rest.to_string();
     let mut fragment = None;
-    if let Some(i) = body.rfind('#') {
+    if let Some(i) = body.find('#') {
         fragment = Some(percent_decode(&body[i + 1..]));
         body.truncate(i);
     }
@@ -716,24 +708,31 @@ fn shadowsocks_r(rest: &str) -> Result<Hash, String> {
     };
     let main =
         String::from_utf8(decode_base64(&main).ok_or_else(invalid)?).map_err(|_| invalid())?;
-    let fields: Vec<&str> = main.splitn(6, ':').collect();
+    // 从右侧拆 5 个字段以兼容裸/带括号 IPv6 主机地址
+    let fields: Vec<&str> = main.rsplitn(6, ':').collect();
     if fields.len() != 6 {
         return Err(invalid());
     }
-    let port: u16 = fields[1].parse().map_err(|_| invalid())?;
+    let (b64_pass, obfs, method, protocol, port_s, raw_host) =
+        (fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]);
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let port: u16 = port_s.parse().map_err(|_| invalid())?;
     let password =
-        String::from_utf8(decode_base64(fields[5]).ok_or_else(invalid)?).map_err(|_| invalid())?;
-    if fields[0].is_empty() || port == 0 || password.is_empty() {
+        String::from_utf8(decode_base64(b64_pass).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    if host.is_empty() || port == 0 || password.is_empty() {
         return Err(invalid());
     }
     let name = fragment
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("ShadowsocksR {}", fields[0]));
-    let mut h = base(name, "ssr", fields[0], port);
-    set_str(&mut h, "cipher", fields[3]);
+        .unwrap_or_else(|| format!("ShadowsocksR {host}"));
+    let mut h = base(name, "ssr", host, port);
+    set_str(&mut h, "cipher", method);
     set_str(&mut h, "password", password);
-    set_str(&mut h, "protocol", fields[2]);
-    set_str(&mut h, "obfs", fields[4]);
+    set_str(&mut h, "protocol", protocol);
+    set_str(&mut h, "obfs", obfs);
     if let Some(query) = query {
         let mut q = Query::new(&query);
         for (key, out) in [
@@ -784,27 +783,17 @@ fn snell(rest: &str) -> Result<Hash, String> {
     if obfs != "none" {
         let mut opts = Hash::new();
         set_str(&mut opts, "mode", obfs);
-        if let Some(host) = q.get("obfs-host").or_else(|| q.get("host")) {
+        if let Some(host) = q.first(&["obfs-host", "host"]) {
             set_str(&mut opts, "host", host);
         }
         set(&mut h, "obfs-opts", Yaml::Hash(opts));
+    } else {
+        q.ignore(&["obfs-host", "host"]);
     }
     // 链接显式写了 reuse 才写出（缺省开启，由配置解析决定）
     if q.get("reuse").is_some() {
         set(&mut h, "reuse", Yaml::Boolean(q.flag("reuse")));
     }
-    q.ignore(&[
-        "psk",
-        "version",
-        "mode",
-        "userkey",
-        "client-fingerprint",
-        "obfs",
-        "obfs-host",
-        "host",
-        "reuse",
-        "remarks",
-    ]);
     q.finish()?;
     Ok(h)
 }
@@ -820,7 +809,7 @@ fn json_text(object: &serde_json::Value, key: &str) -> Option<String> {
 fn vmess(rest: &str) -> Result<Hash, String> {
     let invalid = || "invalid VMess link".to_string();
     let mut body = rest.to_string();
-    if let Some(i) = body.rfind('#') {
+    if let Some(i) = body.find('#') {
         body.truncate(i);
     }
     let data = decode_base64(&percent_decode(&body)).ok_or_else(invalid)?;
@@ -985,12 +974,16 @@ fn vless(rest: &str) -> Result<Hash, String> {
     q.ignore(&[
         "allowInsecure",
         "insecure",
+        "allow_insecure",
+        "skip-cert-verify",
         "authority",
         "extra",
         "fp",
+        "fingerprint",
         "alpn",
         "sni",
         "peer",
+        "servername",
     ]);
     q.finish()?;
     // ws / h2 / httpupgrade 且没有 sni 时用 Host 作为 SNI
@@ -1042,15 +1035,7 @@ fn trojan(rest: &str) -> Result<Hash, String> {
     }
     transport_from_query(&mut h, q)?;
     q.udp(&mut h);
-    q.ignore(&[
-        "allowInsecure",
-        "authority",
-        "encryption",
-        "sni",
-        "peer",
-        "alpn",
-        "fp",
-    ]);
+    q.ignore(&["authority", "encryption"]);
     q.finish()?;
     Ok(h)
 }
@@ -1090,7 +1075,7 @@ fn hysteria2(rest: &str) -> Result<Hash, String> {
             q.get("obfs-password").unwrap_or_default(),
         );
     }
-    if let Some(mport) = q.get("mport").or_else(|| q.get("ports")) {
+    if let Some(mport) = q.first(&["mport", "ports"]) {
         ports = mport;
     }
     if !ports.is_empty() {
@@ -1103,15 +1088,7 @@ fn hysteria2(rest: &str) -> Result<Hash, String> {
         set_str(&mut h, "down", down);
     }
     q.udp(&mut h);
-    q.ignore(&[
-        "insecure",
-        "allowInsecure",
-        "sni",
-        "alpn",
-        "pinSHA256",
-        "obfs-password",
-        "name",
-    ]);
+    q.ignore(&["obfs-password"]);
     q.finish()?;
     Ok(h)
 }
@@ -1126,31 +1103,27 @@ fn tuic(rest: &str) -> Result<Hash, String> {
     set_str(&mut h, "password", password);
     let q = &mut parts.query;
     apply_tls(&mut h, q, "sni", false);
-    if let Some(cc) = q
-        .get("congestion_control")
-        .or_else(|| q.get("congestion-controller"))
-    {
+    if let Some(cc) = q.first(&["congestion_control", "congestion-controller"]) {
         set_str(&mut h, "congestion-controller", cc);
     }
-    if let Some(mode) = q.get("udp_relay_mode").or_else(|| q.get("udp-relay-mode")) {
+    if let Some(mode) = q.first(&["udp_relay_mode", "udp-relay-mode"]) {
         set_str(&mut h, "udp-relay-mode", mode);
     }
-    if q.flag("disable_sni") || q.flag("disable-sni") {
+    if q.any_flag(&["disable_sni", "disable-sni"]) {
         set(&mut h, "disable-sni", Yaml::Boolean(true));
     }
+    if q.any_flag(&["udp_over_stream", "udp-over-stream"]) {
+        set(&mut h, "udp-over-stream", Yaml::Boolean(true));
+    }
+    if q.any_flag(&["zero_rtt_handshake", "reduce_rtt", "reduce-rtt"]) {
+        set(&mut h, "reduce-rtt", Yaml::Boolean(true));
+    }
+    if let Some(hb) = q.first(&["heartbeat", "heartbeat-interval"]) {
+        if let Some(ms) = crate::singbox::parse_duration_ms(&hb) {
+            set(&mut h, "heartbeat-interval", Yaml::Integer(ms as i64));
+        }
+    }
     q.udp(&mut h);
-    q.ignore(&[
-        "sni",
-        "alpn",
-        "allow_insecure",
-        "allowInsecure",
-        "insecure",
-        "udp_over_stream",
-        "heartbeat",
-        "zero_rtt_handshake",
-        "reduce_rtt",
-        "congestion_control",
-    ]);
     q.finish()?;
     Ok(h)
 }
@@ -1166,7 +1139,6 @@ fn anytls(rest: &str) -> Result<Hash, String> {
     let q = &mut parts.query;
     apply_tls(&mut h, q, "sni", false);
     q.udp(&mut h);
-    q.ignore(&["insecure", "allowInsecure", "sni", "alpn", "fp"]);
     q.finish()?;
     Ok(h)
 }
@@ -1180,19 +1152,18 @@ fn credentials(h: &mut Hash, info: Option<String>) {
 
 fn socks(rest: &str) -> Result<Hash, String> {
     let mut parts = split(rest)?;
-    if let Some(info) = parts.userinfo.clone().filter(|i| !i.contains(':')) {
-        if let Some(text) =
-            decode_base64(&percent_decode(&info)).and_then(|b| String::from_utf8(b).ok())
-        {
-            if text.contains(':') {
-                parts.userinfo = Some(text);
-            }
-        }
-    }
+    let decoded_info = match parts.userinfo.as_deref() {
+        Some(info) if !info.contains(':') => decode_base64(&percent_decode(info))
+            .and_then(|b| String::from_utf8(b).ok())
+            .filter(|text| text.contains(':'))
+            .or_else(|| Some(percent_decode(info))),
+        Some(info) => Some(percent_decode(info)),
+        None => None,
+    };
     let port = require_port(&parts)?;
     let mut h = base(node_name(&parts, "SOCKS5"), "socks5", &parts.host, port);
-    credentials(&mut h, userinfo(&parts));
-    parts.query.ignore(&["remarks", "udp"]);
+    credentials(&mut h, decoded_info);
+    parts.query.udp(&mut h);
     parts.query.finish()?;
     Ok(h)
 }
@@ -1205,11 +1176,9 @@ fn http(rest: &str, tls: bool) -> Result<Hash, String> {
     credentials(&mut h, userinfo(&parts));
     if tls {
         apply_tls(&mut h, &mut parts.query, "sni", true);
+    } else {
+        parts.query.ignore(&["sni", "allowInsecure", "insecure"]);
     }
-    parts
-        .query
-        .ignore(&["remarks", "sni", "allowInsecure", "insecure"]);
     parts.query.finish()?;
-    let _ = &parts.path;
     Ok(h)
 }

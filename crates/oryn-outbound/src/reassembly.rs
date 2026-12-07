@@ -81,7 +81,8 @@ impl<S: Copy + Eq + Hash, A> Reassembly<S, A> {
             }
             return addr.map(|addr| (payload, addr));
         }
-        self.expire();
+        let now = Instant::now();
+        self.expire(now);
         let key = (session, packet);
         let is_new = !self.packets.contains_key(&key);
         if is_new && self.packets.keys().filter(|(s, _)| *s == session).count() >= self.per_session
@@ -96,7 +97,11 @@ impl<S: Copy + Eq + Hash, A> Reassembly<S, A> {
                 && e.parts.get(slot).is_some_and(Option::is_none)
                 && e.got + 1 == e.parts.len()
         });
-        if !completes && self.bytes.saturating_add(payload.len()) > self.budget {
+        if completes {
+            if payload.len() > 65_535 {
+                return None;
+            }
+        } else if self.bytes.saturating_add(payload.len()) > self.budget {
             return None;
         }
         let metadata = 64usize.saturating_add(usize::from(total).saturating_mul(16));
@@ -108,10 +113,10 @@ impl<S: Copy + Eq + Hash, A> Reassembly<S, A> {
         }
         let added = payload.len();
         let entry = self.packets.entry(key).or_insert_with(|| Pending {
-            parts: (0..total).map(|_| None).collect(),
+            parts: vec![None; usize::from(total)],
             got: 0,
             bytes: 0,
-            at: Instant::now(),
+            at: now,
             addr: None,
             metadata,
         });
@@ -135,22 +140,27 @@ impl<S: Copy + Eq + Hash, A> Reassembly<S, A> {
         self.bytes -= done.bytes;
         self.metadata -= done.metadata;
         let addr = done.addr?;
-        Some((done.parts.into_iter().flatten().flatten().collect(), addr))
+        let mut out = Vec::with_capacity(done.bytes);
+        for part in done.parts.into_iter().flatten() {
+            out.extend_from_slice(&part);
+        }
+        Some((out, addr))
     }
 
-    fn expire(&mut self) {
+    fn expire(&mut self, now: Instant) {
         if self.packets.is_empty() {
             return;
         }
         let wait = self.wait;
-        let before = self.packets.len();
-        self.packets
-            .retain(|_, pending| pending.at.elapsed() < wait);
-        if self.packets.len() == before {
-            return;
-        }
-        self.bytes = self.packets.values().map(|pending| pending.bytes).sum();
-        self.metadata = self.packets.values().map(|pending| pending.metadata).sum();
+        self.packets.retain(|_, pending| {
+            if now.saturating_duration_since(pending.at) < wait {
+                true
+            } else {
+                self.bytes -= pending.bytes;
+                self.metadata -= pending.metadata;
+                false
+            }
+        });
     }
 }
 

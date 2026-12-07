@@ -58,6 +58,8 @@ struct ConnState {
     read_waker: RefCell<Option<Waker>>,
     write_waker: RefCell<Option<Waker>>,
     tx_shutdown: Cell<bool>,
+    /// 读半端先于写半端释放时是否仍残留未消费的接收字节。
+    unconsumed_rx: Cell<bool>,
     stack: Weak<StackShared>,
 }
 
@@ -199,6 +201,9 @@ impl ReadActive {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if self.remaining() > 0 {
             let n = self.remaining().min(buf.remaining());
             buf.put_slice(&self.data[self.offset..self.offset + n]);
@@ -264,18 +269,22 @@ impl ConnState {
     }
 
     /// 释放一个 Rust 侧句柄；最后一个句柄离开时关闭 pcb。
-    fn release_half(&self) {
+    fn release_half(&self, active_unconsumed: bool) {
+        if active_unconsumed {
+            self.unconsumed_rx.set(true);
+        }
         let prev = self.open_halves.get();
         if prev <= 1 {
             self.open_halves.set(0);
             let dirty = self.unsent_dirty.replace(false);
+            let has_unconsumed_rx = self.unconsumed_rx.get() || self.recv.borrow().available() > 0;
             let pcb = self.detach();
             if !pcb.is_null() {
                 unsafe {
                     if dirty {
                         lwip::oryn_tcp_flush(pcb);
                     }
-                    if lwip::tcp_close(pcb) != ERR_OK {
+                    if lwip::oryn_tcp_close(pcb, has_unconsumed_rx as std::ffi::c_int) != ERR_OK {
                         lwip::tcp_abort(pcb);
                     }
                 }
@@ -463,6 +472,7 @@ impl LwipTcpStream {
             read_waker: RefCell::new(None),
             write_waker: RefCell::new(None),
             tx_shutdown: Cell::new(false),
+            unconsumed_rx: Cell::new(false),
             stack,
         });
         let arg = Rc::into_raw(state.clone()) as *mut c_void;
@@ -526,19 +536,19 @@ impl LwipWriteHalf {
 
 impl Drop for LwipTcpStream {
     fn drop(&mut self) {
-        self.state.release_half();
+        self.state.release_half(self.active.remaining() > 0);
     }
 }
 
 impl Drop for LwipReadHalf {
     fn drop(&mut self) {
-        self.state.release_half();
+        self.state.release_half(self.active.remaining() > 0);
     }
 }
 
 impl Drop for LwipWriteHalf {
     fn drop(&mut self) {
-        self.state.release_half();
+        self.state.release_half(false);
     }
 }
 

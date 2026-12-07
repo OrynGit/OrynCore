@@ -14,451 +14,7 @@ pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<(), ConfigError> {
     };
     let mut ignored_types: BTreeMap<String, usize> = BTreeMap::new();
     for (i, p) in list.iter().enumerate() {
-        let name = str_of(p, "name")
-            .ok_or_else(|| ConfigError(format!("proxies[{i}] is missing name")))?;
-        if is_reserved(&name) || name.eq_ignore_ascii_case(TAG_GLOBAL) {
-            b.warn(format!("proxy {name} uses a reserved name and was ignored"));
-            continue;
-        }
-        if b.names.contains_key(&name) || b.ignored.contains(&name) {
-            return Err(ConfigError(format!("duplicate proxy name {name}")));
-        }
-        let ty = str_of(p, "type").unwrap_or_default().to_ascii_lowercase();
-        if ty == "tailscale" {
-            let spec = super::tailscale::parse(p, &name, b)?;
-            if spec.enabled
-                && b.outbounds
-                    .iter()
-                    .any(|o| matches!(&o.kind, OutboundKind::Tailscale(t) if t.enabled))
-            {
-                return Err(ConfigError(
-                    "only one active Tailscale identity is supported".into(),
-                ));
-            }
-            let index = b.push_outbound(name.clone(), OutboundKind::Tailscale(spec));
-            register_dialer(p, &name, index, b)?;
-            continue;
-        }
-        if ty == "shadowquic" {
-            let versions = list_of(p, "quic-versions");
-            let only_v2 = !versions.is_empty()
-                && versions.iter().all(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().replace('_', "-").as_str(),
-                        "v2" | "2" | "rfc9369" | "rfc-9369"
-                    )
-                });
-            if only_v2 {
-                // quinn-proto 0.11 + rustls currently expose only QUIC v1 and
-                // draft-v1 Initial/Retry key material. Do not silently send a
-                // v1 packet for a node that explicitly requires RFC 9369.
-                b.warn(format!(
-                    "proxy {name}: ShadowQUIC QUIC v2 is unsupported by quinn/rustls; node was ignored"
-                ));
-                b.ignored.insert(name);
-                continue;
-            }
-            if !super::p3::compiled("quic") {
-                b.warn(format!(
-                    "proxy {name}: ShadowQUIC requires compiled QUIC v1 support; node was ignored"
-                ));
-                b.ignored.insert(name);
-                continue;
-            }
-        }
-        if matches!(
-            ty.as_str(),
-            "ssr" | "snell" | "naive" | "ssh" | "mieru" | "sudoku" | "shadowquic"
-        ) {
-            match super::p4::parse(&ty, p, &name, b)? {
-                Some(kind) => {
-                    let index = b.push_outbound(name.clone(), kind);
-                    register_dialer(p, &name, index, b)?;
-                }
-                None => {
-                    b.ignored.insert(name);
-                }
-            }
-            continue;
-        }
-        if matches!(ty.as_str(), "hysteria2" | "hysteria" | "tuic" | "wireguard") {
-            if !super::p3::compiled(&ty) {
-                b.warn(format!(
-                    "proxy {name}: {ty} is not compiled in and was ignored"
-                ));
-                b.ignored.insert(name);
-                continue;
-            }
-            match super::p3::parse(&ty, p, &name, b)? {
-                Some(kind) => {
-                    let index = b.push_outbound(name.clone(), kind);
-                    register_dialer(p, &name, index, b)?;
-                }
-                None => {
-                    b.ignored.insert(name);
-                }
-            }
-            continue;
-        }
-        if !matches!(
-            ty.as_str(),
-            "socks5" | "http" | "ss" | "trojan" | "vless" | "vmess" | "anytls"
-        ) {
-            *ignored_types
-                .entry(if ty.is_empty() { "unknown".into() } else { ty })
-                .or_default() += 1;
-            b.ignored.insert(name);
-            continue;
-        }
-        if ty == "ss" {
-            if get(p, "reality-opts").is_some() {
-                b.warn(format!(
-                    "proxy {name}: Shadowsocks cannot use Reality and was ignored"
-                ));
-                b.ignored.insert(name);
-                continue;
-            }
-            if str_of(p, "client-fingerprint").is_some() {
-                b.warn(format!(
-                    "proxy {name}: ignored client-fingerprint without a TLS transport"
-                ));
-            }
-        }
-        let network = str_of(p, "network")
-            .unwrap_or_else(|| "tcp".into())
-            .to_ascii_lowercase();
-        let network = if network == "mkcp" {
-            "kcp".into()
-        } else {
-            network
-        };
-        if network == "kcp" && ty != "vmess" {
-            b.warn(format!("proxy {name}: mKCP is mihomo-compatible only for VMess; using it for {ty} is an Oryn extension"));
-        }
-        if network == "mekya" && ty != "vmess" {
-            b.warn(format!("proxy {name}: Mekya is mihomo-compatible only for VMess; using it for {ty} is an Oryn extension"));
-        }
-        let http_upgrade = network == "ws"
-            && get(p, "ws-opts")
-                .and_then(|opts| get(opts, "v2ray-http-upgrade"))
-                .and_then(crate::yaml::scalar)
-                .and_then(|v| v.parse::<bool>().ok())
-                .unwrap_or(false);
-        let flow = str_of(p, "flow").filter(|f| !f.is_empty());
-        let vless_encryption = if ty == "vless" {
-            crate::VlessEncryptionSpec::parse(&str_of(p, "encryption").unwrap_or_default())?
-        } else {
-            if get(p, "encryption").is_some() {
-                b.warn(format!(
-                    "proxy {name}: ignored encryption on non-VLESS proxy"
-                ));
-            }
-            None
-        };
-        let skip = if flow.is_some()
-            && (ty != "vless" || flow.as_deref() != Some("xtls-rprx-vision"))
-        {
-            Some("flow")
-        } else if str_of(p, "plugin").is_some()
-            && !(ty == "ss"
-                && matches!(
-                    str_of(p, "plugin").as_deref(),
-                    Some("shadow-tls" | "obfs" | "simple-obfs" | "v2ray-plugin" | "gost-plugin")
-                ))
-        {
-            Some("plugin")
-        } else if network != "tcp"
-            && !(matches!(
-                network.as_str(),
-                "ws" | "grpc" | "h2" | "http" | "xhttp" | "kcp" | "mekya" | "quic"
-            ) && matches!(ty.as_str(), "trojan" | "vless" | "vmess"))
-        {
-            Some("network")
-        } else if network == "quic" && !super::p3::compiled("quic") {
-            b.warn(format!(
-                "proxy {name}: network quic is not compiled in and was ignored"
-            ));
-            b.ignored.insert(name);
-            continue;
-        } else {
-            None
-        };
-        if let Some(field) = skip {
-            b.warn(format!(
-                "proxy {name} has unsupported {field} and was ignored"
-            ));
-            b.ignored.insert(name);
-            continue;
-        }
-        for field in ["udp-over-tcp", "udp-over-tcp-version"] {
-            if ty != "ss" && get(p, field).is_some() {
-                b.warn(format!("proxy {name}: ignored unsupported {field}"));
-            }
-        }
-        // Older mihomo profiles occasionally carry an incomplete, disabled
-        // gRPC entry. Keep the established skip-and-warn behavior for that
-        // shape while fully validating entries that provide a server.
-        if network == "grpc" && get(p, "server").is_none() {
-            b.warn(format!(
-                "proxy {name} has unsupported network grpc or is missing server and was ignored"
-            ));
-            b.ignored.insert(name);
-            continue;
-        }
-        for field in ["smux", "packet-encoding"] {
-            let supported = if field == "smux" {
-                matches!(ty.as_str(), "ss" | "trojan" | "vless" | "vmess")
-            } else {
-                matches!(ty.as_str(), "vless" | "vmess")
-            };
-            if !supported && get(p, field).is_some() {
-                b.warn(format!("proxy {name}: ignored unsupported {field}"));
-            }
-        }
-        let server = server(p, &name)?;
-        let udp = bool_of(p, "udp").unwrap_or(false);
-        let kind = match ty.as_str() {
-            "socks5" | "http" => {
-                let auth = str_of(p, "username").map(|username| ProxyAuth {
-                    username,
-                    password: password_value(p).unwrap_or_default(),
-                });
-                let tls = tls(p, &name, false)?;
-                if ty == "socks5" {
-                    OutboundKind::Socks5 {
-                        server,
-                        auth,
-                        udp,
-                        tls,
-                    }
-                } else {
-                    OutboundKind::Http { server, auth, tls }
-                }
-            }
-            "ss" => {
-                let cipher = str_of(p, "cipher").ok_or_else(|| error(&name, "missing cipher"))?;
-                // 明文模式（cipher: none）不需要密钥，密码可省略、为空或任意值（与 mihomo 对齐）。
-                let password = if cipher == "none" {
-                    password_value(p).unwrap_or_default()
-                } else {
-                    required_password(p, &name)?
-                };
-                validate_ss(&cipher, &password).map_err(|e| error(&name, &e))?;
-                let plugin = ss_plugin(p, &name, &server)?;
-                let uot = if bool_of(p, "udp-over-tcp").unwrap_or(false) {
-                    let version = match get(p, "udp-over-tcp-version") {
-                        None => 1,
-                        Some(_) => int_of(p, "udp-over-tcp-version").unwrap_or(0),
-                    };
-                    if !(1..=2).contains(&version) {
-                        return Err(error(&name, "udp-over-tcp-version must be 1 or 2"));
-                    }
-                    Some(version as u8)
-                } else {
-                    None
-                };
-                OutboundKind::Shadowsocks {
-                    server,
-                    cipher,
-                    password,
-                    udp,
-                    mux: mux(p, &name, b)?,
-                    plugin,
-                    uot,
-                }
-            }
-            "anytls" => {
-                let limit =
-                    |key: &str, default: i64, min: i64, max: i64| -> Result<i64, ConfigError> {
-                        let n =
-                            match get(p, key) {
-                                None => default,
-                                Some(v) => crate::yaml::scalar(v)
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                    .ok_or_else(|| error(&name, "invalid AnyTLS session option"))?,
-                            };
-                        if !(min..=max).contains(&n) {
-                            return Err(error(&name, "invalid AnyTLS session option"));
-                        }
-                        Ok(n)
-                    };
-                OutboundKind::AnyTls(AnyTlsSpec {
-                    server,
-                    password: required_password(p, &name)?,
-                    tls: tls(p, &name, true)?.unwrap(),
-                    idle_check_secs: limit("idle-session-check-interval", 30, 1, 3600)? as u64,
-                    idle_timeout_secs: limit("idle-session-timeout", 30, 1, 3600)? as u64,
-                    min_idle_sessions: limit("min-idle-session", 0, 0, 4)? as usize,
-                    udp,
-                })
-            }
-            "trojan" | "vless" | "vmess" => {
-                let security = tls(p, &name, ty == "trojan")?
-                    .map(SecuritySpec::Tls)
-                    .unwrap_or(SecuritySpec::None);
-                let transport = match network.as_str() {
-                    "tcp" => TransportSpec::Tcp,
-                    "ws" if http_upgrade => {
-                        TransportSpec::HttpUpgrade(http_upgrade_spec(p, &name)?)
-                    }
-                    "ws" => TransportSpec::Ws(ws(p, &name)?),
-                    "grpc" => TransportSpec::Grpc(grpc(p, &name)?),
-                    "h2" => TransportSpec::H2(h2_spec(p, &name)?),
-                    "http" => TransportSpec::Http(http_spec(p, &name)?),
-                    "xhttp" => TransportSpec::XHttp(xhttp_spec(p, &name)?),
-                    "kcp" => TransportSpec::Kcp(kcp_spec(p, &name)?),
-                    "mekya" => TransportSpec::Mekya(mekya_spec(p, &name)?),
-                    "quic" => TransportSpec::Quic,
-                    _ => unreachable!(),
-                };
-                let stream = StreamProxySpec {
-                    server,
-                    udp,
-                    security,
-                    transport,
-                    mux: mux(p, &name, b)?,
-                    packet_encoding: match str_of(p, "packet-encoding").as_deref() {
-                        None | Some("") => PacketEncoding::Default,
-                        Some("packetaddr") if ty != "trojan" => PacketEncoding::PacketAddr,
-                        Some("xudp") if ty != "trojan" => PacketEncoding::Xudp,
-                        _ => return Err(error(&name, "unsupported packet-encoding")),
-                    },
-                    vision: flow.is_some(),
-                    vless_encryption: if ty == "vless" {
-                        vless_encryption
-                    } else {
-                        None
-                    },
-                };
-                if stream.vision {
-                    // Vision 需要直接控制外层 TLS 记录：只能是 TCP 传输上的 TLS / Reality
-                    if !matches!(stream.transport, TransportSpec::Tcp) || stream.tls().is_none() {
-                        return Err(error(
-                            &name,
-                            "VLESS Vision requires TCP transport with TLS or Reality",
-                        ));
-                    }
-                }
-                if stream.vless_encryption.is_some() && stream.vision {
-                    return Err(error(
-                        &name,
-                        "VLESS Encryption cannot be combined with Vision",
-                    ));
-                }
-                if matches!(
-                    stream.transport,
-                    TransportSpec::Ws(_) | TransportSpec::HttpUpgrade(_)
-                ) && matches!(&stream.security, SecuritySpec::Tls(t) if t.alpn.iter().any(|a| a != "http/1.1"))
-                {
-                    return Err(error(&name, "WebSocket requires HTTP/1.1 ALPN"));
-                }
-                if matches!(stream.transport, TransportSpec::Grpc(_)) {
-                    let tls = match &stream.security {
-                        SecuritySpec::Tls(t) => t,
-                        _ => return Err(error(&name, "gRPC requires TLS")),
-                    };
-                    if tls.alpn.iter().any(|a| a != "h2") {
-                        return Err(error(&name, "gRPC requires h2 ALPN"));
-                    }
-                }
-                if matches!(stream.transport, TransportSpec::H2(_)) {
-                    let tls = match &stream.security {
-                        SecuritySpec::Tls(t) => t,
-                        _ => return Err(error(&name, "HTTP/2 transport requires TLS")),
-                    };
-                    if tls.alpn.iter().any(|a| a != "h2") {
-                        return Err(error(&name, "HTTP/2 transport requires h2 ALPN"));
-                    }
-                }
-                if matches!(stream.transport, TransportSpec::Http(_)) {
-                    if let SecuritySpec::Tls(tls) = &stream.security {
-                        if tls.alpn.iter().any(|a| a != "http/1.1") {
-                            return Err(error(&name, "HTTP transport requires HTTP/1.1 ALPN"));
-                        }
-                    }
-                }
-                if matches!(stream.transport, TransportSpec::XHttp(_))
-                    && matches!(&stream.security, SecuritySpec::Tls(t) if t.alpn.iter().any(|a| a != "h2"))
-                {
-                    return Err(error(&name, "XHTTP currently requires h2 ALPN"));
-                }
-                if matches!(stream.transport, TransportSpec::Kcp(_))
-                    && !matches!(stream.security, SecuritySpec::None)
-                {
-                    return Err(error(
-                        &name,
-                        "mKCP does not support an additional TLS layer",
-                    ));
-                }
-                if matches!(stream.transport, TransportSpec::Mekya(_)) {
-                    if let SecuritySpec::Tls(tls) = &stream.security {
-                        if tls.alpn.iter().any(|a| a != "h2" && a != "http/1.1") {
-                            return Err(error(&name, "Mekya requires h2 or HTTP/1.1 ALPN"));
-                        }
-                    }
-                }
-                if matches!(stream.transport, TransportSpec::Quic) {
-                    let tls = match &stream.security {
-                        SecuritySpec::Tls(t) => t,
-                        _ => return Err(error(&name, "QUIC transport requires TLS")),
-                    };
-                    if tls.alpn.iter().any(|a| a != "h3") {
-                        return Err(error(&name, "QUIC transport requires h3 ALPN"));
-                    }
-                    if tls.reality.is_some() {
-                        return Err(error(&name, "QUIC transport cannot use Reality"));
-                    }
-                    if tls.ech.is_some() {
-                        return Err(error(&name, "QUIC transport does not support ECH"));
-                    }
-                }
-                if ty == "trojan" {
-                    OutboundKind::Trojan {
-                        stream,
-                        password: required_password(p, &name)?,
-                    }
-                } else {
-                    let text = str_of(p, "uuid").ok_or_else(|| error(&name, "missing uuid"))?;
-                    let uuid = parse_uuid(&text).ok_or_else(|| error(&name, "invalid uuid"))?;
-                    if ty == "vless" {
-                        OutboundKind::Vless { stream, uuid }
-                    } else {
-                        let alter_id = match get(p, "alterId") {
-                            None => 0,
-                            Some(v) => crate::yaml::scalar(v)
-                                .and_then(|s| s.parse::<u16>().ok())
-                                .ok_or_else(|| error(&name, "invalid alterId"))?,
-                        };
-                        let cipher = str_of(p, "cipher").unwrap_or_else(|| "auto".into());
-                        if !matches!(
-                            cipher.as_str(),
-                            "auto"
-                                | "aes-128-gcm"
-                                | "chacha20-poly1305"
-                                | "none"
-                                | "zero"
-                                | "aes-128-cfb"
-                        ) {
-                            return Err(error(&name, "unsupported VMess cipher"));
-                        }
-                        OutboundKind::Vmess {
-                            stream,
-                            protocol: VmessSpec {
-                                uuid,
-                                alter_id,
-                                cipher,
-                                global_padding: bool_of(p, "global-padding").unwrap_or(false),
-                                authenticated_length: bool_of(p, "authenticated-length")
-                                    .unwrap_or(false),
-                            },
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
-        };
-        let index = b.push_outbound(name.clone(), kind);
-        register_dialer(p, &name, index, b)?;
+        parse_one(p, &format!("proxies[{i}]"), b, Some(&mut ignored_types))?;
     }
     if !ignored_types.is_empty() {
         let detail: Vec<String> = ignored_types
@@ -471,6 +27,449 @@ pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<(), ConfigError> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn parse_one(
+    p: &Yaml,
+    missing_label: &str,
+    b: &mut Builder,
+    ignored_types: Option<&mut BTreeMap<String, usize>>,
+) -> Result<Option<usize>, ConfigError> {
+    let name = str_of(p, "name")
+        .ok_or_else(|| ConfigError(format!("{missing_label} is missing name")))?;
+    if is_reserved(&name) || name.eq_ignore_ascii_case(TAG_GLOBAL) {
+        b.warn(format!("proxy {name} uses a reserved name and was ignored"));
+        return Ok(None);
+    }
+    if b.names.contains_key(&name) || b.ignored.contains(&name) {
+        return Err(ConfigError(format!("duplicate proxy name {name}")));
+    }
+    let ty = str_of(p, "type").unwrap_or_default().to_ascii_lowercase();
+    if ty == "tailscale" {
+        let spec = super::tailscale::parse(p, &name, b)?;
+        if spec.enabled
+            && b.outbounds
+                .iter()
+                .any(|o| matches!(&o.kind, OutboundKind::Tailscale(t) if t.enabled))
+        {
+            return Err(ConfigError(
+                "only one active Tailscale identity is supported".into(),
+            ));
+        }
+        let index = b.push_outbound(name.clone(), OutboundKind::Tailscale(spec));
+        register_dialer(p, &name, index, b)?;
+        return Ok(Some(index));
+    }
+    if ty == "shadowquic" {
+        let versions = list_of(p, "quic-versions");
+        let only_v2 = !versions.is_empty()
+            && versions.iter().all(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().replace('_', "-").as_str(),
+                    "v2" | "2" | "rfc9369" | "rfc-9369"
+                )
+            });
+        if only_v2 {
+            // quinn-proto 0.11 + rustls currently expose only QUIC v1 and
+            // draft-v1 Initial/Retry key material. Do not silently send a
+            // v1 packet for a node that explicitly requires RFC 9369.
+            b.warn(format!(
+                "proxy {name}: ShadowQUIC QUIC v2 is unsupported by quinn/rustls; node was ignored"
+            ));
+            b.ignored.insert(name);
+            return Ok(None);
+        }
+        if !super::p3::compiled("quic") {
+            b.warn(format!(
+                "proxy {name}: ShadowQUIC requires compiled QUIC v1 support; node was ignored"
+            ));
+            b.ignored.insert(name);
+            return Ok(None);
+        }
+    }
+    if matches!(
+        ty.as_str(),
+        "ssr" | "snell" | "naive" | "ssh" | "mieru" | "sudoku" | "shadowquic"
+    ) {
+        return match super::p4::parse(&ty, p, &name, b)? {
+            Some(kind) => {
+                let index = b.push_outbound(name.clone(), kind);
+                register_dialer(p, &name, index, b)?;
+                Ok(Some(index))
+            }
+            None => {
+                b.ignored.insert(name);
+                Ok(None)
+            }
+        };
+    }
+    if matches!(ty.as_str(), "hysteria2" | "hysteria" | "tuic" | "wireguard") {
+        if !super::p3::compiled(&ty) {
+            b.warn(format!(
+                "proxy {name}: {ty} is not compiled in and was ignored"
+            ));
+            b.ignored.insert(name);
+            return Ok(None);
+        }
+        return match super::p3::parse(&ty, p, &name, b)? {
+            Some(kind) => {
+                let index = b.push_outbound(name.clone(), kind);
+                register_dialer(p, &name, index, b)?;
+                Ok(Some(index))
+            }
+            None => {
+                b.ignored.insert(name);
+                Ok(None)
+            }
+        };
+    }
+    if !matches!(
+        ty.as_str(),
+        "socks5" | "http" | "ss" | "trojan" | "vless" | "vmess" | "anytls"
+    ) {
+        let key = if ty.is_empty() { "unknown".into() } else { ty };
+        if let Some(map) = ignored_types {
+            *map.entry(key).or_default() += 1;
+        } else {
+            b.warn(format!("ignored proxies with unsupported types ({key}: 1)"));
+        }
+        b.ignored.insert(name);
+        return Ok(None);
+    }
+    if ty == "ss" {
+        if get(p, "reality-opts").is_some() {
+            b.warn(format!(
+                "proxy {name}: Shadowsocks cannot use Reality and was ignored"
+            ));
+            b.ignored.insert(name);
+            return Ok(None);
+        }
+        if str_of(p, "client-fingerprint").is_some() {
+            b.warn(format!(
+                "proxy {name}: ignored client-fingerprint without a TLS transport"
+            ));
+        }
+    }
+    let network = str_of(p, "network")
+        .unwrap_or_else(|| "tcp".into())
+        .to_ascii_lowercase();
+    let network = if network == "mkcp" {
+        "kcp".into()
+    } else {
+        network
+    };
+    if network == "kcp" && ty != "vmess" {
+        b.warn(format!("proxy {name}: mKCP is mihomo-compatible only for VMess; using it for {ty} is an Oryn extension"));
+    }
+    if network == "mekya" && ty != "vmess" {
+        b.warn(format!("proxy {name}: Mekya is mihomo-compatible only for VMess; using it for {ty} is an Oryn extension"));
+    }
+    let http_upgrade = network == "ws"
+        && get(p, "ws-opts")
+            .and_then(|opts| bool_of(opts, "v2ray-http-upgrade"))
+            .unwrap_or(false);
+    let flow = str_of(p, "flow").filter(|f| !f.is_empty());
+    let vless_encryption = if ty == "vless" {
+        crate::VlessEncryptionSpec::parse(&str_of(p, "encryption").unwrap_or_default())?
+    } else {
+        if get(p, "encryption").is_some() {
+            b.warn(format!(
+                "proxy {name}: ignored encryption on non-VLESS proxy"
+            ));
+        }
+        None
+    };
+    let skip = if flow.is_some()
+        && (ty != "vless" || flow.as_deref() != Some("xtls-rprx-vision"))
+    {
+        Some("flow")
+    } else if str_of(p, "plugin").is_some()
+        && !(ty == "ss"
+            && matches!(
+                str_of(p, "plugin").as_deref(),
+                Some("shadow-tls" | "obfs" | "simple-obfs" | "v2ray-plugin" | "gost-plugin")
+            ))
+    {
+        Some("plugin")
+    } else if network != "tcp"
+        && !(matches!(
+            network.as_str(),
+            "ws" | "grpc" | "h2" | "http" | "xhttp" | "kcp" | "mekya" | "quic"
+        ) && matches!(ty.as_str(), "trojan" | "vless" | "vmess"))
+    {
+        Some("network")
+    } else if network == "quic" && !super::p3::compiled("quic") {
+        b.warn(format!(
+            "proxy {name}: network quic is not compiled in and was ignored"
+        ));
+        b.ignored.insert(name);
+        return Ok(None);
+    } else {
+        None
+    };
+    if let Some(field) = skip {
+        b.warn(format!(
+            "proxy {name} has unsupported {field} and was ignored"
+        ));
+        b.ignored.insert(name);
+        return Ok(None);
+    }
+    for field in ["udp-over-tcp", "udp-over-tcp-version"] {
+        if ty != "ss" && get(p, field).is_some() {
+            b.warn(format!("proxy {name}: ignored unsupported {field}"));
+        }
+    }
+    // Older mihomo profiles occasionally carry an incomplete, disabled
+    // gRPC entry. Keep the established skip-and-warn behavior for that
+    // shape while fully validating entries that provide a server.
+    if network == "grpc" && get(p, "server").is_none() {
+        b.warn(format!(
+            "proxy {name} has unsupported network grpc or is missing server and was ignored"
+        ));
+        b.ignored.insert(name);
+        return Ok(None);
+    }
+    for field in ["smux", "packet-encoding"] {
+        let supported = if field == "smux" {
+            matches!(ty.as_str(), "ss" | "trojan" | "vless" | "vmess")
+        } else {
+            matches!(ty.as_str(), "vless" | "vmess")
+        };
+        if !supported && get(p, field).is_some() {
+            b.warn(format!("proxy {name}: ignored unsupported {field}"));
+        }
+    }
+    let server = server(p, &name)?;
+    let udp = bool_of(p, "udp").unwrap_or(false);
+    let kind = match ty.as_str() {
+        "socks5" | "http" => {
+            let auth = str_of(p, "username").map(|username| ProxyAuth {
+                username,
+                password: password_value(p).unwrap_or_default(),
+            });
+            let tls = tls(p, &name, false)?;
+            if ty == "socks5" {
+                OutboundKind::Socks5 {
+                    server,
+                    auth,
+                    udp,
+                    tls,
+                }
+            } else {
+                OutboundKind::Http { server, auth, tls }
+            }
+        }
+        "ss" => {
+            let cipher = str_of(p, "cipher").ok_or_else(|| error(&name, "missing cipher"))?;
+            // 明文模式（cipher: none）不需要密钥，密码可省略、为空或任意值（与 mihomo 对齐）。
+            let password = if cipher == "none" {
+                password_value(p).unwrap_or_default()
+            } else {
+                required_password(p, &name)?
+            };
+            validate_ss(&cipher, &password).map_err(|e| error(&name, &e))?;
+            let plugin = ss_plugin(p, &name, &server)?;
+            let uot = if bool_of(p, "udp-over-tcp").unwrap_or(false) {
+                Some(parse_uot_version(
+                    p,
+                    &name,
+                    "udp-over-tcp-version",
+                    1,
+                    false,
+                    "udp-over-tcp-version must be 1 or 2",
+                )?)
+            } else {
+                None
+            };
+            OutboundKind::Shadowsocks {
+                server,
+                cipher,
+                password,
+                udp,
+                mux: mux(p, &name, b)?,
+                plugin,
+                uot,
+            }
+        }
+        "anytls" => {
+            let limit = |key, default, min, max| {
+                super::parse_bounded_int(p, key, default, min, max, || {
+                    error(&name, "invalid AnyTLS session option")
+                })
+            };
+            OutboundKind::AnyTls(AnyTlsSpec {
+                server,
+                password: required_password(p, &name)?,
+                tls: tls(p, &name, true)?.unwrap(),
+                idle_check_secs: limit("idle-session-check-interval", 30, 1, 3600)? as u64,
+                idle_timeout_secs: limit("idle-session-timeout", 30, 1, 3600)? as u64,
+                min_idle_sessions: limit("min-idle-session", 0, 0, 4)? as usize,
+                udp,
+            })
+        }
+        "trojan" | "vless" | "vmess" => {
+            let security = tls(p, &name, ty == "trojan")?
+                .map(SecuritySpec::Tls)
+                .unwrap_or(SecuritySpec::None);
+            let transport = match network.as_str() {
+                "tcp" => TransportSpec::Tcp,
+                "ws" if http_upgrade => TransportSpec::HttpUpgrade(http_upgrade_spec(p, &name)?),
+                "ws" => TransportSpec::Ws(ws(p, &name)?),
+                "grpc" => TransportSpec::Grpc(grpc(p, &name)?),
+                "h2" => TransportSpec::H2(h2_spec(p, &name)?),
+                "http" => TransportSpec::Http(http_spec(p, &name)?),
+                "xhttp" => TransportSpec::XHttp(xhttp_spec(p, &name)?),
+                "kcp" => TransportSpec::Kcp(kcp_spec(p, &name)?),
+                "mekya" => TransportSpec::Mekya(mekya_spec(p, &name)?),
+                "quic" => TransportSpec::Quic,
+                _ => unreachable!(),
+            };
+            let stream = StreamProxySpec {
+                server,
+                udp,
+                security,
+                transport,
+                mux: mux(p, &name, b)?,
+                packet_encoding: match str_of(p, "packet-encoding").as_deref() {
+                    None | Some("") => PacketEncoding::Default,
+                    Some("packetaddr") if ty != "trojan" => PacketEncoding::PacketAddr,
+                    Some("xudp") if ty != "trojan" => PacketEncoding::Xudp,
+                    _ => return Err(error(&name, "unsupported packet-encoding")),
+                },
+                vision: flow.is_some(),
+                vless_encryption: if ty == "vless" {
+                    vless_encryption
+                } else {
+                    None
+                },
+            };
+            if stream.vision {
+                // Vision 需要直接控制外层 TLS 记录：只能是 TCP 传输上的 TLS / Reality
+                if !matches!(stream.transport, TransportSpec::Tcp) || stream.tls().is_none() {
+                    return Err(error(
+                        &name,
+                        "VLESS Vision requires TCP transport with TLS or Reality",
+                    ));
+                }
+            }
+            if stream.vless_encryption.is_some() && stream.vision {
+                return Err(error(
+                    &name,
+                    "VLESS Encryption cannot be combined with Vision",
+                ));
+            }
+            if matches!(
+                stream.transport,
+                TransportSpec::Ws(_) | TransportSpec::HttpUpgrade(_)
+            ) && matches!(&stream.security, SecuritySpec::Tls(t) if t.alpn.iter().any(|a| a != "http/1.1"))
+            {
+                return Err(error(&name, "WebSocket requires HTTP/1.1 ALPN"));
+            }
+            if matches!(stream.transport, TransportSpec::Grpc(_)) {
+                let tls = match &stream.security {
+                    SecuritySpec::Tls(t) => t,
+                    _ => return Err(error(&name, "gRPC requires TLS")),
+                };
+                if tls.alpn.iter().any(|a| a != "h2") {
+                    return Err(error(&name, "gRPC requires h2 ALPN"));
+                }
+            }
+            if matches!(stream.transport, TransportSpec::H2(_)) {
+                let tls = match &stream.security {
+                    SecuritySpec::Tls(t) => t,
+                    _ => return Err(error(&name, "HTTP/2 transport requires TLS")),
+                };
+                if tls.alpn.iter().any(|a| a != "h2") {
+                    return Err(error(&name, "HTTP/2 transport requires h2 ALPN"));
+                }
+            }
+            if matches!(stream.transport, TransportSpec::Http(_)) {
+                if let SecuritySpec::Tls(tls) = &stream.security {
+                    if tls.alpn.iter().any(|a| a != "http/1.1") {
+                        return Err(error(&name, "HTTP transport requires HTTP/1.1 ALPN"));
+                    }
+                }
+            }
+            if matches!(stream.transport, TransportSpec::XHttp(_))
+                && matches!(&stream.security, SecuritySpec::Tls(t) if t.alpn.iter().any(|a| a != "h2"))
+            {
+                return Err(error(&name, "XHTTP currently requires h2 ALPN"));
+            }
+            if matches!(stream.transport, TransportSpec::Kcp(_))
+                && !matches!(stream.security, SecuritySpec::None)
+            {
+                return Err(error(
+                    &name,
+                    "mKCP does not support an additional TLS layer",
+                ));
+            }
+            if matches!(stream.transport, TransportSpec::Mekya(_)) {
+                if let SecuritySpec::Tls(tls) = &stream.security {
+                    if tls.alpn.iter().any(|a| a != "h2" && a != "http/1.1") {
+                        return Err(error(&name, "Mekya requires h2 or HTTP/1.1 ALPN"));
+                    }
+                }
+            }
+            if matches!(stream.transport, TransportSpec::Quic) {
+                let tls = match &stream.security {
+                    SecuritySpec::Tls(t) => t,
+                    _ => return Err(error(&name, "QUIC transport requires TLS")),
+                };
+                if tls.alpn.iter().any(|a| a != "h3") {
+                    return Err(error(&name, "QUIC transport requires h3 ALPN"));
+                }
+                if tls.reality.is_some() {
+                    return Err(error(&name, "QUIC transport cannot use Reality"));
+                }
+                if tls.ech.is_some() {
+                    return Err(error(&name, "QUIC transport does not support ECH"));
+                }
+            }
+            if ty == "trojan" {
+                OutboundKind::Trojan {
+                    stream,
+                    password: required_password(p, &name)?,
+                }
+            } else {
+                let text = str_of(p, "uuid").ok_or_else(|| error(&name, "missing uuid"))?;
+                let uuid = parse_uuid(&text).ok_or_else(|| error(&name, "invalid uuid"))?;
+                if ty == "vless" {
+                    OutboundKind::Vless { stream, uuid }
+                } else {
+                    let alter_id = super::parse_bounded_int(p, "alterId", 0, 0, u16::MAX as i64, || {
+                        error(&name, "invalid alterId")
+                    })? as u16;
+                    let cipher = str_of(p, "cipher").unwrap_or_else(|| "auto".into());
+                    if !matches!(
+                        cipher.as_str(),
+                        "auto"
+                            | "aes-128-gcm"
+                            | "chacha20-poly1305"
+                            | "none"
+                            | "zero"
+                            | "aes-128-cfb"
+                    ) {
+                        return Err(error(&name, "unsupported VMess cipher"));
+                    }
+                    OutboundKind::Vmess {
+                        stream,
+                        protocol: VmessSpec {
+                            uuid,
+                            alter_id,
+                            cipher,
+                            global_padding: bool_of(p, "global-padding").unwrap_or(false),
+                            authenticated_length: bool_of(p, "authenticated-length")
+                                .unwrap_or(false),
+                        },
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    };
+    let index = b.push_outbound(name.clone(), kind);
+    register_dialer(p, &name, index, b)?;
+    Ok(Some(index))
 }
 
 pub(super) fn error(name: &str, reason: &str) -> ConfigError {
@@ -495,6 +494,75 @@ fn required_password(p: &Yaml, name: &str) -> Result<String, ConfigError> {
         .ok_or_else(|| error(name, "missing password"))
 }
 
+pub(super) fn parse_sha256_fingerprint(
+    opts: &Yaml,
+    name: &str,
+    err_msg: &str,
+) -> Result<Option<[u8; 32]>, ConfigError> {
+    str_of(opts, "fingerprint")
+        .map(|s| hex::<32>(&s.replace(':', "")).ok_or_else(|| error(name, err_msg)))
+        .transpose()
+}
+
+pub(super) fn parse_uot_version(
+    p: &Yaml,
+    name: &str,
+    key: &str,
+    default: i64,
+    allow_zero: bool,
+    err_msg: &str,
+) -> Result<u8, ConfigError> {
+    let v = match get(p, key) {
+        None => default,
+        Some(_) => int_of(p, key).unwrap_or(-1),
+    };
+    if allow_zero && v == 0 {
+        return Ok(default as u8);
+    }
+    if !(1..=2).contains(&v) {
+        return Err(error(name, err_msg));
+    }
+    Ok(v as u8)
+}
+
+pub(super) fn parse_shadow_tls(
+    p: &Yaml,
+    opts: &Yaml,
+    name: &str,
+    default_version: i64,
+    client_fingerprint: Option<String>,
+) -> Result<ShadowTlsSpec, ConfigError> {
+    let version = match get(opts, "version") {
+        None => default_version,
+        Some(_) => int_of(opts, "version").unwrap_or(0),
+    };
+    if !(1..=3).contains(&version) {
+        return Err(error(name, "ShadowTLS version must be 1, 2 or 3"));
+    }
+    let host = str_of(opts, "host")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| error(name, "ShadowTLS requires host"))?;
+    let password = if version == 1 {
+        password_value(opts).unwrap_or_default()
+    } else {
+        required_password(opts, name)?
+    };
+    let alpn = list_of(opts, "alpn");
+    if host.len() > 253 || alpn.len() > 16 || alpn.iter().any(|s| s.len() > 255) {
+        return Err(error(name, "invalid ShadowTLS host or ALPN"));
+    }
+    Ok(ShadowTlsSpec {
+        version: version as u8,
+        host,
+        password,
+        alpn,
+        skip_cert_verify: bool_of(opts, "skip-cert-verify")
+            .or_else(|| bool_of(p, "skip-cert-verify"))
+            .unwrap_or(false),
+        client_fingerprint,
+    })
+}
+
 pub(super) fn tls(p: &Yaml, name: &str, required: bool) -> Result<Option<TlsSpec>, ConfigError> {
     if !required && !bool_of(p, "tls").unwrap_or(false) {
         if get(p, "reality-opts").is_some()
@@ -512,13 +580,7 @@ pub(super) fn tls(p: &Yaml, name: &str, required: bool) -> Result<Option<TlsSpec
     if alpn.len() > 16 || alpn.iter().any(|a| a.len() > 255) {
         return Err(error(name, "invalid ALPN"));
     }
-    let fingerprint = match str_of(p, "fingerprint") {
-        Some(s) => Some(
-            hex::<32>(&s.replace(':', ""))
-                .ok_or_else(|| error(name, "invalid SHA-256 fingerprint"))?,
-        ),
-        None => None,
-    };
+    let fingerprint = parse_sha256_fingerprint(p, name, "invalid SHA-256 fingerprint")?;
     let mut client_fingerprint = str_of(p, "client-fingerprint").map(|s| s.to_ascii_lowercase());
     if client_fingerprint
         .as_ref()
@@ -717,6 +779,81 @@ fn valid_header_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_~|".contains(&c))
 }
 
+fn valid_http_path(path: &str, max_len: usize) -> bool {
+    path.starts_with('/')
+        && path.len() <= max_len
+        && !path.bytes().any(|c| c <= 32 || c == 127)
+        && !path.contains('#')
+}
+
+fn parse_scalar_headers(
+    opts: &Yaml,
+    name: &str,
+    err_name: &str,
+    err_val: &str,
+    err_many: &str,
+    forbidden: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let headers = get(opts, "headers")
+        .map(entries)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| {
+            if !valid_header_name(&k) || forbidden(&k) {
+                return Err(error(name, err_name));
+            }
+            let value = crate::yaml::scalar(v).ok_or_else(|| error(name, err_val))?;
+            if value.len() > 4096 || value.bytes().any(|c| c < 32 || c == 127) {
+                return Err(error(name, err_val));
+            }
+            Ok((k, value))
+        })
+        .collect::<Result<Vec<_>, ConfigError>>()?;
+    if headers.len() > 32
+        || headers
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 4)
+            .sum::<usize>()
+            > 8192
+    {
+        return Err(error(name, err_many));
+    }
+    Ok(headers)
+}
+
+type ListHeaders = (Vec<String>, Vec<(String, String)>);
+
+fn parse_list_headers(
+    opts: &Yaml,
+    name: &str,
+    err_name: &str,
+    err_val: &str,
+    forbidden: impl Fn(&str) -> bool,
+) -> Result<ListHeaders, ConfigError> {
+    let mut hosts = Vec::new();
+    let mut headers = Vec::new();
+    if let Some(h) = get(opts, "headers") {
+        for (key, value) in entries(h) {
+            if !valid_header_name(&key) || forbidden(&key) {
+                return Err(error(name, err_name));
+            }
+            let values = crate::yaml::list_value(value);
+            if values
+                .iter()
+                .any(|v| v.len() > 1024 || v.bytes().any(|c| c < 32 || c == 127))
+            {
+                return Err(error(name, err_val));
+            }
+            if key.eq_ignore_ascii_case("host") {
+                hosts = values;
+            } else if let Some(first) = values.into_iter().next() {
+                headers.push((key, first));
+            }
+        }
+    }
+    Ok((hosts, headers))
+}
+
 fn ws(p: &Yaml, name: &str) -> Result<WsSpec, ConfigError> {
     let empty = Yaml::Null;
     let opts = get(p, "ws-opts").unwrap_or(&empty);
@@ -742,30 +879,17 @@ fn ws(p: &Yaml, name: &str) -> Result<WsSpec, ConfigError> {
             format!("{base}?{}", kept.join("&"))
         };
     }
-    let max = match get(opts, "max-early-data") {
-        Some(v) => crate::yaml::scalar(v)
-            .and_then(|s| s.parse::<i64>().ok())
-            .ok_or_else(|| error(name, "invalid WS max-early-data"))?,
-        None => query_early.unwrap_or(0),
-    };
+    let max = super::parse_bounded_int(
+        opts,
+        "max-early-data",
+        query_early.unwrap_or(0),
+        0,
+        4096,
+        || error(name, "invalid WS early data options"),
+    )?;
     let early_data_header =
         str_of(opts, "early-data-header-name").unwrap_or_else(|| "Sec-WebSocket-Protocol".into());
-    let headers = get(opts, "headers")
-        .map(entries)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, v)| {
-            Ok((
-                k,
-                crate::yaml::scalar(v).ok_or_else(|| error(name, "invalid WS header value"))?,
-            ))
-        })
-        .collect::<Result<Vec<_>, ConfigError>>()?;
-    if !path.starts_with('/')
-        || path.len() > 4096
-        || path.bytes().any(|c| c <= 32 || c == 127)
-        || path.contains('#')
-    {
+    if !valid_http_path(&path, 4096) {
         return Err(error(name, "invalid WS path"));
     }
     let reserved = |s: &str| {
@@ -779,27 +903,17 @@ fn ws(p: &Yaml, name: &str) -> Result<WsSpec, ConfigError> {
                 | "sec-websocket-accept"
         )
     };
-    if !(0..=4096).contains(&max)
-        || !valid_header_name(&early_data_header)
-        || reserved(&early_data_header)
-    {
+    if !valid_header_name(&early_data_header) || reserved(&early_data_header) {
         return Err(error(name, "invalid WS early data options"));
     }
-    if headers.len() > 32
-        || headers
-            .iter()
-            .map(|(k, v)| k.len() + v.len() + 4)
-            .sum::<usize>()
-            > 8192
-        || headers.iter().any(|(k, v)| {
-            !valid_header_name(k)
-                || v.len() > 4096
-                || v.bytes().any(|c| c < 32 || c == 127)
-                || (reserved(k) && !k.eq_ignore_ascii_case("host"))
-        })
-    {
-        return Err(error(name, "invalid or reserved WS header"));
-    }
+    let headers = parse_scalar_headers(
+        opts,
+        name,
+        "invalid or reserved WS header",
+        "invalid WS header value",
+        "invalid or reserved WS header",
+        |k| reserved(k) && !k.eq_ignore_ascii_case("host"),
+    )?;
     Ok(WsSpec {
         path,
         headers,
@@ -812,48 +926,26 @@ pub(super) fn transport_headers(
     opts: &Yaml,
     name: &str,
 ) -> Result<Vec<(String, String)>, ConfigError> {
-    let headers = get(opts, "headers")
-        .map(entries)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, v)| {
-            if !valid_header_name(&k)
-                || matches!(
-                    k.to_ascii_lowercase().as_str(),
-                    "connection" | "upgrade" | "content-length" | "transfer-encoding"
-                )
-            {
-                return Err(error(name, "invalid HTTP header name"));
-            }
-            let value =
-                crate::yaml::scalar(v).ok_or_else(|| error(name, "invalid HTTP header value"))?;
-            if value.len() > 4096 || value.bytes().any(|c| c < 32 || c == 127) {
-                return Err(error(name, "invalid HTTP header value"));
-            }
-            Ok((k, value))
-        })
-        .collect::<Result<Vec<_>, ConfigError>>()?;
-    if headers.len() > 32
-        || headers
-            .iter()
-            .map(|(k, v)| k.len() + v.len() + 4)
-            .sum::<usize>()
-            > 8192
-    {
-        return Err(error(name, "too many HTTP headers"));
-    }
-    Ok(headers)
+    parse_scalar_headers(
+        opts,
+        name,
+        "invalid HTTP header name",
+        "invalid HTTP header value",
+        "too many HTTP headers",
+        |k| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "connection" | "upgrade" | "content-length" | "transfer-encoding"
+            )
+        },
+    )
 }
 
 fn http_upgrade_spec(p: &Yaml, name: &str) -> Result<HttpUpgradeSpec, ConfigError> {
     let empty = Yaml::Null;
     let opts = get(p, "ws-opts").unwrap_or(&empty);
     let path = str_of(opts, "path").unwrap_or_else(|| "/".into());
-    if !path.starts_with('/')
-        || path.len() > 4096
-        || path.bytes().any(|c| c <= 32 || c == 127)
-        || path.contains('#')
-    {
+    if !valid_http_path(&path, 4096) {
         return Err(error(name, "invalid HTTPUpgrade path"));
     }
     Ok(HttpUpgradeSpec {
@@ -894,16 +986,10 @@ fn mux(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<MuxSpec>, ConfigE
         _ => return Err(error(name, "unsupported mux protocol")),
     };
     let number = |key: &str, default: i64, max: i64| -> Result<usize, ConfigError> {
-        let n = match get(opts, key) {
-            None => default,
-            Some(v) => crate::yaml::scalar(v)
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or_else(|| error(name, "invalid mux limit"))?,
-        };
-        if !(1..=max).contains(&n) {
-            return Err(error(name, "invalid mux limit"));
-        }
-        Ok(n as usize)
+        super::parse_bounded_int(opts, key, default, 1, max, || {
+            error(name, "invalid mux limit")
+        })
+        .map(|n| n as usize)
     };
     let max_connections = number("max-connections", 4, 16)?;
     let max_streams = number("max-streams", 32, 64)?;
@@ -970,10 +1056,7 @@ fn host_list(opts: &Yaml, key: &str, name: &str) -> Result<Vec<String>, ConfigEr
 }
 
 fn plain_path(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() <= 1024
-        && !path.bytes().any(|c| c <= 32 || c == 127)
-        && !path.contains('#')
+    valid_http_path(path, 1024)
 }
 
 fn h2_spec(p: &Yaml, name: &str) -> Result<H2Spec, ConfigError> {
@@ -1005,34 +1088,20 @@ fn http_spec(p: &Yaml, name: &str) -> Result<HttpSpec, ConfigError> {
     if !plain_path(&path) {
         return Err(error(name, "invalid HTTP path"));
     }
-    let mut hosts = Vec::new();
-    let mut headers = Vec::new();
-    if let Some(h) = get(opts, "headers") {
-        for (key, value) in entries(h) {
-            if !valid_header_name(&key)
-                || matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "connection" | "upgrade" | "content-length" | "transfer-encoding"
-                )
-            {
-                return Err(error(name, "invalid HTTP header name"));
-            }
-            let values = crate::yaml::list_value(value);
-            if values
-                .iter()
-                .any(|v| v.len() > 1024 || v.bytes().any(|c| c < 32 || c == 127))
-            {
-                return Err(error(name, "invalid HTTP header value"));
-            }
-            if key.eq_ignore_ascii_case("host") {
-                if values.len() > 8 {
-                    return Err(error(name, "invalid host list"));
-                }
-                hosts = values;
-            } else if let Some(first) = values.into_iter().next() {
-                headers.push((key, first));
-            }
-        }
+    let (hosts, headers) = parse_list_headers(
+        opts,
+        name,
+        "invalid HTTP header name",
+        "invalid HTTP header value",
+        |k| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "connection" | "upgrade" | "content-length" | "transfer-encoding"
+            )
+        },
+    )?;
+    if hosts.len() > 8 {
+        return Err(error(name, "invalid host list"));
     }
     if headers.len() > 16 {
         return Err(error(name, "too many HTTP headers"));
@@ -1048,7 +1117,6 @@ fn http_spec(p: &Yaml, name: &str) -> Result<HttpSpec, ConfigError> {
 fn first_yaml<'a>(node: &'a Yaml, keys: &[&str]) -> Option<&'a Yaml> {
     keys.iter().find_map(|key| get(node, key))
 }
-type XHttpHeaders = (Vec<String>, Vec<(String, String)>);
 
 fn xhttp_spec(p: &Yaml, name: &str) -> Result<XHttpSpec, ConfigError> {
     let empty = Yaml::Null;
@@ -1076,45 +1144,24 @@ fn xhttp_spec(p: &Yaml, name: &str) -> Result<XHttpSpec, ConfigError> {
     ) {
         return Err(error(name, "invalid XHTTP mode"));
     }
-    let parse_headers = |node: &Yaml| -> Result<XHttpHeaders, ConfigError> {
-        let mut hosts = Vec::new();
-        let mut headers = Vec::new();
-        if let Some(h) = first_yaml(node, &["headers"]) {
-            for (key, value) in entries(h) {
-                if !valid_header_name(&key)
-                    || key.eq_ignore_ascii_case("connection")
-                    || key.eq_ignore_ascii_case("content-length")
-                {
-                    return Err(error(name, "invalid XHTTP header name"));
-                }
-                let values = crate::yaml::list_value(value);
-                if values
-                    .iter()
-                    .any(|v| v.len() > 1024 || v.bytes().any(|c| c < 32 || c == 127))
-                {
-                    return Err(error(name, "invalid XHTTP header value"));
-                }
-                if key.eq_ignore_ascii_case("host") {
-                    hosts = values;
-                } else if let Some(first) = values.into_iter().next() {
-                    headers.push((key, first));
-                }
-            }
-        }
-        if let Some(h) = first_yaml(node, &["host"]) {
-            hosts = crate::yaml::list_value(h);
-        }
-        if hosts.len() > 8
-            || hosts
-                .iter()
-                .any(|v| v.len() > 253 || v.bytes().any(|c| c <= 32 || c == 127))
-            || headers.len() > 32
-        {
-            return Err(error(name, "invalid XHTTP host or headers"));
-        }
-        Ok((hosts, headers))
-    };
-    let (hosts, headers) = parse_headers(opts)?;
+    let (mut hosts, headers) = parse_list_headers(
+        opts,
+        name,
+        "invalid XHTTP header name",
+        "invalid XHTTP header value",
+        |k| k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length"),
+    )?;
+    if let Some(h) = get(opts, "host") {
+        hosts = crate::yaml::list_value(h);
+    }
+    if hosts.len() > 8
+        || hosts
+            .iter()
+            .any(|v| v.len() > 253 || v.bytes().any(|c| c <= 32 || c == 127))
+        || headers.len() > 32
+    {
+        return Err(error(name, "invalid XHTTP host or headers"));
+    }
     let text_opt = |key: &str, default: &str| -> Result<String, ConfigError> {
         if get(opts, key).is_some() && str_of(opts, key).is_none() {
             return Err(error(name, "invalid XHTTP option"));
@@ -1143,39 +1190,19 @@ fn xhttp_spec(p: &Yaml, name: &str) -> Result<XHttpSpec, ConfigError> {
         Ok(value)
     };
     let bounded = |key: &str, default: i64, min: i64, max: i64| -> Result<usize, ConfigError> {
-        let value = match get(opts, key) {
-            None => default,
-            Some(v) => crate::yaml::scalar(v)
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or_else(|| error(name, "invalid XHTTP size option"))?,
-        };
-        if !(min..=max).contains(&value) {
-            return Err(error(name, "invalid XHTTP size option"));
-        }
-        Ok(value as usize)
+        super::parse_bounded_int(opts, key, default, min, max, || {
+            error(name, "invalid XHTTP size option")
+        })
+        .map(|v| v as usize)
     };
     let range_max =
         |node: &Yaml, keys: &[&str], default: &str, limit: usize| -> Result<usize, ConfigError> {
             let text = first_yaml(node, keys)
                 .and_then(crate::yaml::scalar)
                 .unwrap_or_else(|| default.to_string());
-            let mut parts = text.trim().split('-');
-            let first = parts
-                .next()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .ok_or_else(|| error(name, "invalid XHTTP range"))?;
-            let last = match parts.next() {
-                None => first,
-                Some(v) if parts.next().is_none() => v
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| error(name, "invalid XHTTP range"))?,
-                _ => return Err(error(name, "invalid XHTTP range")),
-            };
-            if last < first || last > limit {
-                return Err(error(name, "invalid XHTTP range"));
-            }
-            Ok(last)
+            super::parse_u64_range(&text, 0, limit as u64)
+                .map(|(_, last)| last as usize)
+                .ok_or_else(|| error(name, "invalid XHTTP range"))
         };
     let no_grpc_header = bool_any(opts, &["no-grpc-header", "noGRPCHeader"]).unwrap_or(false);
     if first_yaml(opts, &["no-grpc-header", "noGRPCHeader"]).is_some()
@@ -1230,9 +1257,7 @@ fn xhttp_spec(p: &Yaml, name: &str) -> Result<XHttpSpec, ConfigError> {
                     )
             })
     };
-    if session_placement == "body"
-        || seq_placement == "body"
-        || (session_placement == "header" && !valid_header_name(&session_key))
+    if (session_placement == "header" && !valid_header_name(&session_key))
         || (seq_placement == "header" && !valid_header_name(&seq_key))
         || (session_placement == "cookie" && !valid_cookie_name(&session_key))
         || (seq_placement == "cookie" && !valid_cookie_name(&seq_key))
@@ -1253,22 +1278,9 @@ fn xhttp_spec(p: &Yaml, name: &str) -> Result<XHttpSpec, ConfigError> {
     let padding_text = first_yaml(opts, &["x-padding-bytes", "xPaddingBytes"])
         .and_then(crate::yaml::scalar)
         .unwrap_or_else(|| "100-1000".into());
-    let mut pp = padding_text.trim().split('-');
-    let padding_min = pp
-        .next()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    let (padding_min, padding_max) = super::parse_u64_range(&padding_text, 0, 64 * 1024)
+        .map(|(a, b)| (a as usize, b as usize))
         .ok_or_else(|| error(name, "invalid XHTTP padding range"))?;
-    let padding_max = match pp.next() {
-        None => padding_min,
-        Some(v) if pp.next().is_none() => v
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| error(name, "invalid XHTTP padding range"))?,
-        _ => return Err(error(name, "invalid XHTTP padding range")),
-    };
-    if padding_max < padding_min || padding_max > 64 * 1024 {
-        return Err(error(name, "invalid XHTTP padding range"));
-    }
     let obfs_mode = bool_any(opts, &["x-padding-obfs-mode", "xPaddingObfsMode"]).unwrap_or(false);
     if first_yaml(opts, &["x-padding-obfs-mode", "xPaddingObfsMode"]).is_some()
         && bool_any(opts, &["x-padding-obfs-mode", "xPaddingObfsMode"]).is_none()
@@ -1421,9 +1433,23 @@ fn parse_xhttp_download(
     if get(download, "tls").is_some() && bool_of(download, "tls").is_none() {
         return Err(error(name, "invalid XHTTP download TLS flag"));
     }
+    if bool_of(download, "tls") == Some(false) {
+        for inherited in [
+            "reality-opts",
+            "client-fingerprint",
+            "ech",
+            "ech-opts",
+            "ech-config",
+        ] {
+            if get(download, inherited).is_none() {
+                endpoint_fields.remove(&Yaml::String(inherited.into()));
+            }
+        }
+    }
     let server = server(&endpoint, name)?;
     let required = bool_of(download, "tls").unwrap_or_else(|| {
-        str_of(p, "type").as_deref() == Some("trojan") || bool_of(p, "tls").unwrap_or(false)
+        str_of(p, "type").is_some_and(|t| t.eq_ignore_ascii_case("trojan"))
+            || bool_of(p, "tls").unwrap_or(false)
     });
     let security = tls(&endpoint, name, required)?
         .map(SecuritySpec::Tls)
@@ -1475,28 +1501,12 @@ fn parse_xhttp_reuse(opts: &Yaml, name: &str) -> Result<XHttpReuseSpec, ConfigEr
         return Err(error(name, "invalid XHTTP reuse-settings"));
     }
     let range = |keys: &[&str], limit: usize| -> Result<(usize, usize), ConfigError> {
-        let text = keys
-            .iter()
-            .find_map(|key| get(reuse, key))
-            .and_then(crate::yaml::scalar);
-        let Some(text) = text else { return Ok((0, 0)) };
-        let mut parts = text.trim().split('-');
-        let first = parts
-            .next()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .ok_or_else(|| error(name, "invalid XHTTP reuse range"))?;
-        let last = match parts.next() {
-            None => first,
-            Some(v) if parts.next().is_none() => v
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| error(name, "invalid XHTTP reuse range"))?,
-            _ => return Err(error(name, "invalid XHTTP reuse range")),
+        let Some(text) = first_yaml(reuse, keys).and_then(crate::yaml::scalar) else {
+            return Ok((0, 0));
         };
-        if last < first || last > limit {
-            return Err(error(name, "invalid XHTTP reuse range"));
-        }
-        Ok((first, last))
+        super::parse_u64_range(&text, 0, limit as u64)
+            .map(|(a, b)| (a as usize, b as usize))
+            .ok_or_else(|| error(name, "invalid XHTTP reuse range"))
     };
     for (key, _) in entries(reuse) {
         if ![
@@ -1550,14 +1560,9 @@ fn kcp_spec(p: &Yaml, name: &str) -> Result<KcpSpec, ConfigError> {
 
 fn kcp_spec_opts(opts: &Yaml, name: &str) -> Result<KcpSpec, ConfigError> {
     let number = |key: &str, default: i64, min: i64, max: i64| -> Result<i64, ConfigError> {
-        let v = get(opts, key)
-            .and_then(crate::yaml::scalar)
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(default);
-        if !(min..=max).contains(&v) {
-            return Err(error(name, "invalid mKCP option"));
-        }
-        Ok(v)
+        super::parse_bounded_int(opts, key, default, min, max, || {
+            error(name, "invalid mKCP option")
+        })
     };
     let header = str_of(opts, "header")
         .unwrap_or_else(|| "none".into())
@@ -1624,16 +1629,9 @@ fn mekya_spec(p: &Yaml, name: &str) -> Result<MekyaSpec, ConfigError> {
         return Err(error(name, "invalid Mekya URL"));
     }
     let bounded = |key: &str, default: i64, min: i64, max: i64| -> Result<i64, ConfigError> {
-        let v = match get(opts, key) {
-            None => default,
-            Some(v) => crate::yaml::scalar(v)
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or_else(|| error(name, "invalid Mekya option"))?,
-        };
-        if !(min..=max).contains(&v) {
-            return Err(error(name, "invalid Mekya option"));
-        }
-        Ok(v)
+        super::parse_bounded_int(opts, key, default, min, max, || {
+            error(name, "invalid Mekya option")
+        })
     };
     let kcp = kcp_spec_opts(get(opts, "kcp").unwrap_or(opts), name)?;
     let max_request_size = bounded(
@@ -1669,36 +1667,7 @@ fn ss_plugin(p: &Yaml, name: &str, server: &TargetAddr) -> Result<SsPlugin, Conf
             if get(p, "plugin-opts").is_none() {
                 return Err(error(name, "missing ShadowTLS plugin-opts"));
             }
-            let version = int_of(opts, "version").unwrap_or(0);
-            if !(1..=3).contains(&version) {
-                return Err(error(name, "ShadowTLS version must be 1, 2 or 3"));
-            }
-            let host =
-                str_of(opts, "host").ok_or_else(|| error(name, "ShadowTLS requires host"))?;
-            let password = if version == 1 {
-                password_value(opts).unwrap_or_default()
-            } else {
-                required_password(opts, name)?
-            };
-            let alpn = list_of(opts, "alpn");
-            if host.len() > 253
-                || host.is_empty()
-                || alpn.len() > 16
-                || alpn.iter().any(|s| s.len() > 255)
-            {
-                return Err(error(name, "invalid ShadowTLS host or ALPN"));
-            }
-            Ok(SsPlugin::ShadowTls(ShadowTlsSpec {
-                version: version as u8,
-                host,
-                password,
-                alpn,
-                // mihomo 把它放在 plugin-opts 里；与 v2ray-plugin 一样也接受代理顶层的写法
-                skip_cert_verify: bool_of(opts, "skip-cert-verify")
-                    .or_else(|| bool_of(p, "skip-cert-verify"))
-                    .unwrap_or(false),
-                client_fingerprint: None,
-            }))
+            Ok(SsPlugin::ShadowTls(parse_shadow_tls(p, opts, name, 0, None)?))
         }
         "obfs" | "simple-obfs" => {
             let mode = str_of(opts, "mode").unwrap_or_else(|| "http".into());
@@ -1743,13 +1712,8 @@ fn ss_plugin(p: &Yaml, name: &str, server: &TargetAddr) -> Result<SsPlugin, Conf
             }
             let headers = transport_headers(opts, name)?;
             let tls = if bool_of(opts, "tls").unwrap_or(mode_tls) {
-                let fingerprint = match str_of(opts, "fingerprint") {
-                    Some(s) => Some(
-                        hex::<32>(&s.replace(':', ""))
-                            .ok_or_else(|| error(name, "invalid SHA-256 fingerprint"))?,
-                    ),
-                    None => None,
-                };
+                let fingerprint =
+                    parse_sha256_fingerprint(opts, name, "invalid SHA-256 fingerprint")?;
                 Some(TlsSpec {
                     sni: Some(if host.is_empty() {
                         match server {

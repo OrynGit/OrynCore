@@ -1,7 +1,7 @@
 //! 日志：固定大小的环形缓冲 + 可选的外部回调（Swift 侧转发到 OSLog）。
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
@@ -12,6 +12,7 @@ const RING_CAPACITY: usize = 500;
 const MAX_MESSAGE_LEN: usize = 2000;
 
 pub type LogCallback = Box<dyn Fn(Level, &str) + Send + Sync>;
+type SharedLogCallback = Arc<dyn Fn(Level, &str) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
@@ -23,7 +24,7 @@ pub struct LogEntry {
 
 struct OrynLogger {
     ring: Mutex<VecDeque<LogEntry>>,
-    callback: Mutex<Option<LogCallback>>,
+    callback: Mutex<Option<SharedLogCallback>>,
 }
 
 fn logger() -> &'static OrynLogger {
@@ -45,7 +46,7 @@ pub fn init() {
 
 pub fn set_callback(cb: Option<LogCallback>) {
     init();
-    *logger().callback.lock().unwrap() = cb;
+    *logger().callback.lock().unwrap_or_else(|e| e.into_inner()) = cb.map(Arc::from);
 }
 
 fn parse_level(level: &str) -> LevelFilter {
@@ -54,7 +55,7 @@ fn parse_level(level: &str) -> LevelFilter {
         "warn" | "warning" => LevelFilter::Warn,
         "debug" => LevelFilter::Debug,
         "trace" => LevelFilter::Trace,
-        "off" => LevelFilter::Off,
+        "off" | "silent" => LevelFilter::Off,
         _ => LevelFilter::Info,
     }
 }
@@ -63,26 +64,26 @@ fn parse_level(level: &str) -> LevelFilter {
 static LEVELS: Mutex<(LevelFilter, Option<LevelFilter>)> = Mutex::new((LevelFilter::Info, None));
 
 fn apply_levels() {
-    let (base, over) = *LEVELS.lock().unwrap();
+    let (base, over) = *LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     log::set_max_level(over.unwrap_or(base));
 }
 
 /// 配置文件指定的级别（重载配置时也走这里，不会清除覆盖）。
 pub fn set_level(level: &str) {
     init();
-    LEVELS.lock().unwrap().0 = parse_level(level);
+    LEVELS.lock().unwrap_or_else(|e| e.into_inner()).0 = parse_level(level);
     apply_levels();
 }
 
 /// App 的诊断日志级别覆盖；`None` 恢复为配置文件的级别。
 pub fn set_level_override(level: Option<&str>) {
     init();
-    LEVELS.lock().unwrap().1 = level.map(parse_level);
+    LEVELS.lock().unwrap_or_else(|e| e.into_inner()).1 = level.map(parse_level);
     apply_levels();
 }
 
 pub fn recent(limit: usize) -> Vec<LogEntry> {
-    let ring = logger().ring.lock().unwrap();
+    let ring = logger().ring.lock().unwrap_or_else(|e| e.into_inner());
     ring.iter().rev().take(limit).rev().cloned().collect()
 }
 
@@ -108,18 +109,25 @@ impl Log for OrynLogger {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
+        // 先克隆回调 Arc 并立即释放锁，避免外部回调重入 logging / set_callback 死锁，也避免无回调时多余克隆。
+        let cb = self.callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let entry_message = if cb.is_some() {
+            message.clone()
+        } else {
+            std::mem::take(&mut message)
+        };
         {
-            let mut ring = self.ring.lock().unwrap();
+            let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
             if ring.len() >= RING_CAPACITY {
                 ring.pop_front();
             }
             ring.push_back(LogEntry {
                 time,
                 level: level_str(record.level()),
-                message: message.clone(),
+                message: entry_message,
             });
         }
-        if let Some(cb) = self.callback.lock().unwrap().as_ref() {
+        if let Some(cb) = cb {
             cb(record.level(), &message);
         }
     }

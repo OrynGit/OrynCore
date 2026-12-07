@@ -98,7 +98,7 @@ fn enqueue(ctx: &Rc<EngineCtx>, slot: usize) -> Key {
     key
 }
 async fn settle() {
-    for _ in 0..16 {
+    for _ in 0..32 {
         tokio::task::yield_now().await;
     }
 }
@@ -198,28 +198,29 @@ fn udp_pending_task_cap_clear_reopen() {
         for bind_pending in [true, false] {
             let control = Arc::new(Control::default());
             let ctx = context(&control, false);
+            let max_sessions = ctx.udp.max_sessions();
             for round in 0..2 {
-                for slot in 0..MAX_SESSIONS {
+                for slot in 0..max_sessions {
                     if !bind_pending {
                         control.bind_gate.notify_one();
                     }
                     enqueue(&ctx, slot);
                     settle().await;
                 }
-                assert_eq!(ctx.udp.tasks.get(), MAX_SESSIONS);
+                assert_eq!(ctx.udp.tasks.get(), max_sessions);
                 assert_eq!(
                     control.binds.load(Ordering::Relaxed),
-                    (round + 1) * MAX_SESSIONS
+                    (round + 1) * max_sessions
                 );
-                enqueue(&ctx, MAX_SESSIONS);
-                assert_eq!(ctx.udp.count(), MAX_SESSIONS);
+                enqueue(&ctx, max_sessions);
+                assert_eq!(ctx.udp.count(), max_sessions);
                 let before = ctx.udp.queued_bytes.get();
                 enqueue(&ctx, 0);
                 assert_eq!(ctx.udp.queued_bytes.get(), before + 3248);
                 ctx.udp.clear();
                 assert_eq!(
                     ctx.udp.tasks.get(),
-                    MAX_SESSIONS,
+                    max_sessions,
                     "permits remain RAII-owned until task exit"
                 );
                 settle().await;
@@ -229,7 +230,7 @@ fn udp_pending_task_cap_clear_reopen() {
                     if bind_pending {
                         0
                     } else {
-                        (round + 1) * MAX_SESSIONS
+                        (round + 1) * max_sessions
                     }
                 );
             }

@@ -38,6 +38,11 @@ pub trait Datagrams: Send + Sync {
 pub trait DatagramFactory: Send + Sync {
     /// 创建到 `peer` 的通道。`peer` 的地址族决定本端套接字的地址族。
     async fn bind(&self, peer: SocketAddr) -> io::Result<Arc<dyn Datagrams>>;
+    /// 直连工厂可返回一个已绑定接口、已 `protect_fd`、已设缓冲的非阻塞 `std::net::UdpSocket`，
+    /// 供无混淆 / 无跳跃 / 无步调的 QUIC 端点直接交给 quinn（走原生 `recvmmsg`/`sendmmsg`/GSO 零拷贝路径）。
+    fn bind_std_udp(&self, _peer: SocketAddr) -> Option<io::Result<std::net::UdpSocket>> {
+        None
+    }
 }
 
 /// 直连：普通 UDP 套接字。
@@ -49,20 +54,17 @@ pub struct UdpFactory;
 const SOCKET_BUFFER: libc::c_int = 2 * 1024 * 1024;
 fn set_buffers(socket: &std::net::UdpSocket) {
     use std::os::fd::AsRawFd;
-    let fd = socket.as_raw_fd();
     // 只放大接收缓冲：发送缓冲保持缺省，突发发送由内核截断（UDP 语义，上层重传 / 拥塞控制），
     // 放大后 mKCP 这类没有拥塞控制的发送端会一口气发满窗口，把对端的接收缓冲冲掉（上传反而变慢）。
-    for name in [libc::SO_RCVBUF] {
-        // SAFETY: fd 是有效的套接字，值是 c_int，长度匹配。
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                name,
-                &SOCKET_BUFFER as *const libc::c_int as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+    // SAFETY: fd 是有效的套接字，值是 c_int，长度匹配。
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &SOCKET_BUFFER as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 }
 
@@ -76,14 +78,21 @@ struct UdpDatagrams {
 #[async_trait]
 impl DatagramFactory for UdpFactory {
     async fn bind(&self, peer: SocketAddr) -> io::Result<Arc<dyn Datagrams>> {
-        let socket = iface::bind_std_udp(peer.is_ipv6())?;
-        socket.set_nonblocking(true)?;
-        set_buffers(&socket);
+        let socket = self.bind_std_udp(peer).unwrap()?;
         let send = socket.try_clone()?;
         Ok(Arc::new(UdpDatagrams {
             recv: tokio::net::UdpSocket::from_std(socket)?,
             send,
         }))
+    }
+
+    fn bind_std_udp(&self, peer: SocketAddr) -> Option<io::Result<std::net::UdpSocket>> {
+        Some((|| {
+            let socket = iface::bind_std_udp(peer.is_ipv6())?;
+            socket.set_nonblocking(true)?;
+            set_buffers(&socket);
+            Ok(socket)
+        })())
     }
 }
 
@@ -92,10 +101,10 @@ impl Datagrams for UdpDatagrams {
     fn try_send_to(&self, buf: &[u8], peer: SocketAddr) -> io::Result<()> {
         match self.send.send_to(buf, peer) {
             Ok(_) => Ok(()),
-            // 发送缓冲满（EWOULDBLOCK），或接口队列满（ENOBUFS：Darwin 55、Linux 105）：UDP 语义，丢弃。
+            // 发送缓冲满（EWOULDBLOCK），或接口队列满（ENOBUFS）：UDP 语义，丢弃。
             // 突发时 macOS 的小 UDP 发送缓冲会返回 ENOBUFS，不能把它当成通道失效。
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(()),
-            Err(err) if matches!(err.raw_os_error(), Some(55) | Some(105)) => Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::ENOBUFS) => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -160,7 +169,7 @@ impl Datagrams for UdpDatagrams {
             target_os = "android"
         )))]
         {
-            let _ = (set, on, ipv6);
+            let _ = (set, ipv6);
             false
         }
     }

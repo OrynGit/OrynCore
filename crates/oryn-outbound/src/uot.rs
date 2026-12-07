@@ -6,15 +6,16 @@
 //! v2 的流目标为 `sp.v2.udp-over-tcp.arpa`。请求为 isConnect:u8 + socks5 地址，与第一个数据报一起写出；
 //! 之后每包为地址（0 IPv4 / 1 IPv6 / 2 域名）+ 端口 + u16 长度 + 载荷，双向相同。
 //! v1（旧版）的流目标为 `sp.udp-over-tcp.arpa`，没有请求，其余帧格式与 v2 相同。
-use crate::{BoxStream, PacketConn};
+use crate::{invalid, BoxStream, FrameReader, PacketConn};
 use async_trait::async_trait;
+use bytes::Buf;
 use oryn_config::TargetAddr;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use tokio::{
-    io::{AsyncReadExt, ReadHalf, WriteHalf},
+    io::{ReadHalf, WriteHalf},
     sync::Mutex,
 };
 
@@ -31,10 +32,6 @@ pub(crate) fn magic(version: u8) -> &'static str {
 }
 /// 最大帧：域名地址（1 + 1 + 255 + 2）+ 长度 2 + 载荷 65535。
 const MAX_FRAME: usize = 259 + 2 + 65535;
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
 
 /// 请求首部；Oryn 总是逐包寻址（isConnect = 0），对应 sing 的 ListenPacket。
 fn request(destination: &TargetAddr) -> io::Result<Vec<u8>> {
@@ -137,45 +134,6 @@ fn decode_packet(buf: &[u8]) -> io::Result<Option<(TargetAddr, usize, usize)>> {
     Ok(Some((from, start, start + len)))
 }
 
-struct Reader {
-    stream: ReadHalf<BoxStream>,
-    pending: Vec<u8>,
-    failed: bool,
-}
-impl Reader {
-    // select! 可能取消 recv_from：已读字节留在 pending，不用局部 read_exact。
-    async fn packet(&mut self, out: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        loop {
-            if self.failed {
-                return Err(io::Error::other("UoT stream is closed"));
-            }
-            match decode_packet(&self.pending) {
-                Ok(Some((from, start, end))) => {
-                    let n = crate::copy_datagram(&self.pending[start..end], out, "UoT");
-                    self.pending.drain(..end);
-                    return Ok((n, from));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    self.failed = true;
-                    return Err(err);
-                }
-            }
-            let mut scratch = [0; 4096];
-            let limit = scratch.len().min(MAX_FRAME - self.pending.len());
-            let n = self.stream.read(&mut scratch[..limit]).await?;
-            if n == 0 {
-                self.failed = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "UoT stream closed",
-                ));
-            }
-            self.pending.extend_from_slice(&scratch[..n]);
-        }
-    }
-}
-
 struct Writer {
     stream: crate::FrameWriter<WriteHalf<BoxStream>>,
     /// 尚未写出的请求首部，与第一个数据报合并（sing 的 LazyClientConn）。
@@ -183,7 +141,7 @@ struct Writer {
 }
 
 pub(crate) struct UotConn {
-    read: Mutex<Reader>,
+    read: Mutex<FrameReader<ReadHalf<BoxStream>>>,
     write: Mutex<Writer>,
 }
 impl UotConn {
@@ -200,11 +158,7 @@ impl UotConn {
         };
         let (read, write) = tokio::io::split(stream);
         Ok(Self {
-            read: Mutex::new(Reader {
-                stream: read,
-                pending: Vec::new(),
-                failed: false,
-            }),
+            read: Mutex::new(FrameReader::new(read)),
             write: Mutex::new(Writer {
                 stream: crate::FrameWriter::new(write),
                 request,
@@ -216,21 +170,39 @@ impl UotConn {
 impl PacketConn for UotConn {
     async fn send_to(&self, data: &[u8], target: &TargetAddr) -> io::Result<()> {
         let mut write = self.write.lock().await;
-        let mut frame = write.request.clone().unwrap_or_default();
+        let req_len = write.request.as_ref().map_or(0, Vec::len);
+        let mut frame = Vec::with_capacity(req_len + data.len() + 24);
+        if let Some(req) = write.request.as_deref() {
+            frame.extend_from_slice(req);
+        }
         encode_packet(target, data, &mut frame)?;
         // 首部随这一帧进入取消安全的写缓冲：即使这次写出被取消，下次发送也会先补完它，不能重复
         write.request = None;
         write.stream.send(frame).await
     }
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        self.read.lock().await.packet(buf).await
+        self.read
+            .lock()
+            .await
+            .read_frame("UoT stream closed", |pending| {
+                if let Some((from, start, end)) = decode_packet(pending)? {
+                    let n = crate::copy_datagram(&pending[start..end], buf, "UoT");
+                    pending.advance(end);
+                    return Ok(Some((n, from)));
+                }
+                if pending.len() > MAX_FRAME {
+                    return Err(invalid("UoT frame exceeds maximum length"));
+                }
+                Ok(None)
+            })
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 回归：首帧必须先进入持久缓冲；flush取消后续发不丢请求首部。
     #[test]

@@ -143,6 +143,47 @@ enum Versions {
     Tls12,
 }
 
+fn browser_provider(profile: &str) -> Arc<CryptoProvider> {
+    if profile == "android" {
+        return provider();
+    }
+    if profile == "firefox" {
+        static P: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+        return P
+            .get_or_init(|| {
+                let mut p = rustls::crypto::ring::default_provider();
+                p.kx_groups = vec![
+                    &kx::FIREFOX_X25519,
+                    rustls::crypto::ring::kx_group::SECP256R1,
+                    rustls::crypto::ring::kx_group::SECP384R1,
+                ];
+                Arc::new(p)
+            })
+            .clone();
+    }
+    static P: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    P.get_or_init(|| {
+        let mut p = rustls::crypto::ring::default_provider();
+        p.kx_groups = vec![
+            &kx::X25519,
+            rustls::crypto::ring::kx_group::SECP256R1,
+            rustls::crypto::ring::kx_group::SECP384R1,
+        ];
+        Arc::new(p)
+    })
+    .clone()
+}
+
+fn protocol_versions(versions: Versions) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    static TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    static TLS12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    match versions {
+        Versions::Tls13 => TLS13,
+        Versions::Tls12 => TLS12,
+        Versions::Default => rustls::DEFAULT_VERSIONS,
+    }
+}
+
 fn build_config(
     alpn: &[&[u8]],
     skip_verify: bool,
@@ -152,12 +193,7 @@ fn build_config(
 ) -> Result<ClientConfig, rustls::Error> {
     // aws-lc-rs provider 同时提供 ECH HPKE 与 X25519MLKEM768；普通 TLS 也默认
     // 优先发送混合 key share。浏览器指纹路径在 connect_proxy 中使用独立 ring provider。
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let versions: &[&rustls::SupportedProtocolVersion] = match versions {
-        Versions::Tls13 => &[&rustls::version::TLS13],
-        Versions::Tls12 => &[&rustls::version::TLS12],
-        Versions::Default => rustls::DEFAULT_VERSIONS,
-    };
+    let provider = aws_lc_provider();
     let builder = if let Some(config) = ech {
         let ech = rustls::client::EchConfig::new(
             EchConfigListBytes::from(config),
@@ -165,12 +201,13 @@ fn build_config(
         )?;
         ClientConfig::builder_with_provider(provider.clone()).with_ech(ech.into())?
     } else {
-        ClientConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions)?
+        ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(protocol_versions(versions))?
     };
     let inner: Arc<dyn ServerCertVerifier> = if skip_verify {
         Arc::new(NoVerify(provider))
     } else {
-        system_verifier(provider.clone())?
+        cached_system_verifier(provider, true)?
     };
     let verifier: Arc<dyn ServerCertVerifier> = match fingerprint {
         Some(fingerprint) => Arc::new(PinnedVerifier { inner, fingerprint }),
@@ -189,14 +226,38 @@ fn build_config(
 
 /// 非 Android 使用系统证书库。Android 上 `rustls-platform-verifier` 未接入 JVM 时会在校验中 panic，
 /// 所以改用内置的 Mozilla 根证书，校验失败只断开这一条 TLS，不结束进程。
-fn system_verifier(
+/// 缓存已构建好的 verifier，避免每次握手重复解析 140+ 根证书或重复初始化系统校验器。
+fn cached_system_verifier(
+    provider: Arc<CryptoProvider>,
+    aws_lc: bool,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    static RING_VERIFIER: OnceLock<Arc<dyn ServerCertVerifier>> = OnceLock::new();
+    static AWS_VERIFIER: OnceLock<Arc<dyn ServerCertVerifier>> = OnceLock::new();
+    let slot = if aws_lc { &AWS_VERIFIER } else { &RING_VERIFIER };
+    if let Some(v) = slot.get() {
+        return Ok(v.clone());
+    }
+    let built = build_system_verifier(provider)?;
+    let _ = slot.set(built.clone());
+    Ok(built)
+}
+
+fn build_system_verifier(
     provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
     #[cfg(target_os = "android")]
     {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+        let roots = ROOTS
+            .get_or_init(|| {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add_parsable_certificates(
+                    webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
+                );
+                Arc::new(roots)
+            })
+            .clone();
+        rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider)
             .build()
             .map(|verifier| verifier as Arc<dyn ServerCertVerifier>)
             .map_err(|error| rustls::Error::General(error.to_string()))
@@ -231,31 +292,34 @@ fn cached(alpn: &[&[u8]], skip_verify: bool, versions: Versions) -> io::Result<A
 
 /// ShadowTLS 客户端配置：使用 ring provider（不含后量子 X25519MLKEM768，单包 ClientHello，
 /// 与 ihciah/shadow-tls 客户端一致，避免超大 ClientHello 或中间盒/握手服务端异常）。
+/// 启用浏览器指纹时保留 `cert_decompressors`，与模板中的 `compress_certificate`（ext 27）一致，
+/// 且为 Firefox 指纹接入双 key share。
 fn shadowtls_config(
     alpn: &[&[u8]],
     skip_verify: bool,
     versions: Versions,
+    profile: Option<&str>,
 ) -> io::Result<ClientConfig> {
-    let provider = provider();
-    let versions: &[&rustls::SupportedProtocolVersion] = match versions {
-        Versions::Tls13 => &[&rustls::version::TLS13],
-        Versions::Tls12 => &[&rustls::version::TLS12],
-        Versions::Default => rustls::DEFAULT_VERSIONS,
+    let provider = match profile {
+        Some(p) => browser_provider(p),
+        None => provider(),
     };
     let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(versions)
+        .with_protocol_versions(protocol_versions(versions))
         .map_err(io::Error::other)?;
     let verifier: Arc<dyn ServerCertVerifier> = if skip_verify {
         Arc::new(NoVerify(provider))
     } else {
-        system_verifier(provider).map_err(io::Error::other)?
+        cached_system_verifier(provider, false).map_err(io::Error::other)?
     };
     let mut config = builder
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    config.cert_decompressors.clear();
+    if profile.is_none() {
+        config.cert_decompressors.clear();
+    }
     config.cert_compressors.clear();
     config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
@@ -378,25 +442,13 @@ where
             "invalid Reality TLS settings",
         ));
     }
-    let mut provider = rustls::crypto::ring::default_provider();
-    if profile != "android" {
-        provider.kx_groups = vec![
-            if profile == "firefox" {
-                &kx::FIREFOX_X25519
-            } else {
-                &kx::X25519
-            },
-            rustls::crypto::ring::kx_group::SECP256R1,
-            rustls::crypto::ring::kx_group::SECP384R1,
-        ];
-    }
-    let provider = Arc::new(provider);
-    let versions: &[&rustls::SupportedProtocolVersion] = if reality {
-        &[&rustls::version::TLS13]
+    let provider = browser_provider(profile);
+    let versions = if reality {
+        Versions::Tls13
     } else if profile == "android" {
-        &[&rustls::version::TLS12]
+        Versions::Tls12
     } else {
-        rustls::DEFAULT_VERSIONS
+        Versions::Default
     };
     let auth: reality::AuthKey = Default::default();
     let inner: Arc<dyn ServerCertVerifier> = if reality {
@@ -407,14 +459,14 @@ where
     } else if spec.skip_cert_verify {
         Arc::new(NoVerify(provider.clone()))
     } else {
-        system_verifier(provider.clone()).map_err(io::Error::other)?
+        cached_system_verifier(provider.clone(), false).map_err(io::Error::other)?
     };
     let verifier: Arc<dyn ServerCertVerifier> = match spec.fingerprint {
         Some(fingerprint) => Arc::new(PinnedVerifier { inner, fingerprint }),
         None => inner,
     };
     let mut config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
+        .with_protocol_versions(protocol_versions(versions))
         .map_err(io::Error::other)?
         .dangerous()
         .with_custom_certificate_verifier(verifier)

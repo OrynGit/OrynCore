@@ -11,9 +11,9 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, BytesMut};
-use ring::rand::{SecureRandom, SystemRandom};
+use rand::RngCore;
 
-use super::{Aead, Frame, HEADER_CIPHER, HEADER_PLAIN, HEADER_VERSION, SALT, TAG};
+use super::{Aead, Frame, HEADER_CIPHER, HEADER_VERSION, SALT, SNELL_RNG, TAG};
 
 pub(super) const MAX_PAYLOAD: usize = 0x3fff;
 const FRAME_SIZE: usize = 1460;
@@ -30,13 +30,11 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn random(buf: &mut [u8]) -> io::Result<()> {
-    SystemRandom::new()
-        .fill(buf)
-        .map_err(|_| io::Error::other("system random source failed"))
+fn fill_random(buf: &mut [u8]) {
+    SNELL_RNG.with(|rng| rng.borrow_mut().fill_bytes(buf));
 }
 
-pub(super) struct Writer {
+pub(crate) struct Writer {
     aead: Aead,
     salt: [u8; SALT],
     salt_sent: bool,
@@ -46,16 +44,14 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(psk: &[u8]) -> io::Result<Self> {
+    pub(crate) fn new(psk: &[u8]) -> io::Result<Self> {
         let salt = super::random_salt()?;
-        let mut r = [0u8; 2];
-        random(&mut r)?;
+        let r = SNELL_RNG.with(|rng| rng.borrow_mut().next_u32()) as usize;
         Ok(Self {
             aead: Aead::new(psk, &salt)?,
             salt,
             salt_sent: false,
-            initial_padding: INITIAL_PADDING_MIN
-                + (u16::from_le_bytes(r) as usize % INITIAL_PADDING_SPAN),
+            initial_padding: INITIAL_PADDING_MIN + (r % INITIAL_PADDING_SPAN),
             payload_limit: 0,
             last_write: 0,
         })
@@ -91,7 +87,7 @@ impl Writer {
         }
     }
 
-    pub(super) fn stream(&mut self, mut data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) fn stream(&mut self, mut data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         let now = now_unix();
         let limit = self.limit_for(now);
         self.advance(limit, now);
@@ -127,40 +123,45 @@ impl Writer {
     }
 
     fn record(&mut self, payload: &[u8], padding_len: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        let salt_len = if self.salt_sent { 0 } else { SALT };
+        let body_len = if payload.is_empty() {
+            0
+        } else {
+            padding_len + payload.len() + TAG
+        };
+        out.reserve(salt_len + HEADER_CIPHER + body_len);
         if !self.salt_sent {
             out.extend_from_slice(&self.salt);
             self.salt_sent = true;
         }
-        let mut header = [0u8; HEADER_PLAIN];
-        header[0] = HEADER_VERSION;
-        header[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
-        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-        out.extend_from_slice(&self.aead.seal(&header, &[]));
+        let mut hdr_buf = [0u8; HEADER_CIPHER];
+        hdr_buf[0] = HEADER_VERSION;
+        hdr_buf[3..5].copy_from_slice(&(padding_len as u16).to_be_bytes());
+        hdr_buf[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        self.aead.seal_in_place(&mut hdr_buf, &[]);
+        out.extend_from_slice(&hdr_buf);
         if payload.is_empty() {
             return Ok(());
         }
-        let mut sealed = self.aead.seal(payload, &[]);
-        let mut padding = vec![0u8; padding_len];
-        if padding_len > 0 {
-            fill_padding(&mut padding, &sealed)?;
-            let n = padding.len().min(sealed.len());
-            for i in (0..n).step_by(2) {
-                std::mem::swap(&mut padding[i], &mut sealed[i]);
-            }
+        if padding_len == 0 {
+            self.aead.seal_into(payload, &[], out);
+            return Ok(());
         }
-        out.extend_from_slice(&padding);
-        out.extend_from_slice(&sealed);
+        let pad_start = out.len();
+        out.resize(pad_start + padding_len, 0);
+        self.aead.seal_into(payload, &[], out);
+        let (padding, sealed) = out[pad_start..].split_at_mut(padding_len);
+        fill_padding(padding, sealed);
+        let n = padding.len().min(sealed.len());
+        for i in (0..n).step_by(2) {
+            std::mem::swap(&mut padding[i], &mut sealed[i]);
+        }
         Ok(())
     }
 }
 
-fn random_int31(source: &[u8], index: usize) -> usize {
-    (u32::from_le_bytes(source[index * 4..index * 4 + 4].try_into().unwrap()) & 0x7fff_ffff)
-        as usize
-}
-
 /// 让「填充 + 密文」整体的 1 比特占比落在 0.4 / 1.6 附近（只在密文自身比例偏中间时这样做）。
-fn fill_padding(padding: &mut [u8], cipher: &[u8]) -> io::Result<()> {
+fn fill_padding(padding: &mut [u8], cipher: &[u8]) {
     let counted = cipher.len() & !3;
     let ones: usize = cipher[..counted]
         .iter()
@@ -168,65 +169,66 @@ fn fill_padding(padding: &mut [u8], cipher: &[u8]) -> io::Result<()> {
         .sum();
     let zeros = 8 * cipher.len() as isize - ones as isize;
     if zeros <= 0 {
-        return random(padding);
+        fill_random(padding);
+        return;
     }
     let ratio = ones as f64 / zeros as f64;
     if ratio <= 0.5 || ratio >= 1.6 {
-        return random(padding);
+        fill_random(padding);
+        return;
     }
     let base = if (zeros as usize) < ones { 0.4 } else { 1.6 };
-    let mut r = [0u8; 4];
-    random(&mut r)?;
-    let target_ratio = base + random_int31(&r, 0) as f64 / 2_147_483_647.0 / 10.0;
+    let r = (SNELL_RNG.with(|rng| rng.borrow_mut().next_u32()) & 0x7fff_ffff) as f64;
+    let target_ratio = base + r / 2_147_483_647.0 / 10.0;
     let total_bits = 8 * (padding.len() + cipher.len());
     let target_ones =
         (total_bits as f64 * (target_ratio / (target_ratio + 1.0)) - ones as f64) as isize;
     if target_ones < 0 || target_ones as usize > 8 * padding.len() {
-        return random(padding);
+        fill_random(padding);
+        return;
     }
-    fill_with_bit_count(padding, target_ones as usize)
+    fill_with_bit_count(padding, target_ones as usize);
 }
 
-fn fill_with_bit_count(padding: &mut [u8], one_bits: usize) -> io::Result<()> {
+fn fill_with_bit_count(padding: &mut [u8], one_bits: usize) {
     let total = 8 * padding.len();
     let mut bitset = vec![0u8; total];
-    for bit in bitset.iter_mut().take(one_bits) {
-        *bit = 1;
-    }
-    let mut randomness = vec![0u8; 4 * total];
-    random(&mut randomness)?;
-    let mut position = 0;
-    let mut remaining = total;
-    while remaining > 1 {
-        let divisor = 0x7fff_ffff / remaining;
-        let swap = position + random_int31(&randomness, position) / (divisor + 1);
-        bitset.swap(swap, position);
-        position += 1;
-        remaining -= 1;
-    }
+    bitset[..one_bits].fill(1);
+    SNELL_RNG.with(|rng| {
+        let mut rng = rng.borrow_mut();
+        let mut position = 0;
+        let mut remaining = total;
+        while remaining > 1 {
+            let divisor = 0x7fff_ffff / remaining;
+            let rand31 = (rng.next_u32() & 0x7fff_ffff) as usize;
+            let swap = position + rand31 / (divisor + 1);
+            bitset.swap(swap, position);
+            position += 1;
+            remaining -= 1;
+        }
+    });
     padding.fill(0);
     for (index, bit) in bitset.iter().enumerate() {
         if *bit == 1 {
             padding[index / 8] |= 1 << (index % 8);
         }
     }
-    Ok(())
 }
 
-pub(super) struct Reader {
+pub(crate) struct Reader {
     aead: Option<Aead>,
     pending: Option<(usize, usize)>,
 }
 
 impl Reader {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             aead: None,
             pending: None,
         }
     }
 
-    pub(super) fn parse(&mut self, psk: &[u8], buf: &mut BytesMut) -> io::Result<Option<Frame>> {
+    pub(crate) fn parse(&mut self, psk: &[u8], buf: &mut BytesMut) -> io::Result<Option<Frame>> {
         if self.aead.is_none() {
             if buf.len() < SALT {
                 return Ok(None);
@@ -241,7 +243,7 @@ impl Reader {
                 return Ok(None);
             }
             let header = aead
-                .open(&buf[..HEADER_CIPHER], &[])
+                .open_header(&buf[..HEADER_CIPHER], &[])
                 .map_err(|_| invalid("snell: open record header"))?;
             buf.advance(HEADER_CIPHER);
             if header[0] != HEADER_VERSION {
@@ -249,33 +251,44 @@ impl Reader {
             }
             let padding = u16::from_be_bytes([header[3], header[4]]) as usize;
             let payload = u16::from_be_bytes([header[5], header[6]]) as usize;
-            if payload == 0 {
+            if payload == 0 && padding == 0 {
                 return Ok(Some(Frame::Eof));
             }
             self.pending = Some((padding, payload));
         }
         let (padding_len, payload_len) = self.pending.unwrap();
+        if payload_len == 0 {
+            if buf.len() < padding_len {
+                return Ok(None);
+            }
+            buf.advance(padding_len);
+            self.pending = None;
+            return Ok(Some(Frame::Eof));
+        }
         let need = padding_len + payload_len + TAG;
         if buf.len() < need {
             return Ok(None);
         }
-        let mut padding = buf[..padding_len].to_vec();
-        let mut sealed = buf[padding_len..need].to_vec();
-        buf.advance(need);
+        let mut chunk = buf.split_to(need);
         self.pending = None;
-        let n = padding.len().min(sealed.len());
-        for i in (0..n).step_by(2) {
-            std::mem::swap(&mut padding[i], &mut sealed[i]);
+        let (padding, sealed) = chunk.split_at_mut(padding_len);
+        if padding_len > 0 {
+            let n = padding.len().min(sealed.len());
+            for i in (0..n).step_by(2) {
+                std::mem::swap(&mut padding[i], &mut sealed[i]);
+            }
         }
-        let plain = aead
-            .open(&sealed, &[])
+        let len = aead
+            .open_in_place(sealed, &[])
             .map_err(|_| invalid("snell: open record payload"))?;
-        Ok(Some(Frame::Data(plain)))
+        chunk.advance(padding_len);
+        chunk.truncate(len);
+        Ok(Some(Frame::Data(chunk.freeze())))
     }
 }
 
 fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+    crate::invalid(message)
 }
 
 #[cfg(test)]
@@ -307,7 +320,7 @@ mod tests {
     #[test]
     fn padding_bit_count() {
         let mut padding = vec![0u8; 64];
-        fill_with_bit_count(&mut padding, 100).unwrap();
+        fill_with_bit_count(&mut padding, 100);
         assert_eq!(padding.iter().map(|b| b.count_ones()).sum::<u32>(), 100);
     }
 

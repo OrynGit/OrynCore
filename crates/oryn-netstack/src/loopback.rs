@@ -1,6 +1,8 @@
 //! 仅对显式别名执行本机 IPv4 TCP 反射。包始终留在 Netstack 以下。
 use std::net::Ipv4Addr;
 
+use crate::packet::{checksum as fold_checksum, sum_bytes};
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reflection {
     Pass,
@@ -45,7 +47,7 @@ impl Loopback {
             || packet[12..16] != self.source.octets()
             || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
             || u16::from_be_bytes([packet[6], packet[7]]) & 0xbfff != 0
-            || checksum(&packet[..20], 0) != 0
+            || fold_checksum(sum_bytes(0, &packet[..20])) != 0
         {
             return Reflection::Drop;
         }
@@ -57,8 +59,8 @@ impl Loopback {
         {
             return Reflection::Drop;
         }
-        let pseudo = sum(&packet[12..20]) + 6 + (packet.len() - 20) as u32;
-        if checksum(&packet[20..], pseudo) != 0 {
+        let pseudo = sum_bytes(0, &packet[12..20]) + 6 + (packet.len() - 20) as u32;
+        if fold_checksum(sum_bytes(pseudo, &packet[20..])) != 0 {
             return Reflection::Drop;
         }
         let mut output = packet.to_vec();
@@ -67,20 +69,6 @@ impl Loopback {
         // 地址交换保留两种校验和，端口、序号、负载及 TTL 均不变。
         Reflection::Packet(output)
     }
-}
-
-fn sum(bytes: &[u8]) -> u32 {
-    bytes
-        .chunks(2)
-        .map(|b| u32::from(b[0]) * 256 + u32::from(*b.get(1).unwrap_or(&0)))
-        .sum()
-}
-fn checksum(bytes: &[u8], initial: u32) -> u16 {
-    let mut value = initial + sum(bytes);
-    while value >> 16 != 0 {
-        value = (value & 0xffff) + (value >> 16);
-    }
-    !(value as u16)
 }
 
 #[cfg(test)]
@@ -114,8 +102,10 @@ mod tests {
             all.push(0);
         }
         let mut value: u64 = all
-            .chunks_exact(2)
-            .map(|p| u64::from(u16::from_be_bytes([p[0], p[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u64::from(u16::from_be_bytes(*p)))
             .sum();
         while value > 65535 {
             value = (value & 65535) + (value >> 16);

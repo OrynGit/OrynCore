@@ -31,7 +31,7 @@ pub fn push(kind: &str, title: impl Into<String>, body: impl Into<String>) {
     let (title, body) = (title.into(), body.into());
     let key = format!("{kind}\u{0}{title}\u{0}{body}");
     let now = Instant::now();
-    let mut s = EVENTS.lock().unwrap();
+    let mut s = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     s.recent.retain(|(_, at)| now.duration_since(*at) < DEDUP);
     if s.recent.iter().any(|(k, _)| *k == key) {
         return;
@@ -49,7 +49,12 @@ pub fn push(kind: &str, title: impl Into<String>, body: impl Into<String>) {
 
 /// 取走全部待处理事件。
 pub fn drain() -> Vec<Value> {
-    EVENTS.lock().unwrap().pending.drain(..).collect()
+    EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending
+        .drain(..)
+        .collect()
 }
 
 #[cfg(test)]

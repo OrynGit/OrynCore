@@ -2,30 +2,40 @@
 // 隔离上下文内的 API；没有 require、文件系统或系统环境变量。
 // 宿主函数先收进闭包再从全局删除，脚本无法直接调用或替换它们。
 const __host_call = __host, __finish_call = __finish, __store_r = __store_read, __store_w = __store_write, __enc = __utf8encode, __dec = __utf8decode, __ungz = __ungzip, __gz = __gzip, __inf = __inflate, __def = __deflate, __b64 = __base64, __b64b = __b64_bytes, __b64d = __b64_decode_bytes, __rand = __random_bytes;
-const input = JSON.parse(__input);
+// 锁定宿主协议依赖的内建函数，防止脚本改写 JSON.stringify / Date.now / Promise / Object.prototype.toJSON 伪造协议。
+const _jsonStringify = JSON.stringify, _jsonParse = JSON.parse, _dateNow = Date.now, _promiseResolve = Promise.resolve.bind(Promise), _objCreate = Object.create, _objAssign = Object.assign, _defProp = Object.defineProperty;
+const _nullObj = props => _objAssign(_objCreate(null), props);
+const _noToJSON = v => (_defProp(v, 'toJSON', { value: undefined, configurable: true }), v);
+const input = _jsonParse(__input);
 const __rb = typeof __req_body === 'undefined' ? undefined : __req_body;
 const __sb = typeof __res_body === 'undefined' ? undefined : __res_body;
 for (const k of ['__host','__finish','__store_read','__store_write','__utf8encode','__utf8decode','__ungzip','__gzip','__inflate','__deflate','__base64','__b64_bytes','__b64_decode_bytes','__random_bytes','__input','__req_body','__res_body']) delete globalThis[k];
-const __start_ms = Date.now();
-let finished = false, nextID = 1, esmPending = false, esmError = null;
+const __start_ms = _dateNow();
+let finished = false, nextID = 1, totalRequests = 0, esmError = null;
 let requests = [], callbacks = new Map(), timers = new Map(), logs = [], notifications = [];
 
 // 兼容经典脚本依赖的 RegExp.$1..$9 与静态匹配属性（QuickJS 默认未实现 Annex B 扩展）。
 (() => {
- let st = { input: '', index: 0, match: '', groups: ['', '', '', '', '', '', '', '', ''], lastParen: '' };
+ const groups = ['', '', '', '', '', '', '', '', ''];
+ const st = { input: '', index: 0, match: '', lastParen: '' };
  const origExec = RegExp.prototype.exec;
  RegExp.prototype.exec = function(str) {
   const s = String(str);
   const m = origExec.call(this, s);
   if (m) {
-   const g = ['', '', '', '', '', '', '', '', ''];
    let lp = '';
+   for (let i = 0; i < 9; i++) groups[i] = '';
    for (let i = 1; i < m.length; i++) {
-    const v = m[i] === undefined ? '' : m[i];
-    if (i <= 9) g[i - 1] = v;
-    if (m[i] !== undefined) lp = v;
+    const v = m[i];
+    if (v !== undefined) {
+     if (i <= 9) groups[i - 1] = v;
+     lp = v;
+    }
    }
-   st = { input: s, index: m.index, match: m[0], groups: g, lastParen: lp };
+   st.input = s;
+   st.index = m.index;
+   st.match = m[0];
+   st.lastParen = lp;
   }
   return m;
  };
@@ -43,7 +53,7 @@ let requests = [], callbacks = new Map(), timers = new Map(), logs = [], notific
  };
  for (let i = 1; i <= 9; i++) {
   const idx = i - 1;
-  props['$' + i] = { get: () => st.groups[idx], configurable: true };
+  props['$' + i] = { get: () => groups[idx], configurable: true };
  }
  Object.defineProperties(RegExp, props);
 })();
@@ -127,7 +137,7 @@ const $environment = {
  "params": {}
 };
 const $loon = input.loon ? "iPhone, iOS 18.0, Loon 3.2.0 (Oryn)" : undefined;
-const control = (name,extra={}) => {const r=JSON.parse(__host_call(JSON.stringify(Object.assign({control:name},extra))));if(r.error)throw Error(r.error);return r;};
+const control = (name,extra={}) => {const payload=_objAssign(_objCreate(null),extra,{control:name});const r=_jsonParse(__host_call(_jsonStringify(payload)));if(r.error)throw Error(r.error);return r;};
 const $surge = {
  selectGroupDetails:()=>control('groups'),
  setSelectGroupPolicy:(group,name)=>!!control('select',{group,name}).ok,
@@ -154,13 +164,7 @@ class TextDecoder {
  }
  decode(bytes){
   if(bytes===undefined||bytes===null)return '';
-  const u8=toUint8(bytes);
-  if(this._mode==='latin1'){
-   let out='';
-   for(let i=0;i<u8.length;i++)out+=String.fromCharCode(u8[i]);
-   return out;
-  }
-  return __dec(u8,this.fatal);
+  return __dec(toUint8(bytes),this.fatal,this._mode==='latin1');
  }
 }
 const atob=text=>__b64(String(text),false), btoa=text=>__b64(String(text),true);
@@ -196,8 +200,8 @@ const crypto = {
   return hex;
  }
 };
-const performance = { now: () => Date.now() - __start_ms };
-const queueMicrotask = fn => Promise.resolve().then(fn);
+const performance = { now: () => _dateNow() - __start_ms };
+const queueMicrotask = fn => _promiseResolve().then(fn);
 const $network = {
  wifi: { ssid: null, bssid: null },
  v4: { primaryAddress: null, primaryInterface: null, primaryRouter: null },
@@ -239,6 +243,20 @@ class URLSearchParams {
  toString(){return this._list.map(([k,v])=>__encodeParam(k)+'='+__encodeParam(v)).join('&');}
 }
 const __defaultPorts={'http:':'80','https:':'443','ws:':'80','wss:':'443'};
+function __normalizePath(path){
+ if(!path)return '/';
+ const out=[];
+ const segs=path.split('/');
+ const last=segs.length-1;
+ for(let i=0;i<segs.length;i++){
+  const s=segs[i];
+  if(s==='.'){if(i===last)out.push('');}
+  else if(s==='..'){if(out.length>1)out.pop();if(i===last)out.push('');}
+  else out.push(s);
+ }
+ const joined=out.join('/');
+ return joined.startsWith('/')?joined:'/'+joined;
+}
 class URL {
  static canParse(url,base){try{new URL(url,base);return true;}catch(_){return false;}}
  constructor(url,base){
@@ -246,7 +264,8 @@ class URL {
   const schemeRe=/^([a-zA-Z][a-zA-Z0-9+.-]*):/;
   if(!schemeRe.test(raw)&&base!==undefined){
    const b=base instanceof URL?base:new URL(base);
-   if(raw.startsWith('//'))raw=b.protocol+raw;
+   if(raw==='')raw=b.href;
+   else if(raw.startsWith('//'))raw=b.protocol+raw;
    else if(raw.startsWith('/'))raw=b.origin+raw;
    else if(raw.startsWith('?'))raw=b.origin+b.pathname+raw;
    else if(raw.startsWith('#'))raw=b.origin+b.pathname+b.search+raw;
@@ -261,16 +280,26 @@ class URL {
   if(at>=0){const cred=auth.slice(0,at);auth=auth.slice(at+1);const ci=cred.indexOf(':');if(ci>=0){this._username=cred.slice(0,ci);this._password=cred.slice(ci+1);}else{this._username=cred;}}
   if(auth.startsWith('[')){
    const rb=auth.indexOf(']');
-   this._hostname=rb>=0?auth.slice(0,rb+1).toLowerCase():auth.toLowerCase();
-   const rest=rb>=0?auth.slice(rb+1):'';
+   if(rb<0)throw new TypeError('Invalid URL: '+raw);
+   this._hostname=auth.slice(0,rb+1).toLowerCase();
+   const rest=auth.slice(rb+1);
+   if(rest!==''&&!rest.startsWith(':'))throw new TypeError('Invalid URL: '+raw);
    this._port=rest.startsWith(':')?rest.slice(1):'';
   }else{
    const ci=auth.lastIndexOf(':');
-   if(ci>=0){this._hostname=auth.slice(0,ci).toLowerCase();this._port=auth.slice(ci+1);}
-   else{this._hostname=auth.toLowerCase();this._port='';}
+   if(ci>=0){
+    if(auth.indexOf(':')!==ci)throw new TypeError('Invalid URL: '+raw);
+    this._hostname=auth.slice(0,ci).toLowerCase();
+    this._port=auth.slice(ci+1);
+   }else{this._hostname=auth.toLowerCase();this._port='';}
+  }
+  if(!this._hostname&&__defaultPorts[this._protocol])throw new TypeError('Invalid URL: '+raw);
+  if(this._port!==''){
+   if(!/^\d+$/.test(this._port)||Number(this._port)>65535)throw new TypeError('Invalid URL: '+raw);
+   this._port=String(Number(this._port));
   }
   if(__defaultPorts[this._protocol]===this._port)this._port='';
-  this._pathname=m[3]||'/';
+  this._pathname=__normalizePath(m[3]||'/');
   this._search=m[4]||'';
   this._hash=m[5]||'';
   this._params=new URLSearchParams(this._search,()=>{const s=this._params.toString();this._search=s?'?'+s:'';});
@@ -286,7 +315,16 @@ class URL {
  get port(){return this._port;}
  set port(v){v=String(v);this._port=(__defaultPorts[this._protocol]===v)?'':v;}
  get host(){return this._port?this._hostname+':'+this._port:this._hostname;}
- set host(v){v=String(v);const ci=v.lastIndexOf(':');if(ci>=0&&!v.endsWith(']')){this.hostname=v.slice(0,ci);this.port=v.slice(ci+1);}else{this.hostname=v;this._port='';}}
+ set host(v){
+  v=String(v);
+  if(v.startsWith('[')){
+   const rb=v.indexOf(']');
+   if(rb>=0){this.hostname=v.slice(0,rb+1);const rest=v.slice(rb+1);this.port=rest.startsWith(':')?rest.slice(1):'';return;}
+  }
+  const ci=v.lastIndexOf(':');
+  if(ci>=0&&v.indexOf(':')===ci){this.hostname=v.slice(0,ci);this.port=v.slice(ci+1);}
+  else{this.hostname=v;this._port='';}
+ }
  get origin(){return this._protocol+'//'+this.host;}
  get pathname(){return this._pathname;}
  set pathname(v){v=String(v);this._pathname=v.startsWith('/')?v:'/'+v;}
@@ -306,8 +344,8 @@ function headerObject(obj){
  return new Proxy(obj,{
   get:(o,k)=>typeof k==='string'?o[Object.keys(o).find(x=>x.toLowerCase()===k.toLowerCase())||k]:o[k],
   has:(o,k)=>typeof k==='string'?Object.keys(o).some(x=>x.toLowerCase()===k.toLowerCase()):(k in o),
-  set:(o,k,v)=>{const old=Object.keys(o).find(x=>x.toLowerCase()===String(k).toLowerCase());o[old||k]=v;return true;},
-  deleteProperty:(o,k)=>{const old=Object.keys(o).find(x=>x.toLowerCase()===String(k).toLowerCase());delete o[old||k];return true;}
+  set:(o,k,v)=>{if(typeof k!=='string'){o[k]=v;return true;}const old=Object.keys(o).find(x=>x.toLowerCase()===k.toLowerCase());o[old||k]=v;return true;},
+  deleteProperty:(o,k)=>{if(typeof k!=='string'){delete o[k];return true;}const old=Object.keys(o).find(x=>x.toLowerCase()===k.toLowerCase());delete o[old||k];return true;}
  });
 }
 for(const m of [$request,$response])if(m)m.headers=headerObject(m.headers);
@@ -331,13 +369,13 @@ function pickBody(obj){
  return undefined;
 }
 function stripBody(obj){
- const out={};
+ const out=_objCreate(null);
  for(const k of Object.keys(obj)){
   if(k==='body'||k==='bodyBytes')continue;
   if(k==='headers'){
    out.headers=flattenHeaders(obj.headers);
   }else if(k==='response'&&obj.response&&typeof obj.response==='object'){
-   const r={};
+   const r=_objCreate(null);
    for(const rk of Object.keys(obj.response)){
     if(rk==='body'||rk==='bodyBytes')continue;
     r[rk]=rk==='headers'?flattenHeaders(obj.response.headers):obj.response[rk];
@@ -355,8 +393,8 @@ function $done(v = {}) {
  if(!v || typeof v !== 'object') v={};
  const bodyVal = pickBody(v);
  const respBodyVal = pickBody(v.response);
- __finish_call(JSON.stringify(stripBody(v)), bodyVal, respBodyVal);
- finished = true; esmPending = false; callbacks.clear(); timers.clear(); requests=[];
+ __finish_call(_jsonStringify(stripBody(v)), bodyVal, respBodyVal);
+ finished = true; callbacks.clear(); timers.clear(); requests=[];
 }
 function safeLogArg(x) {
  if (typeof x === 'string') return x;
@@ -367,7 +405,7 @@ function safeLogArg(x) {
  if (typeof x === 'bigint') return x.toString() + 'n';
  if (typeof x === 'symbol') return x.toString();
  if (x === undefined) return 'undefined';
- try { return JSON.stringify(x); } catch (_) { return String(x); }
+ try { return _jsonStringify(x); } catch (_) { return String(x); }
 }
 const console = {log: (...v) => { if(logs.length < 64) logs.push(v.map(safeLogArg).join(' ').slice(0,4096)); }};
 console.info=console.debug=console.warn=console.error=console.log;
@@ -380,10 +418,21 @@ const $persistentStore = {
   return __store_w(k, v);
  }
 };
-const $notification = {post:(title,subtitle,body,options)=>{if(notifications.length<4)notifications.push({title:String(title).slice(0,256),subtitle:String(subtitle||'').slice(0,256),body:String(body||'').slice(0,4096),options});}};
+const $notification = {post:(title,subtitle,body,options)=>{
+ if(notifications.length>=4)return;
+ let safeOpts;
+ if(options!==undefined&&options!==null){
+  try{
+   const raw=_jsonStringify(options);
+   if(raw&&raw.length<=4096)safeOpts=_jsonParse(raw);
+  }catch(_){}
+ }
+ notifications.push(_nullObj({title:String(title).slice(0,256),subtitle:String(subtitle||'').slice(0,256),body:String(body||'').slice(0,4096),options:safeOpts}));
+}};
 const $httpClient = {};
 for(const method of ['get','post','put','delete','head','options','patch']) $httpClient[method]=(options,cb)=>{
- if(requests.length>=16)throw Error('script HTTP request limit');
+ if(requests.length>=16||totalRequests>=16)throw Error('script HTTP request limit');
+ totalRequests++;
  const id=nextID++;callbacks.set(id,cb);
  const opts=Object.assign({},typeof options==='string'?{url:options}:options,{method:method.toUpperCase()});
  if(opts.headers instanceof Headers) opts.headers=opts.headers.toObject();
@@ -398,7 +447,7 @@ for(const method of ['get','post','put','delete','head','options','patch']) $htt
  }else{
   delete opts.body;
  }
- requests.push({id,options:opts});
+ requests.push(_nullObj({id,options:opts}));
 };
 
 // Egern 原生 ctx API：与 Surge/Loon 传统全局对象共享同一隔离存储、通知与 HTTP 宿主通道。
@@ -412,7 +461,7 @@ function makeBodyHelpers(rawBody) {
  const asText = () => {
   if (rawBody === undefined || rawBody === null) return '';
   if (typeof rawBody === 'string') return rawBody;
-  return __dec(asBytes(), false);
+  return __dec(asBytes(), false, false);
  };
  return {
   body: rawBody === undefined ? null : rawBody,
@@ -525,23 +574,20 @@ function __finish_esm(ret) {
  $done(normalizeEgernPatch(ret));
 }
 function __run_esm(evalPromise, ns) {
- esmPending = true;
- Promise.resolve(evalPromise).then(() => {
-  if (finished) { esmPending = false; return; }
+ _promiseResolve(evalPromise).then(() => {
+  if (finished) return;
   const fn = ns && typeof ns.default === 'function' ? ns.default : null;
-  if (!fn) { esmPending = false; return; }
-  return Promise.resolve(fn(ctx)).then(ret => {
-   esmPending = false;
+  if (!fn) return;
+  return _promiseResolve(fn(ctx)).then(ret => {
    if (!finished) __finish_esm(ret);
   });
  }).catch(err => {
-  esmPending = false;
   esmError = safeLogArg(err);
  });
 }
 
 function __deliver(id,metaJson,bodyVal){
- const r=JSON.parse(metaJson);
+ const r=_jsonParse(metaJson);
  const cb=callbacks.get(id);callbacks.delete(id);
  if(!finished&&cb){
   const response=r.response||{};
@@ -552,14 +598,14 @@ function __deliver(id,metaJson,bodyVal){
   cb(r.error||null,response,data);
  }
 }
-function setTimeout(fn,delay=0){if(timers.size>=64)throw Error('timer limit');const id=nextID++;timers.set(id,{fn,due:Date.now()+Math.max(0,Number(delay)||0),repeat:0});return id;}
+function setTimeout(fn,delay=0,...args){if(timers.size>=64)throw Error('timer limit');const id=nextID++;timers.set(id,{fn,args,due:_dateNow()+Math.max(0,Number(delay)||0),repeat:0});return id;}
 function clearTimeout(id){timers.delete(id);}
-function setInterval(fn,delay=0){if(timers.size>=64)throw Error('timer limit');const ms=Math.max(10,Number(delay)||10);const id=nextID++;timers.set(id,{fn,due:Date.now()+ms,repeat:ms});return id;}
+function setInterval(fn,delay=0,...args){if(timers.size>=64)throw Error('timer limit');const ms=Math.max(10,Number(delay)||10);const id=nextID++;timers.set(id,{fn,args,due:_dateNow()+ms,repeat:ms});return id;}
 function clearInterval(id){timers.delete(id);}
-function __timers(){for(const [id,t] of Array.from(timers)){if(t.due<=Date.now()){if(t.repeat>0){t.due=Date.now()+t.repeat;}else{timers.delete(id);}t.fn();if(finished)break;}}}
-// next：距最近一个定时器到期的毫秒数，没有定时器时为 null；pending：仍有等待回复的 HTTP 请求或 ES Module 入口函数。
-function __poll(){let next=null;for(const t of timers.values()){const d=Math.max(0,t.due-Date.now());if(next===null||d<next)next=d;}return JSON.stringify({done:finished,error:esmError,request:requests.shift()||null,next,pending:callbacks.size>0||esmPending});}
-function __take_logs(){const out={logs,notifications};logs=[];notifications=[];return JSON.stringify(out);}
+function __timers(){for(const [id,t] of Array.from(timers)){if(!timers.has(id))continue;const now=_dateNow();if(t.due<=now){if(t.repeat>0){t.due=now+t.repeat;}else{timers.delete(id);}t.fn(...t.args);if(finished)break;}}}
+// next：距最近一个定时器到期的毫秒数，没有定时器时为 null；pending：仍有等待回复的 HTTP 请求（微任务已由宿主耗尽）。
+function __poll(){let next=null;const now=_dateNow();for(const t of timers.values()){const d=Math.max(0,t.due-now);if(next===null||d<next)next=d;}return _jsonStringify(_nullObj({done:finished,error:esmError,request:requests.shift()||null,next,pending:callbacks.size>0}));}
+function __take_logs(){const out=_nullObj({logs:_noToJSON(logs),notifications:_noToJSON(notifications)});logs=[];notifications=[];return _jsonStringify(out);}
 
 Object.assign(globalThis, {self:globalThis,Headers,$utils,crypto,performance,queueMicrotask,TextEncoder,TextDecoder,URL,URLSearchParams,atob,btoa,$surge,$config,$httpAPI,ctx,$script,$environment,$network,$done,console,$persistentStore,$notification,$httpClient,setTimeout,clearTimeout,setInterval,clearInterval});
 // 只在确实存在时挂载上下文变量，避免 `"$loon" in globalThis` / `"$response" in globalThis` 误判。

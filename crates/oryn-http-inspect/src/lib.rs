@@ -104,16 +104,19 @@ struct Prefilter {
     exact_host: Option<Box<str>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct Pattern {
-    source: std::sync::Arc<str>,
+#[derive(Debug)]
+struct PatternInner {
+    source: Box<str>,
     /// 打包到堆上的预过滤信息（前缀、必现子串、精确主机名），保持 `Pattern` 自身紧凑。
     prefilter: Option<Box<Prefilter>>,
     engine: std::sync::OnceLock<Engine>,
     /// 包括整体匹配组0；加载时记录，不为索引校验再次编译。
     capture_count: usize,
 }
+
 #[derive(Clone, Debug)]
+pub struct Pattern(std::sync::Arc<PatternInner>);
+#[derive(Debug)]
 enum Engine {
     Meta(oryn_module::CompactRegex),
     Fancy(fancy_regex::Regex),
@@ -132,20 +135,49 @@ impl Engine {
     }
 }
 fn has_top_level_alternation(rest: &str) -> bool {
-    let (mut depth, mut class, mut escape) = (0i32, false, false);
+    let (mut depth, mut class_depth, mut class_start, mut class_negated, mut escape) =
+        (0i32, 0usize, false, false, false);
     for c in rest.chars() {
+        if escape {
+            escape = false;
+            class_start = false;
+            continue;
+        }
+        if c == '\\' {
+            escape = true;
+            continue;
+        }
+        if class_depth > 0 {
+            if c == '^' && class_start && !class_negated {
+                class_negated = true;
+                continue;
+            }
+            if c == '[' {
+                class_depth += 1;
+                class_start = true;
+                class_negated = false;
+                continue;
+            }
+            if c == ']' && !class_start {
+                class_depth -= 1;
+                class_negated = false;
+            }
+            class_start = false;
+            continue;
+        }
         match c {
-            _ if escape => escape = false,
-            '\\' => escape = true,
-            '[' if !class => class = true,
-            ']' if class => class = false,
-            '(' if !class => depth += 1,
-            ')' if !class => depth -= 1,
-            '|' if !class && depth == 0 => return true,
+            '[' => {
+                class_depth = 1;
+                class_start = true;
+                class_negated = false;
+            }
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '|' if depth == 0 => return true,
             _ => {}
         }
     }
-    false
+    class_depth != 0
 }
 /// 从正则切片开头提取连续的 ASCII 字面量与转义标点，并返回未消费的剩余切片。
 fn literal_run(rest: &str) -> (String, &str) {
@@ -208,18 +240,25 @@ fn strip_optional_https_scheme(rest: &str, ci: bool) -> Option<&str> {
     None
 }
 fn extract_exact_host(after_scheme: &str, tail: &str) -> Option<String> {
-    let host = if let Some(pos) = after_scheme.find(['/', ':', '?', '#']) {
+    let authority = if let Some(pos) = after_scheme.find(['/', '?', '#']) {
         &after_scheme[..pos]
     } else if tail == "$" {
         after_scheme
     } else {
         return None;
     };
-    if host.is_empty()
-        || host
+    if authority.is_empty()
+        || authority
             .bytes()
             .any(|b| b.is_ascii_whitespace() || matches!(b, b'@' | b'[' | b']'))
     {
+        return None;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, _)) => h,
+        None => authority,
+    };
+    if host.is_empty() {
         return None;
     }
     Some(host.to_ascii_lowercase())
@@ -293,7 +332,9 @@ fn required_literal_needle(pattern: &str) -> Option<String> {
     let mut best = String::new();
     let mut cur = String::new();
     let mut depth = 0i32;
-    let mut in_class = false;
+    let mut class_depth = 0usize;
+    let mut class_start = false;
+    let mut class_negated = false;
     let mut i = 0usize;
 
     let flush = |cur: &mut String, best: &mut String| {
@@ -306,13 +347,24 @@ fn required_literal_needle(pattern: &str) -> Option<String> {
 
     while i < bytes.len() {
         let b = bytes[i];
-        if in_class {
+        if class_depth > 0 {
             if b == b'\\' {
                 i += 2;
+                class_start = false;
+            } else if b == b'^' && class_start && !class_negated {
+                class_negated = true;
+                i += 1;
+            } else if b == b'[' {
+                class_depth += 1;
+                class_start = true;
+                class_negated = false;
+                i += 1;
             } else {
-                if b == b']' {
-                    in_class = false;
+                if b == b']' && !class_start {
+                    class_depth -= 1;
+                    class_negated = false;
                 }
+                class_start = false;
                 i += 1;
             }
             continue;
@@ -321,7 +373,9 @@ fn required_literal_needle(pattern: &str) -> Option<String> {
             match b {
                 b'\\' => i += 2,
                 b'[' => {
-                    in_class = true;
+                    class_depth = 1;
+                    class_start = true;
+                    class_negated = false;
                     i += 1;
                 }
                 b'(' => {
@@ -345,7 +399,9 @@ fn required_literal_needle(pattern: &str) -> Option<String> {
         match b {
             b'[' => {
                 flush(&mut cur, &mut best);
-                in_class = true;
+                class_depth = 1;
+                class_start = true;
+                class_negated = false;
                 i += 1;
             }
             b'(' => {
@@ -365,7 +421,7 @@ fn required_literal_needle(pattern: &str) -> Option<String> {
                 let rel_end = bytes[i + 1..].iter().position(|&c| c == b'}')?;
                 i += rel_end + 2;
             }
-            b'.' | b'*' | b'+' | b'?' | b'^' | b'$' | b'|' => {
+            b'.' | b'*' | b'+' | b'?' | b'^' | b'$' | b'|' | b']' => {
                 flush(&mut cur, &mut best);
                 i += 1;
             }
@@ -451,7 +507,8 @@ fn required_literal_needle(pattern: &str) -> Option<String> {
         }
     }
     flush(&mut cur, &mut best);
-    if best.len() < 4
+    if class_depth != 0
+        || best.len() < 4
         || best.eq_ignore_ascii_case("http")
         || best.eq_ignore_ascii_case("https")
         || best.eq_ignore_ascii_case("http://")
@@ -514,10 +571,10 @@ impl Pattern {
         } else {
             None
         };
-        let source: std::sync::Arc<str> = if flags.is_empty() {
-            ascii.into()
+        let source: Box<str> = if flags.is_empty() {
+            ascii.into_owned().into_boxed_str()
         } else {
-            format!("(?{flags}){ascii}").into()
+            format!("(?{flags}){ascii}").into_boxed_str()
         };
         // 校验语法；有前缀或必现子串时先丢掉编译结果，等真正可能命中时再编译。
         let engine = Engine::build(&source)?;
@@ -529,22 +586,22 @@ impl Pattern {
         if prefilter.is_none() {
             let _ = cell.set(engine);
         }
-        Ok(Self {
+        Ok(Self(std::sync::Arc::new(PatternInner {
             source,
             prefilter,
             engine: cell,
             capture_count,
-        })
+        })))
     }
     pub(crate) fn capture_count(&self) -> usize {
-        self.capture_count
+        self.0.capture_count
     }
     pub(crate) fn exact_host(&self) -> Option<&str> {
-        self.prefilter.as_deref()?.exact_host.as_deref()
+        self.0.prefilter.as_deref()?.exact_host.as_deref()
     }
     /// 前缀或必现子串对不上时为 None（一定不命中），否则返回（必要时现编译的）引擎。
     fn engine_for(&self, s: &str) -> Option<&Engine> {
-        if let Some(pf) = self.prefilter.as_deref() {
+        if let Some(pf) = self.0.prefilter.as_deref() {
             if let Some(p) = &pf.prefix {
                 if !p.matches(s) {
                     return None;
@@ -561,8 +618,8 @@ impl Pattern {
                 }
             }
         }
-        Some(self.engine.get_or_init(|| {
-            Engine::build(&self.source).expect("pattern validated when loaded")
+        Some(self.0.engine.get_or_init(|| {
+            Engine::build(&self.0.source).expect("pattern validated when loaded")
         }))
     }
     pub fn matches(&self, s: &str) -> bool {
@@ -661,6 +718,13 @@ impl Message {
         self.delete_header("Transfer-Encoding");
         self.set_header("Content-Length", self.body.len().to_string());
     }
+    fn set_rewritten_body(&mut self, output: Vec<u8>) {
+        self.body = output;
+        self.delete_header("Content-Encoding");
+        self.delete_header("ETag");
+        self.delete_header("Content-MD5");
+        self.length();
+    }
     pub fn response(&self, status: u16, body: Vec<u8>, content_type: &str) -> Self {
         Self {
             url: self.url.clone(),
@@ -678,7 +742,6 @@ impl Message {
 pub enum Expr {
     Literal(Value),
     Variable(String),
-    Template(String),
     /// 加载时切分，参数文本和转义美元符号不再被运行时二次展开。
     BoundTemplate(Vec<TemplatePart>),
     Regex(Pattern),
@@ -793,6 +856,58 @@ impl RuleIndex {
     }
 }
 
+struct CandidateIter<'a> {
+    host: &'a [usize],
+    fallback: &'a [usize],
+    hi: usize,
+    fi: usize,
+}
+
+impl<'a> CandidateIter<'a> {
+    fn new(index: &'a RuleIndex, url: &str) -> Self {
+        Self {
+            host: index.host_indices(url),
+            fallback: index.fallback.as_slice(),
+            hi: 0,
+            fi: 0,
+        }
+    }
+
+    fn reset_host(&mut self, index: &'a RuleIndex, url: &str, after_idx: usize) {
+        self.host = index.host_indices(url);
+        self.hi = self.host.partition_point(|&i| i <= after_idx);
+    }
+}
+
+impl Iterator for CandidateIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        match (
+            self.host.get(self.hi).copied(),
+            self.fallback.get(self.fi).copied(),
+        ) {
+            (Some(h), Some(f)) if h < f => {
+                self.hi += 1;
+                Some(h)
+            }
+            (Some(_), Some(f)) => {
+                self.fi += 1;
+                Some(f)
+            }
+            (Some(h), None) => {
+                self.hi += 1;
+                Some(h)
+            }
+            (None, Some(f)) => {
+                self.fi += 1;
+                Some(f)
+            }
+            (None, None) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PlanIndex {
     lens: (usize, usize, usize),
@@ -812,7 +927,6 @@ fn condition_exact_host(c: &Condition) -> Option<&str> {
 fn expr_reads_response_header(e: &Expr) -> bool {
     match e {
         Expr::Variable(n) => n.starts_with("response.header["),
-        Expr::Template(s) => s.contains("response.header["),
         Expr::BoundTemplate(parts) => parts.iter().any(|p| {
             matches!(p, TemplatePart::Variable(n) if n.starts_with("response.header["))
         }),
@@ -1097,22 +1211,6 @@ impl Plan {
         }
         false
     }
-    pub fn from_modules(modules: &[oryn_module::ModuleIR], warnings: &mut Vec<String>) -> Self {
-        let mut plan = Self::default();
-        for m in modules {
-            match compile_module(m, &BTreeMap::new(), &Resources::new()) {
-                Ok(p) => {
-                    plan.request.extend(p.request);
-                    plan.response.extend(p.response);
-                    plan.scripts.extend(p.scripts);
-                    warnings.extend(p.warnings)
-                }
-                Err(e) => warnings.push(e.to_string()),
-            }
-        }
-        plan.share_jq_programs();
-        plan
-    }
     /// Surge依次选择全部命中；Loon在同一HTTP阶段仅取首条完整命中。
     /// 混合方言时两者各自保留其语义，返回顺序仍是模块声明顺序。
     pub fn scripts(&self, m: &Message, request: Option<&Message>) -> Vec<&ScriptRule> {
@@ -1122,32 +1220,10 @@ impl Plan {
             "http-request"
         };
         let index = self.ensure_index();
-        let host_slice = index.scripts.host_indices(&m.url);
-        let fallback = index.scripts.fallback.as_slice();
-        let (mut hi, mut fi) = (0usize, 0usize);
         let mut loon_selected = false;
         let mut out = Vec::new();
         let mut caps = BTreeMap::new();
-        loop {
-            let idx = match (host_slice.get(hi).copied(), fallback.get(fi).copied()) {
-                (Some(h), Some(f)) if h < f => {
-                    hi += 1;
-                    h
-                }
-                (Some(_), Some(f)) => {
-                    fi += 1;
-                    f
-                }
-                (Some(h), None) => {
-                    hi += 1;
-                    h
-                }
-                (None, Some(f)) => {
-                    fi += 1;
-                    f
-                }
-                (None, None) => break,
-            };
+        for idx in CandidateIter::new(&index.scripts, &m.url) {
             let s = &self.scripts[idx];
             if !s.enabled || s.kind != kind || (s.dialect == ModuleFormat::Loon && loon_selected) {
                 continue;
@@ -1170,13 +1246,6 @@ impl Plan {
         self.execute(true, m, Some(request), true)?;
         Ok(())
     }
-    pub fn apply_request_headers(&self, m: &mut Message) -> io::Result<Option<Message>> {
-        self.execute(false, m, None, false)
-    }
-    pub fn apply_response_headers(&self, m: &mut Message, request: &Message) -> io::Result<()> {
-        self.execute(true, m, Some(request), false)?;
-        Ok(())
-    }
     /// 预演本消息命中的非正文动作以决定是否缓冲；实际消息的动作仅执行一次。
     /// 响应脚本仍按原始响应选取。
     pub fn needs_body_after_rewrite(&self, m: &Message, request: Option<&Message>) -> bool {
@@ -1197,30 +1266,9 @@ impl Plan {
             } else {
                 &index.request
             };
-            let mut host_slice = rule_index.host_indices(&m.url);
-            let fallback = rule_index.fallback.as_slice();
-            let (mut hi, mut fi) = (0usize, 0usize);
+            let mut iter = CandidateIter::new(rule_index, &m.url);
             let mut captures = BTreeMap::new();
-            loop {
-                let rule_idx = match (host_slice.get(hi).copied(), fallback.get(fi).copied()) {
-                    (Some(h), Some(f)) if h < f => {
-                        hi += 1;
-                        h
-                    }
-                    (Some(_), Some(f)) => {
-                        fi += 1;
-                        f
-                    }
-                    (Some(h), None) => {
-                        hi += 1;
-                        h
-                    }
-                    (None, Some(f)) => {
-                        fi += 1;
-                        f
-                    }
-                    (None, None) => break,
-                };
+            while let Some(rule_idx) = iter.next() {
                 let rule = &rules[rule_idx];
                 captures.clear();
                 let current = preview.as_ref().unwrap_or(m);
@@ -1249,10 +1297,10 @@ impl Plan {
                         Ok(None) => {
                             if matches!(action, Action::Url(..)) {
                                 url_rewritten = true;
-                                host_slice = rule_index.host_indices(&msg.url);
-                                hi = host_slice.partition_point(|&i| i <= rule_idx);
+                                iter.reset_host(rule_index, &msg.url, rule_idx);
                             }
                         }
+                        Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return false,
                         Err(_) => {}
                     }
                 }
@@ -1283,56 +1331,6 @@ impl Plan {
         self.execute_inner(true, m, Some(request), body_available, &mut body_matched)?;
         Ok(body_matched)
     }
-    pub fn body_rewrite_matches(&self, m: &Message, request: Option<&Message>) -> bool {
-        let is_response = m.status.is_some();
-        let rules = if is_response {
-            &self.response
-        } else {
-            &self.request
-        };
-        let index = self.ensure_index();
-        let rule_index = if is_response {
-            &index.response
-        } else {
-            &index.request
-        };
-        let host_slice = rule_index.host_indices(&m.url);
-        let fallback = rule_index.fallback.as_slice();
-        let (mut hi, mut fi) = (0usize, 0usize);
-        let mut caps = BTreeMap::new();
-        loop {
-            let idx = match (host_slice.get(hi).copied(), fallback.get(fi).copied()) {
-                (Some(h), Some(f)) if h < f => {
-                    hi += 1;
-                    h
-                }
-                (Some(_), Some(f)) => {
-                    fi += 1;
-                    f
-                }
-                (Some(h), None) => {
-                    hi += 1;
-                    h
-                }
-                (None, Some(f)) => {
-                    fi += 1;
-                    f
-                }
-                (None, None) => return false,
-            };
-            let r = &rules[idx];
-            if r.actions.iter().any(Action::needs_body) {
-                caps.clear();
-                if evaluate(&r.condition, m, request, &mut caps) {
-                    return true;
-                }
-            }
-        }
-    }
-    pub fn needs_body(&self, m: &Message, request: Option<&Message>) -> bool {
-        self.body_rewrite_matches(m, request)
-            || self.scripts(m, request).iter().any(|s| s.requires_body)
-    }
     fn execute(
         &self,
         is_response: bool,
@@ -1361,9 +1359,7 @@ impl Plan {
         } else {
             &index.request
         };
-        let mut host_slice = rule_index.host_indices(&m.url);
-        let fallback = rule_index.fallback.as_slice();
-        let (mut hi, mut fi) = (0usize, 0usize);
+        let mut iter = CandidateIter::new(rule_index, &m.url);
         let mut url_rewritten = false;
         let started = std::time::Instant::now();
         let mut captures = BTreeMap::new();
@@ -1371,6 +1367,22 @@ impl Plan {
         // 避免单条规则链或相邻规则对大 JSON 反复解析与序列化。
         let mut pending_json: Option<(Value, bool)> = None;
         let mut pending_source = "";
+
+        fn ensure_pending_json<'a>(
+            m: &Message,
+            max_body: usize,
+            pending: &'a mut Option<(Value, bool)>,
+        ) -> io::Result<&'a mut (Value, bool)> {
+            if pending.is_none() {
+                if m.body.len() > max_body {
+                    return Err(invalid("body exceeds rewrite limit"));
+                }
+                let raw = decode_body_cow(m, max_body)?;
+                let parsed = serde_json::from_slice::<Value>(&raw).map_err(invalid)?;
+                *pending = Some((parsed, false));
+            }
+            Ok(pending.as_mut().unwrap())
+        }
 
         fn flush_json(
             m: &mut Message,
@@ -1385,38 +1397,13 @@ impl Plan {
                 return;
             }
             match serde_json::to_vec(&json).map_err(invalid) {
-                Ok(output) if output.len() <= max_body => {
-                    m.body = output;
-                    m.delete_header("Content-Encoding");
-                    m.delete_header("ETag");
-                    m.delete_header("Content-MD5");
-                    m.length();
-                }
+                Ok(output) if output.len() <= max_body => m.set_rewritten_body(output),
                 Ok(_) => log::warn!("{source}: rewrite skipped: rewritten body exceeds limit"),
                 Err(e) => log::warn!("{source}: rewrite skipped: {e}"),
             }
         }
 
-        loop {
-            let rule_idx = match (host_slice.get(hi).copied(), fallback.get(fi).copied()) {
-                (Some(h), Some(f)) if h < f => {
-                    hi += 1;
-                    h
-                }
-                (Some(_), Some(f)) => {
-                    fi += 1;
-                    f
-                }
-                (Some(h), None) => {
-                    hi += 1;
-                    h
-                }
-                (None, Some(f)) => {
-                    fi += 1;
-                    f
-                }
-                (None, None) => break,
-            };
+        while let Some(rule_idx) = iter.next() {
             let rule = &rules[rule_idx];
             if started.elapsed() > std::time::Duration::from_millis(500) {
                 let skipped = rules.len() - rule_idx;
@@ -1434,10 +1421,7 @@ impl Plan {
             if !evaluate(&rule.condition, m, request, &mut captures) {
                 continue;
             }
-            *body_matched |= rule
-                .actions
-                .iter()
-                .any(|a| a.needs_body() || matches!(a, Action::Mock { status: None, .. }));
+            *body_matched |= rule.actions.iter().any(Action::needs_body);
             if let Some(mock) = rule.actions.iter().find(|a| {
                 matches!(
                     a,
@@ -1481,52 +1465,38 @@ impl Plan {
                             log::warn!("{}: rewrite skipped: {e}", rule.source);
                             continue;
                         }
-                        if pending_json.is_none() {
-                            if m.body.len() > self.max_body {
-                                log::warn!("{}: rewrite skipped: body exceeds rewrite limit", rule.source);
+                        let (json, dirty) = match ensure_pending_json(m, self.max_body, &mut pending_json) {
+                            Ok(state) => state,
+                            Err(e) => {
+                                log::warn!("{}: rewrite skipped: {e}", rule.source);
                                 continue;
                             }
-                            let parsed = decode_body_cow(m, self.max_body)
-                                .and_then(|raw| serde_json::from_slice::<Value>(&raw).map_err(invalid));
-                            match parsed {
-                                Ok(v) => pending_json = Some((v, false)),
-                                Err(e) => {
-                                    log::warn!("{}: rewrite skipped: {e}", rule.source);
-                                    continue;
-                                }
-                            }
-                        }
+                        };
                         let val = value(expr, m, request, &captures);
-                        let (json, dirty) = pending_json.as_mut().unwrap();
                         match json_path::set(json, path, val, matches!(action, Action::JsonAdd(..))) {
-                            Ok(()) => {
-                                *dirty = true;
-                                pending_source = &rule.source;
+                            Ok(changed) => {
+                                if changed {
+                                    *dirty = true;
+                                    pending_source = &rule.source;
+                                }
                             }
                             Err(e) => log::warn!("{}: rewrite skipped: {e}", rule.source),
                         }
                     }
                     Action::JsonDelete(path) => {
-                        if pending_json.is_none() {
-                            if m.body.len() > self.max_body {
-                                log::warn!("{}: rewrite skipped: body exceeds rewrite limit", rule.source);
+                        let (json, dirty) = match ensure_pending_json(m, self.max_body, &mut pending_json) {
+                            Ok(state) => state,
+                            Err(e) => {
+                                log::warn!("{}: rewrite skipped: {e}", rule.source);
                                 continue;
                             }
-                            let parsed = decode_body_cow(m, self.max_body)
-                                .and_then(|raw| serde_json::from_slice::<Value>(&raw).map_err(invalid));
-                            match parsed {
-                                Ok(v) => pending_json = Some((v, false)),
-                                Err(e) => {
-                                    log::warn!("{}: rewrite skipped: {e}", rule.source);
-                                    continue;
-                                }
-                            }
-                        }
-                        let (json, dirty) = pending_json.as_mut().unwrap();
+                        };
                         match json_path::delete(json, path) {
-                            Ok(()) => {
-                                *dirty = true;
-                                pending_source = &rule.source;
+                            Ok(changed) => {
+                                if changed {
+                                    *dirty = true;
+                                    pending_source = &rule.source;
+                                }
                             }
                             Err(e) => log::warn!("{}: rewrite skipped: {e}", rule.source),
                         }
@@ -1545,8 +1515,7 @@ impl Plan {
                             Ok(None) => {
                                 if matches!(action, Action::Url(..)) {
                                     url_rewritten = true;
-                                    host_slice = rule_index.host_indices(&m.url);
-                                    hi = host_slice.partition_point(|&i| i <= rule_idx);
+                                    iter.reset_host(rule_index, &m.url, rule_idx);
                                 }
                             }
                             Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {
@@ -1577,6 +1546,31 @@ fn capture_value<'a>(name: &str, captures: &'a BTreeMap<String, String>) -> Opti
         } else { None }
     })
 }
+fn lookup_str_var<'a>(
+    name: &str,
+    m: &'a Message,
+    req: Option<&'a Message>,
+    caps: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(v) = capture_value(name, caps) {
+        return Some(v.as_str());
+    }
+    let r = req.unwrap_or(m);
+    match name {
+        "url" => Some(m.url.as_str()),
+        "request.method" => Some(r.method.as_str()),
+        _ => {
+            let (msg, rest) = if let Some(n) = name.strip_prefix("request.header[") {
+                (r, n)
+            } else {
+                (m, name.strip_prefix("response.header[")?)
+            };
+            let key = rest.trim_end_matches(']').trim_matches(['\'', '"']);
+            msg.header(key)
+        }
+    }
+}
+
 fn value(
     e: &Expr,
     m: &Message,
@@ -1594,55 +1588,27 @@ fn value(
             for part in parts {
                 match part {
                     TemplatePart::Literal(s) => out.push_str(s),
-                    TemplatePart::Variable(name) => out.push_str(&string(value(&Expr::Variable(name.clone()), m, request, captures))),
+                    TemplatePart::Variable(name) => {
+                        if let Some(s) = lookup_str_var(name, m, request, captures) {
+                            out.push_str(s);
+                        } else if name == "response.status" {
+                            if let Some(status) = m.status {
+                                out.push_str(&status.to_string());
+                            }
+                        }
+                    }
                 }
             }
             Value::String(out)
         }
         Expr::Variable(name) => {
-            if let Some(v) = capture_value(name, captures) {
-                return Value::String(v.clone());
+            if let Some(s) = lookup_str_var(name, m, request, captures) {
+                return Value::String(s.to_owned());
             }
-            let req = request.unwrap_or(m);
-            match name.as_str() {
-                "url" => m.url.clone().into(),
-                "request.method" => req.method.clone().into(),
-                "response.status" => m.status.map(Value::from).unwrap_or(Value::Null),
-                _ => {
-                    let (msg, rest) = if let Some(n) = name.strip_prefix("request.header[") {
-                        (req, n)
-                    } else if let Some(n) = name.strip_prefix("response.header[") {
-                        (m, n)
-                    } else {
-                        return Value::Null;
-                    };
-                    let key = rest.trim_end_matches(']').trim_matches(['\'', '"']);
-                    msg.header(key)
-                        .map(|v| Value::String(v.into()))
-                        .unwrap_or(Value::Null)
-                }
+            if name == "response.status" {
+                return m.status.map(Value::from).unwrap_or(Value::Null);
             }
-        }
-        Expr::Template(s) => {
-            let mut out = String::new();
-            let mut rest = s.as_str();
-            while let Some(i) = rest.find("${ ".trim_end()) {
-                out.push_str(&rest[..i]);
-                rest = &rest[i + 2..];
-                if let Some(j) = rest.find('}') {
-                    out.push_str(&string(value(
-                        &Expr::Variable(rest[..j].into()),
-                        m,
-                        request,
-                        captures,
-                    )));
-                    rest = &rest[j + 1..]
-                } else {
-                    break;
-                }
-            }
-            out.push_str(rest);
-            Value::String(out)
+            Value::Null
         }
     }
 }
@@ -1662,16 +1628,6 @@ fn require_captures(e: &Expr, caps: &BTreeMap<String, String>) -> io::Result<()>
             for part in parts { if let TemplatePart::Variable(name) = part { check(name)?; } }
             Ok(())
         }
-        Expr::Template(s) => {
-            let mut rest = s.as_str();
-            while let Some(i) = rest.find("${") {
-                rest = &rest[i + 2..];
-                let Some(end) = rest.find('}') else { break };
-                check(&rest[..end])?;
-                rest = &rest[end + 1..];
-            }
-            Ok(())
-        }
         Expr::Array(a) => { for e in a { require_captures(e, caps)?; } Ok(()) },
         _ => Ok(()),
     }
@@ -1688,28 +1644,8 @@ fn eval_str<'a>(
     match e {
         Expr::Literal(Value::String(s)) => Some(Cow::Borrowed(s.as_str())),
         Expr::Literal(_) | Expr::Array(_) | Expr::Regex(_) => None,
-        Expr::Variable(name) => {
-            if let Some(v) = capture_value(name, caps) {
-                return Some(Cow::Borrowed(v.as_str()));
-            }
-            let r = req.unwrap_or(m);
-            match name.as_str() {
-                "url" => Some(Cow::Borrowed(m.url.as_str())),
-                "request.method" => Some(Cow::Borrowed(r.method.as_str())),
-                "response.status" => None,
-                _ => {
-                    let (msg, rest) = if let Some(n) = name.strip_prefix("request.header[") {
-                        (r, n)
-                    } else {
-                        let n = name.strip_prefix("response.header[")?;
-                        (m, n)
-                    };
-                    let key = rest.trim_end_matches(']').trim_matches(['\'', '"']);
-                    msg.header(key).map(Cow::Borrowed)
-                }
-            }
-        }
-        Expr::BoundTemplate(_) | Expr::Template(_) => match value(e, m, req, caps) {
+        Expr::Variable(name) => lookup_str_var(name, m, req, caps).map(Cow::Borrowed),
+        Expr::BoundTemplate(_) => match value(e, m, req, caps) {
             Value::String(s) => Some(Cow::Owned(s)),
             _ => None,
         },
@@ -1770,6 +1706,12 @@ fn evaluate(
         }
     }
 }
+const TINY_GIF: &[u8] = &[
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x01, 0x44, 0x00, 0x3b,
+];
+
 fn perform(
     a: &Action,
     m: &mut Message,
@@ -1784,25 +1726,34 @@ fn perform(
         | Action::BodyRegex(_, e) | Action::JsonAdd(_, e) | Action::JsonReplace(_, e) => require_captures(e, caps)?,
         _ => {},
     }
-    let eval = |e| value(e, m, req, caps);
-    let text = |e| string(eval(e));
+    let text = |e| string(value(e, m, req, caps));
     match a {
         Action::HeaderAdd(k, v) | Action::HeaderSet(k, v) | Action::HeaderReplace(k, v) => {
             let v = text(v);
             check_header(k, &v)?;
-            if m.headers.len() >= 128
-                || m.headers
+            let is_add = matches!(a, Action::HeaderAdd(..));
+            if matches!(a, Action::HeaderReplace(..)) && m.header(k).is_none() {
+                return Ok(None);
+            }
+            let (existing_count, existing_bytes) = if is_add {
+                (0usize, 0usize)
+            } else {
+                m.headers
                     .iter()
-                    .map(|(k, v)| k.len() + v.len())
-                    .sum::<usize>()
-                    .saturating_add(k.len() + v.len())
-                    > 32768
-            {
+                    .filter(|(hk, _)| hk.eq_ignore_ascii_case(k))
+                    .fold((0usize, 0usize), |(c, b), (hk, hv)| {
+                        (c + 1, b + hk.len() + hv.len())
+                    })
+            };
+            let total_bytes: usize = m.headers.iter().map(|(hk, hv)| hk.len() + hv.len()).sum();
+            let new_count = m.headers.len() - existing_count + 1;
+            let new_bytes = (total_bytes - existing_bytes).saturating_add(k.len() + v.len());
+            if new_count > 128 || new_bytes > 32768 {
                 return Err(invalid("rewritten headers exceed limit"));
             }
-            if matches!(a, Action::HeaderAdd(..)) {
+            if is_add {
                 m.headers.push((k.clone(), v))
-            } else if !matches!(a, Action::HeaderReplace(..)) || m.header(k).is_some() {
+            } else {
                 m.set_header(k, v)
             }
         }
@@ -1812,6 +1763,9 @@ fn perform(
         }
         Action::HeaderRegex(k, p, r) => {
             check_header(k, "")?;
+            if !m.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(k)) {
+                return Ok(None);
+            }
             // 与 Surge 一致逐行处理同名头（多条 Set-Cookie 各自改写），保留顺序与条数。
             let replacement = text(r);
             let mut updated = m.headers.clone();
@@ -1830,16 +1784,19 @@ fn perform(
         Action::Url(p, v) => {
             let url = p.replace_bounded(&m.url, &text(v), false, max_body)?;
             let u: http::Uri = url.parse().map_err(invalid)?;
-            if !matches!(u.scheme_str(), Some("http" | "https" | "ws")) {
+            if !matches!(u.scheme_str(), Some("http" | "https" | "ws" | "wss")) {
                 return Err(invalid("invalid rewritten URL scheme"));
             }
-            let authority = u
+            let auth = u
                 .authority()
-                .ok_or_else(|| invalid("rewritten URL has no authority"))?
-                .as_str()
-                .to_owned();
+                .ok_or_else(|| invalid("rewritten URL has no authority"))?;
+            let host = match auth.port_u16() {
+                Some(port) => format!("{}:{port}", auth.host()),
+                None => auth.host().to_owned(),
+            };
+            check_header("Host", &host)?;
             m.url = url;
-            m.set_header("Host", authority);
+            m.set_header("Host", host);
         }
         Action::Redirect(status, p, v) => {
             let location = p.replace_bounded(&m.url, &text(v), false, max_body)?;
@@ -1861,14 +1818,7 @@ fn perform(
             let (body, ct) = match kind.as_str() {
                 "dict" => (b"{}".to_vec(), "application/json"),
                 "array" => (b"[]".to_vec(), "application/json"),
-                "img" => (
-                    base64::Engine::decode(
-                        &base64::engine::general_purpose::STANDARD,
-                        "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
-                    )
-                    .map_err(invalid)?,
-                    "image/gif",
-                ),
+                "img" => (TINY_GIF.to_vec(), "image/gif"),
                 // Loon 的 reject-video：空正文但类型为视频，播放器按「无内容」处理而不是解析失败。
                 "video" => (vec![], "video/mp4"),
                 _ => (vec![], "text/plain"),
@@ -1899,42 +1849,36 @@ fn perform(
             m.delete_header("Content-Encoding");
             m.length()
         }
-        _ => {
+        Action::BodyRegex(p, r) => {
             if m.body.len() > max_body {
                 return Err(invalid("body exceeds rewrite limit"));
             }
             let original = decode_body_cow(m, max_body)?;
-            let output = match a {
-                Action::BodyRegex(p, r) => p
-                    .replace_bounded(
-                        std::str::from_utf8(&original).map_err(invalid)?,
-                        &text(r),
-                        true,
-                        max_body,
-                    )?
-                    .into_bytes(),
-                Action::Jq(program) => program.run_bytes(&original, max_body).map_err(invalid)?,
-                Action::JsonAdd(path, v) | Action::JsonReplace(path, v) => {
-                    let mut json = serde_json::from_slice(&original).map_err(invalid)?;
-                    json_path::set(&mut json, path, eval(v), matches!(a, Action::JsonAdd(..)))?;
-                    serde_json::to_vec(&json).map_err(invalid)?
-                }
-                Action::JsonDelete(path) => {
-                    let mut json = serde_json::from_slice(&original).map_err(invalid)?;
-                    json_path::delete(&mut json, path)?;
-                    serde_json::to_vec(&json).map_err(invalid)?
-                }
-                _ => unreachable!(),
-            };
+            let output = p
+                .replace_bounded(
+                    std::str::from_utf8(&original).map_err(invalid)?,
+                    &text(r),
+                    true,
+                    max_body,
+                )?
+                .into_bytes();
             if output.len() > max_body {
                 return Err(invalid("rewritten body exceeds limit"));
             }
-            m.body = output;
-            m.delete_header("Content-Encoding");
-            m.delete_header("ETag");
-            m.delete_header("Content-MD5");
-            m.length();
+            m.set_rewritten_body(output);
         }
+        Action::Jq(program) => {
+            if m.body.len() > max_body {
+                return Err(invalid("body exceeds rewrite limit"));
+            }
+            let original = decode_body_cow(m, max_body)?;
+            let output = program.run_bytes(&original, max_body).map_err(invalid)?;
+            if output.len() > max_body {
+                return Err(invalid("rewritten body exceeds limit"));
+            }
+            m.set_rewritten_body(output);
+        }
+        Action::JsonAdd(..) | Action::JsonReplace(..) | Action::JsonDelete(..) => unreachable!(),
     }
     Ok(None)
 }
@@ -1950,43 +1894,55 @@ fn check_header(k: &str, v: &str) -> io::Result<()> {
     Ok(())
 }
 /// 按需零拷贝读取正文；未压缩（`identity` 或无 `Content-Encoding`）或空正文时直接借用原切片。
-/// 支持逗号分隔的多重编码、`x-gzip`，以及原始 deflate（无 zlib 头）回退。
+/// 支持多条/逗号分隔的多重编码（最多 4 层）、`x-gzip`，以及原始 deflate（无 zlib 头）回退。
 pub fn decode_body_cow<'a>(m: &'a Message, max_body: usize) -> io::Result<Cow<'a, [u8]>> {
+    const MAX_ENCODING_LAYERS: usize = 4;
     if m.body.is_empty() {
         return Ok(Cow::Borrowed(&[]));
     }
     let encodings: Vec<String> = m
-        .header("Content-Encoding")
-        .unwrap_or("")
-        .split(',')
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, v)| v.split(','))
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "identity")
         .collect();
+    if encodings.len() > MAX_ENCODING_LAYERS {
+        return Err(invalid("too many content encodings"));
+    }
     if encodings.is_empty() {
         if m.body.len() > max_body {
             return Err(invalid("decompressed body exceeds limit"));
         }
         return Ok(Cow::Borrowed(&m.body));
     }
+    fn read_bounded(mut reader: impl Read, max_body: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        reader
+            .by_ref()
+            .take((max_body as u64).saturating_add(1))
+            .read_to_end(&mut out)?;
+        if out.len() > max_body {
+            return Err(invalid("decompressed body exceeds limit"));
+        }
+        Ok(out)
+    }
     let decode_once = |enc: &str, data: &[u8]| -> io::Result<Vec<u8>> {
-        let read_bounded = |mut reader: Box<dyn Read + '_>| -> io::Result<Vec<u8>> {
-            let mut out = Vec::new();
-            reader
-                .by_ref()
-                .take((max_body + 1) as u64)
-                .read_to_end(&mut out)?;
-            if out.len() > max_body {
-                return Err(invalid("decompressed body exceeds limit"));
-            }
-            Ok(out)
-        };
         match enc {
-            "gzip" | "x-gzip" => read_bounded(Box::new(flate2::read::GzDecoder::new(data))),
-            "deflate" => match read_bounded(Box::new(flate2::read::ZlibDecoder::new(data))) {
+            "gzip" | "x-gzip" => read_bounded(flate2::read::GzDecoder::new(data), max_body),
+            "deflate" => match read_bounded(flate2::read::ZlibDecoder::new(data), max_body) {
                 Ok(out) => Ok(out),
-                Err(_) => read_bounded(Box::new(flate2::read::DeflateDecoder::new(data))),
+                // 超过解压上限时直接报错，不对超大炸弹重复解压。
+                Err(e)
+                    if e.kind() == io::ErrorKind::InvalidData
+                        && e.to_string().contains("exceeds limit") =>
+                {
+                    Err(e)
+                }
+                Err(_) => read_bounded(flate2::read::DeflateDecoder::new(data), max_body),
             },
-            "br" => read_bounded(Box::new(brotli::Decompressor::new(data, 4096))),
+            "br" => read_bounded(brotli::Decompressor::new(data, 4096), max_body),
             _ => Err(invalid("unsupported content encoding")),
         }
     };
@@ -1997,10 +1953,6 @@ pub fn decode_body_cow<'a>(m: &'a Message, max_body: usize) -> io::Result<Cow<'a
         current = Cow::Owned(next);
     }
     Ok(current)
-}
-
-pub fn decode_body(m: &Message) -> io::Result<Vec<u8>> {
-    decode_body_cow(m, MAX_BODY).map(Cow::into_owned)
 }
 
 #[cfg(test)]
@@ -2022,7 +1974,7 @@ mod pattern_tests {
                 let start = Instant::now();
                 let pattern = Pattern::new(black_box(source), "").unwrap();
                 load.push(start.elapsed().as_nanos());
-                assert!(pattern.engine.get().is_none());
+                assert!(pattern.0.engine.get().is_none());
                 let start = Instant::now();
                 assert!(black_box(&pattern).matches(black_box(input)));
                 first.push(start.elapsed().as_nanos());
@@ -2045,10 +1997,10 @@ mod pattern_tests {
         // 前缀按字节取片段，非 UTF-8 边界不能 panic；不扩大为 Unicode case folding。
         let p = Pattern::new("^abc", "i").unwrap();
         assert!(!p.matches("abé"));
-        assert!(p.engine.get().is_none());
+        assert!(p.0.engine.get().is_none());
         let p = Pattern::new("^k", "i").unwrap();
         assert!(!p.matches("K"));
-        assert!(p.engine.get().is_none());
+        assert!(p.0.engine.get().is_none());
         assert!(p.matches("K"));
         let p = Pattern::new("^é", "").unwrap();
         assert!(p.matches("é"));
@@ -2084,9 +2036,9 @@ mod pattern_tests {
         // 前缀不符时不编译
         let p = Pattern::new(r"^https:\/\/a\.com\/", "i").unwrap();
         assert!(!p.matches("https://b.com/"));
-        assert!(p.engine.get().is_none());
+        assert!(p.0.engine.get().is_none());
         assert!(p.matches("https://A.com/"));
-        assert!(p.engine.get().is_some());
+        assert!(p.0.engine.get().is_some());
         // 语法错误在加载时报出
         assert!(Pattern::new(r"^https:\/\/(a", "").is_err());
         // 替换：前缀不符原样返回
@@ -2102,7 +2054,7 @@ mod pattern_tests {
         // 其它主机不编译正则
         assert!(!p.matches("https://other.example.com/v1/ad"));
         assert!(!p.matches("http://other.example.com/v1/ad"));
-        assert!(p.engine.get().is_none(), "unmatched host must not compile DFA");
+        assert!(p.0.engine.get().is_none(), "unmatched host must not compile DFA");
         // 同主机 http / https 均正常命中
         assert!(p.matches("http://api.example.com/v1/ad"));
         assert!(p.matches("https://api.example.com/v1/ad"));
@@ -2118,11 +2070,11 @@ mod pattern_tests {
         assert_eq!(wild.exact_host(), None);
         assert!(!wild.matches("https://unmatched.example/home"));
         assert!(
-            wild.engine.get().is_none(),
+            wild.0.engine.get().is_none(),
             "wildcard rule must stay lazy on unmatched URL"
         );
         assert!(wild.matches("https://sub.wild0.example/ad"));
-        assert!(wild.engine.get().is_some());
+        assert!(wild.0.engine.get().is_some());
 
         // 含内联 (?i) 或量化器 {1,3} 不得误抽出不可靠子串导致漏匹配。
         let inline_ci = Pattern::new(r"(?i)^https://[^/]+\.MiXeD\.example/ad$", "").unwrap();
@@ -2330,5 +2282,125 @@ mod pattern_tests {
         };
         assert!(plan.might_need_response_body(&hit));
         assert!(!plan.might_need_response_body(&miss));
+    }
+
+    #[test]
+    fn hardening_regressions_classes_userinfo_reject_drop_wss_and_json_noop() {
+        // 1. 嵌套字符类（POSIX / 集合交）不得生成错误的必现子串导致漏匹配
+        let posix = Pattern::new(r"[[:alpha:]]target$", "").unwrap();
+        assert!(posix.matches("atarget"));
+        assert!(!posix.matches("]target"));
+        let nested = Pattern::new(r"[a-z&&[^c]]target$", "").unwrap();
+        assert!(nested.matches("atarget"));
+        assert!(!nested.matches("ctarget"));
+        assert!(!nested.matches("]target"));
+
+        // 2. 含 user:pass@ 的 URL 正则不能误按 "user" 建精确主机索引
+        let uinfo = Pattern::new(r"^https://user:pass@api\.example\.com/v1$", "").unwrap();
+        assert_eq!(uinfo.exact_host(), None);
+        assert!(uinfo.matches("https://user:pass@api.example.com/v1"));
+
+        // 3. Pattern::clone 共享同一 Arc<PatternInner> 与 OnceLock
+        let cloned = posix.clone();
+        assert!(std::sync::Arc::ptr_eq(&posix.0, &cloned.0));
+        assert!(cloned.0.engine.get().is_some());
+
+        // 4. TINY_GIF 字节与原 base64 一致
+        let decoded_gif = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        )
+        .unwrap();
+        assert_eq!(TINY_GIF, decoded_gif.as_slice());
+
+        // 5. needs_body_after_rewrite 在 REJECT-DROP 时立即返回 false
+        let ir = oryn_module::parse(
+            "[URL Rewrite]\n^https://drop\\.test/ - reject-drop\n[Body Rewrite]\nhttp-request ^https://drop\\.test/ a b\n",
+            Some(ModuleFormat::Surge),
+        )
+        .unwrap();
+        let plan = compile_module(&ir, &BTreeMap::new(), &Resources::new()).unwrap();
+        let req = Message {
+            url: "https://drop.test/x".into(),
+            method: "POST".into(),
+            status: None,
+            headers: vec![],
+            body: vec![],
+        };
+        assert!(!plan.needs_body_after_rewrite(&req, None));
+
+        // 6. Action::Url 允许 wss:// 并从 Host 头剥除 userinfo@
+        let mut ws_req = Message {
+            url: "wss://old.test/ws".into(),
+            method: "GET".into(),
+            status: None,
+            headers: vec![("Host".into(), "old.test".into())],
+            body: vec![],
+        };
+        let p = Pattern::new(r"^wss://old\.test/ws$", "").unwrap();
+        perform(
+            &Action::Url(p, Expr::Literal("wss://u:p@new.test:8443/ws".into())),
+            &mut ws_req,
+            None,
+            &BTreeMap::new(),
+            MAX_BODY,
+        )
+        .unwrap();
+        assert_eq!(ws_req.header("Host"), Some("new.test:8443"));
+
+        // 7. JSON 无变更（删除缺失键）不清除 ETag
+        let ir = oryn_module::parse(
+            "[Rewrite]\n^https://noop\\.test/$ response-body-json-del missing_key\n",
+            Some(ModuleFormat::Loon),
+        )
+        .unwrap();
+        let plan = compile_module(&ir, &BTreeMap::new(), &Resources::new()).unwrap();
+        let req = Message {
+            url: "https://noop.test/".into(),
+            method: "GET".into(),
+            status: None,
+            headers: vec![],
+            body: vec![],
+        };
+        let mut resp = Message {
+            url: req.url.clone(),
+            method: "GET".into(),
+            status: Some(200),
+            headers: vec![("ETag".into(), "\"keep\"".into())],
+            body: br#"{"a":1}"#.to_vec(),
+        };
+        plan.apply_response(&mut resp, &req).unwrap();
+        assert_eq!(resp.header("ETag"), Some("\"keep\""));
+
+        // 8. 多条 Content-Encoding 头及超过 4 层上限
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, b"hello").unwrap();
+        let mut gz2 = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz2, &gz.finish().unwrap()).unwrap();
+        let multi = Message {
+            url: "https://a.test/".into(),
+            method: "GET".into(),
+            status: Some(200),
+            headers: vec![
+                ("Content-Encoding".into(), "gzip".into()),
+                ("Content-Encoding".into(), "gzip".into()),
+            ],
+            body: gz2.finish().unwrap(),
+        };
+        assert_eq!(decode_body_cow(&multi, MAX_BODY).unwrap().as_ref(), b"hello");
+
+        let too_deep = Message {
+            url: "https://a.test/".into(),
+            method: "GET".into(),
+            status: Some(200),
+            headers: vec![("Content-Encoding".into(), "gzip, gzip, gzip, gzip, gzip".into())],
+            body: b"x".to_vec(),
+        };
+        assert!(decode_body_cow(&too_deep, MAX_BODY).is_err());
+
+        // 9. json_path::set null -> [] for Part::Index
+        let mut root = Value::Null;
+        assert!(json_path::set(&mut root, "[0]", Value::from(42), true).unwrap());
+        assert_eq!(root, serde_json::json!([42]));
     }
 }

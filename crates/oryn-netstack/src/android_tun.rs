@@ -37,25 +37,10 @@ fn validate(packet: &[u8]) -> Result<IpVersion, PacketError> {
         Some(_) => return Err(PacketError::UnsupportedVersion),
         None => return Err(PacketError::Empty),
     };
-    match version {
-        IpVersion::V4 if packet.len() >= 20 => {
-            let header = (packet[0] as usize & 0x0f) * 4;
-            let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-            if header >= 20 && header <= total && total == packet.len() {
-                Ok(version)
-            } else {
-                Err(PacketError::InvalidLength)
-            }
-        }
-        IpVersion::V6 if packet.len() >= 40 => {
-            let payload = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-            if 40 + payload == packet.len() {
-                Ok(version)
-            } else {
-                Err(PacketError::InvalidLength)
-            }
-        }
-        _ => Err(PacketError::InvalidLength),
+    if crate::utun::validate_ip_length(version, packet) {
+        Ok(version)
+    } else {
+        Err(PacketError::InvalidLength)
     }
 }
 
@@ -114,6 +99,9 @@ impl AndroidTunPacketIo {
         let n = unsafe { libc::read(self.fd, self.packet.as_mut_ptr().cast(), self.packet.len()) };
         if n < 0 {
             return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
         let source = &self.packet[..n as usize];
         let version =

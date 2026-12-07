@@ -1,7 +1,7 @@
 //! VMess 客户端；依据 V2Fly 公开报文规范独立实现。
 //! alterId / authenticated-length 行为核对 sing-vmess v0.2.7，见协议笔记。
 mod crypto;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crypto::*;
 use oryn_config::{TargetAddr, VmessSpec};
 use sha3::{
@@ -20,26 +20,8 @@ const MAX_FRAME: usize = 65535;
 const READ_CHUNK: usize = 16 * 1024;
 
 pub fn address(target: &TargetAddr) -> io::Result<Vec<u8>> {
-    let mut out = target.port().to_be_bytes().to_vec();
-    match target {
-        TargetAddr::Ip(a) => match a.ip() {
-            std::net::IpAddr::V4(a) => {
-                out.push(1);
-                out.extend(a.octets());
-            }
-            std::net::IpAddr::V6(a) => {
-                out.push(3);
-                out.extend(a.octets());
-            }
-        },
-        TargetAddr::Domain(d, _) => {
-            if d.is_empty() || d.len() > 255 {
-                return Err(bad("invalid VMess destination"));
-            }
-            out.extend([2, d.len() as u8]);
-            out.extend(d.as_bytes());
-        }
-    }
+    let mut out = Vec::with_capacity(24);
+    crate::encode_v2ray_addr(target, &mut out)?;
     Ok(out)
 }
 fn hash16(data: &[u8], legacy: bool) -> [u8; 16] {
@@ -61,6 +43,8 @@ struct Body {
     /// 按连接预先扩展好的 AEAD 密钥（AES-GCM / ChaCha20 时有）。
     aead: Option<ring::aead::LessSafeKey>,
     len_aead: Option<ring::aead::LessSafeKey>,
+    /// global_padding 非加密随机填充的本地快速 PRNG 状态（免去每帧 64 字节 getentropy 系统调用）。
+    pad_rng: u64,
 }
 impl Body {
     fn new(
@@ -86,6 +70,9 @@ impl Body {
             len_key[..16].to_vec()
         };
         let aead_kind = matches!(security, 3 | 4);
+        let pad_seed = u64::from_le_bytes(iv[..8].try_into().unwrap())
+            ^ u64::from_le_bytes(iv[8..16].try_into().unwrap())
+            | 1;
         Self {
             security,
             options,
@@ -101,6 +88,22 @@ impl Body {
             shake: shake.finalize_xof(),
             cfb: (security == 1).then(|| Cfb::new(key, iv)),
             next: None,
+            pad_rng: pad_seed,
+        }
+    }
+    #[inline]
+    fn fill_pad(&mut self, out: &mut Vec<u8>, pad: usize) {
+        let mut left = pad;
+        while left > 0 {
+            let mut x = self.pad_rng;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.pad_rng = x;
+            let bytes = x.to_le_bytes();
+            let take = left.min(8);
+            out.extend_from_slice(&bytes[..take]);
+            left -= take;
         }
     }
     fn number(&mut self) -> u16 {
@@ -117,11 +120,10 @@ impl Body {
     }
     /// 块计数只有 16 位，超过 65535 块（Xray 每块 8 KiB，约 512 MiB）后与 Xray / V2Ray / sing-vmess 一样回绕；
     /// 协议没有重新协商密钥的办法，报错会让大文件下载在中途断开。
-    fn nonce(&mut self) -> io::Result<()> {
+    fn nonce(&mut self) {
         self.nonce[..2].copy_from_slice(&(self.count as u16).to_be_bytes());
         self.len_nonce[..2].copy_from_slice(&(self.count as u16).to_be_bytes());
         self.count = self.count.wrapping_add(1);
-        Ok(())
     }
     /// 一帧的密钥：AEAD 用预扩展的密钥，缺失（密钥长度异常）时报错。
     fn body_key(&self) -> io::Result<&ring::aead::LessSafeKey> {
@@ -130,15 +132,17 @@ impl Body {
     fn length_key(&self) -> io::Result<&ring::aead::LessSafeKey> {
         self.len_aead.as_ref().ok_or_else(|| bad("invalid AEAD key"))
     }
-    /// 一帧直接写进一个缓冲：长度首部、（校验和）、负载原地加密 + 标签、填充，最后整体 CFB。
-    /// 只分配一次、拷贝一次负载。
-    fn encode(&mut self, data: &[u8]) -> io::Result<Bytes> {
+    /// 一帧直接写入可复用的 `out` 缓冲：长度首部、（校验和）、负载原地加密 + 标签、填充，最后整体 CFB。
+    /// 稳态下零堆分配。
+    fn encode_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        out.clear();
         if self.options & 1 == 0 {
-            return Ok(Bytes::copy_from_slice(data));
+            out.extend_from_slice(data);
+            return Ok(());
         }
         let aead = matches!(self.security, 3 | 4);
         if aead {
-            self.nonce()?;
+            self.nonce();
         }
         let pad = self.padding();
         let body_len = data.len() + if self.security == 1 { 4 } else { 0 } + if aead { 16 } else { 0 };
@@ -147,7 +151,7 @@ impl Body {
             return Err(bad("VMess packet exceeds frame limit"));
         }
         let auth_len = self.options & 16 != 0;
-        let mut out = Vec::with_capacity(if auth_len { 18 } else { 2 } + len);
+        out.reserve(if auth_len { 18 } else { 2 } + len);
         if auth_len {
             out.extend_from_slice(&((len - 16) as u16).to_be_bytes());
             let tag = seal_slice(self.length_key()?, &self.len_nonce, &mut out[..2])?;
@@ -170,12 +174,17 @@ impl Body {
             out.extend_from_slice(tag.as_ref());
         }
         if pad > 0 {
-            let random = random::<64>()?;
-            out.extend_from_slice(&random[..pad]);
+            self.fill_pad(out, pad);
         }
         if let Some(cfb) = &mut self.cfb {
-            cfb.apply(&mut out, false);
+            cfb.apply(out, false);
         }
+        Ok(())
+    }
+    #[cfg(test)]
+    fn encode(&mut self, data: &[u8]) -> io::Result<Bytes> {
+        let mut out = Vec::new();
+        self.encode_into(data, &mut out)?;
         Ok(out.into())
     }
     /// 从 `buffer` 切出一帧。帧体用 `split_to` 取出后原地解密，不拷贝、不搬移剩余数据。
@@ -189,7 +198,7 @@ impl Body {
                 return Ok(None);
             }
             if matches!(self.security, 3 | 4) {
-                self.nonce()?;
+                self.nonce();
             }
             let pad = self.padding();
             let mut header = [0u8; 18];
@@ -390,7 +399,8 @@ impl Session {
             session: self,
             buffer: BytesMut::new(),
             payload: Bytes::new(),
-            pending: Bytes::new(),
+            pending: Vec::new(),
+            pending_pos: 0,
             header_len: None,
             header_done: false,
             eof: false,
@@ -404,7 +414,8 @@ pub struct VmessStream<S> {
     session: Session,
     buffer: BytesMut,
     payload: Bytes,
-    pending: Bytes,
+    pending: Vec<u8>,
+    pending_pos: usize,
     header_len: Option<usize>,
     header_done: bool,
     eof: bool,
@@ -496,13 +507,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VmessStream<S> {
         Ok(true)
     }
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.pending.is_empty() {
-            let n = ready!(Pin::new(&mut self.stream).poll_write(cx, &self.pending))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            self.pending.advance(n);
+        while self.pending_pos < self.pending.len() {
+            let n = match ready!(
+                Pin::new(&mut self.stream).poll_write(cx, &self.pending[self.pending_pos..])
+            ) {
+                Ok(0) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(e));
+                }
+            };
+            self.pending_pos += n;
         }
+        self.pending.clear();
+        self.pending_pos = 0;
         Poll::Ready(Ok(()))
     }
 }
@@ -522,12 +544,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             data.len().min(15000)
         };
         if n > 0 {
-            match self.session.write.encode(&data[..n]) {
-                Ok(b) => self.pending = b,
-                Err(e) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(e));
-                }
+            let this = &mut *self;
+            if let Err(e) = this.session.write.encode_into(&data[..n], &mut this.pending) {
+                this.failed = true;
+                return Poll::Ready(Err(e));
+            }
+            this.pending_pos = 0;
+            // 编码后立即尝试写出：消除额外一轮 poll/flush，且防止不调 flush 的消费方卡死。
+            if let Poll::Ready(Err(e)) = this.drain(cx) {
+                return Poll::Ready(Err(e));
             }
         }
         Poll::Ready(Ok(n))
@@ -547,14 +572,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VmessStream<S> {
             return Pin::new(&mut self.stream).poll_shutdown(cx);
         }
         if !self.closed {
-            match self.session.write.encode(&[]) {
-                Ok(end) => self.pending = end,
-                Err(e) => {
-                    self.failed = true;
-                    return Poll::Ready(Err(e));
-                }
+            let this = &mut *self;
+            if let Err(e) = this.session.write.encode_into(&[], &mut this.pending) {
+                this.failed = true;
+                return Poll::Ready(Err(e));
             }
-            self.closed = true;
+            this.pending_pos = 0;
+            this.closed = true;
         }
         ready!(self.drain(cx))?;
         Pin::new(&mut self.stream).poll_flush(cx)
@@ -571,6 +595,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
         }
         if self.failed {
             return Poll::Ready(Err(bad("VMess stream failed")));
+        }
+        if self.pending_pos < self.pending.len() {
+            if let Poll::Ready(Err(e)) = self.drain(cx) {
+                return Poll::Ready(Err(e));
+            }
         }
         loop {
             if !self.payload.is_empty() {
@@ -609,19 +638,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VmessStream<S> {
                 }
                 return Poll::Ready(Ok(()));
             }
-            // 直接读进接收缓冲尾部：一次最多 READ_CHUNK，不经栈上中转再拷贝
+            // 直接读进接收缓冲未初始化尾部：免去每次 poll_read 清零 16 KiB 与栈中转拷贝
             let start = self.buffer.len();
             let want = (MAX_FRAME + 4096).saturating_sub(start).min(READ_CHUNK);
             if want == 0 {
                 self.failed = true;
                 return Poll::Ready(Err(bad("VMess receive buffer exceeded")));
             }
-            self.buffer.resize(start + want, 0);
+            self.buffer.reserve(want);
             let this = &mut *self;
-            let mut read = ReadBuf::new(&mut this.buffer[start..]);
+            let spare = this.buffer.spare_capacity_mut();
+            let mut read = ReadBuf::uninit(&mut spare[..want]);
             let polled = Pin::new(&mut this.stream).poll_read(cx, &mut read);
             let n = read.filled().len();
-            this.buffer.truncate(start + n);
+            // SAFETY: `poll_read` 已初始化 `spare[..n]`，且 `n <= want <= spare.len()`。
+            unsafe {
+                this.buffer.advance_mut(n);
+            }
             ready!(polled)?;
             if n == 0 {
                 self.eof = true;

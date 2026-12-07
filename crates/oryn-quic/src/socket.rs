@@ -60,10 +60,12 @@ impl BufPool {
     }
 }
 
+#[cfg(test)]
 pub struct Salamander {
     key: Vec<u8>,
 }
 
+#[cfg(test)]
 impl Salamander {
     pub fn new(password: &[u8]) -> Self {
         Self {
@@ -261,6 +263,7 @@ impl Obfs {
     }
 
     /// 测试与诊断用：一次返回全部线上数据报。
+    #[cfg(test)]
     pub fn outgoing(&self, packet: &[u8], gecko_id: &mut u8) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         let mut wire = Vec::new();
@@ -467,7 +470,6 @@ impl QuicSocket {
                         if let Some(pacer) = &mut pacer {
                             pacer.wait(packet.len()).await;
                         }
-                        writable_sender.notify_waiters();
                         let mut dest = stable;
                         let port = hop.0.load(Ordering::Relaxed);
                         if port != 0 {
@@ -486,6 +488,7 @@ impl QuicSocket {
                         };
                         pool.put(packet);
                         if sent.is_err() {
+                            writable_sender.notify_waiters();
                             return;
                         }
                         batch += 1;
@@ -493,24 +496,34 @@ impl QuicSocket {
                             next = out_rx.try_recv().ok();
                         }
                     }
+                    // 每排完一批只唤醒一次等待可写的 poller，避免在批内每包加锁 notify_waiters
+                    writable_sender.notify_waiters();
                 }
+                writable_sender.notify_waiters();
             })
         };
         let receiver = {
             let mut deobfs = obfs.map(Deobfuscator::new);
             let pool = rx_pool.clone();
+            let stable_ip = stable.ip().to_canonical();
             tokio::spawn(async move {
                 // 多留 1 字节：读满即说明数据报超过上限（已被截断）
                 let mut buf = vec![0u8; MAX_DATAGRAM + 1];
                 'outer: loop {
-                    let Ok(mut received) = udp.recv_from(&mut buf).await else {
-                        break;
+                    let mut received = match udp.recv_from(&mut buf).await {
+                        Ok(received) => received,
+                        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break,
+                        Err(_) => {
+                            // 瞬时 UDP 接收错误（ECONNREFUSED / EHOSTUNREACH / EMSGSIZE 等）不拆 QUIC 连接
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            continue;
+                        }
                     };
                     // 等到一个包后，把已经到达的积压一次取完（有上限，避免饿死其它任务）
                     let mut drained = 0;
                     loop {
                         let (n, mut from) = received;
-                        if n <= MAX_DATAGRAM {
+                        if n <= MAX_DATAGRAM && from.ip().to_canonical() == stable_ip {
                             let mut plain = pool.take();
                             let ok = match &mut deobfs {
                                 Some(d) => d.incoming_into(&buf[..n], &mut plain),
@@ -539,7 +552,8 @@ impl QuicSocket {
                         match udp.try_recv_from(&mut buf) {
                             Ok(Some(next)) => received = next,
                             Ok(None) => break,
-                            Err(_) => break 'outer,
+                            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => break 'outer,
+                            Err(_) => break,
                         }
                     }
                 }
@@ -561,7 +575,7 @@ impl QuicSocket {
 
 struct SocketPoller {
     socket: Arc<QuicSocket>,
-    wait: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
 }
 impl std::fmt::Debug for SocketPoller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -571,43 +585,37 @@ impl std::fmt::Debug for SocketPoller {
 impl UdpPoller for SocketPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.socket.tx.is_closed() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if this.socket.tx.capacity() > 0 {
-            this.wait.lock().unwrap().take();
-            return Poll::Ready(Ok(()));
-        }
-        let mut wait = this.wait.lock().unwrap().take();
-        if wait.is_none() {
-            let writable = this.socket.writable.clone();
-            wait = Some(Box::pin(writable.notified_owned()));
-        }
-        // 订阅通知前后队列可能刚好释放槽位；重新检查避免错过通知后永久 Pending。
-        if this.socket.tx.capacity() > 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let result = match wait
-            .as_mut()
-            .expect("writable wait initialized")
-            .as_mut()
-            .poll(cx)
-        {
-            Poll::Ready(()) => {
-                if this.socket.tx.is_closed() {
-                    Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
-                } else if this.socket.tx.capacity() > 0 {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
+        loop {
+            if this.socket.tx.is_closed() {
+                this.wait = None;
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if this.socket.tx.capacity() > 0 {
+                this.wait = None;
+                return Poll::Ready(Ok(()));
+            }
+            let wait = this
+                .wait
+                .get_or_insert_with(|| Box::pin(this.socket.writable.clone().notified_owned()));
+            // 订阅后先 poll 注册 waker，若立即可就绪说明有竞争唤醒，清掉已完成的 future 重新检查条件。
+            match wait.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.wait = None;
+                }
+                Poll::Pending => {
+                    // 注册 waker 后再复查一次，避免通知发生在检查与注册之间
+                    if this.socket.tx.is_closed() {
+                        this.wait = None;
+                        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                    }
+                    if this.socket.tx.capacity() > 0 {
+                        this.wait = None;
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
                 }
             }
-            Poll::Pending => Poll::Pending,
-        };
-        if result.is_pending() {
-            *this.wait.lock().unwrap() = wait;
         }
-        result
     }
 }
 
@@ -615,7 +623,7 @@ impl AsyncUdpSocket for QuicSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(SocketPoller {
             socket: self,
-            wait: Mutex::new(None),
+            wait: None,
         })
     }
 
@@ -634,14 +642,18 @@ impl AsyncUdpSocket for QuicSocket {
         for chunk in transmit.contents.chunks(segment) {
             let mut packet = self.tx_pool.take();
             packet.extend_from_slice(chunk);
-            self.tx.try_send(packet).map_err(|err| match err {
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                    io::Error::from(io::ErrorKind::BrokenPipe)
-                }
-                tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                    io::Error::from(io::ErrorKind::WouldBlock)
-                }
-            })?;
+            if let Err(err) = self.tx.try_send(packet) {
+                let (kind, packet) = match err {
+                    tokio::sync::mpsc::error::TrySendError::Closed(p) => {
+                        (io::ErrorKind::BrokenPipe, p)
+                    }
+                    tokio::sync::mpsc::error::TrySendError::Full(p) => {
+                        (io::ErrorKind::WouldBlock, p)
+                    }
+                };
+                self.tx_pool.put(packet);
+                return Err(io::Error::from(kind));
+            }
         }
         Ok(())
     }

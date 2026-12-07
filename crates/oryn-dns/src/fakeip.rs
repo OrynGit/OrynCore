@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oryn_config::IpCidr;
@@ -20,7 +21,7 @@ const RESERVED_END: u32 = RESERVED_START | 0xff;
 const NO_SLOT: usize = usize::MAX;
 
 struct Lease {
-    domain: String,
+    domain: Arc<str>,
     ip: Ipv4Addr,
     prev: usize,
     next: usize,
@@ -31,13 +32,14 @@ pub struct FakeIpPool {
     start: u32,
     end: u32,
     cursor: u32,
-    by_domain: HashMap<String, usize>,
+    by_domain: HashMap<Arc<str>, usize>,
     by_ip: HashMap<Ipv4Addr, usize>,
     leases: Vec<Lease>,
     oldest: usize,
     newest: usize,
     path: Option<PathBuf>,
     dirty: bool,
+    dirty_gen: u64,
     last_save: Instant,
 }
 
@@ -56,20 +58,16 @@ impl FakeIpPool {
             newest: NO_SLOT,
             path: None,
             dirty: false,
+            dirty_gen: 0,
             last_save: Instant::now(),
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn range(&self) -> IpCidr {
-        self.range
     }
 
     pub fn len(&self) -> usize {
         self.by_domain.len()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.by_domain.is_empty()
     }
@@ -82,7 +80,7 @@ impl FakeIpPool {
     pub fn lookup_domain(&mut self, ip: &Ipv4Addr) -> Option<String> {
         let slot = *self.by_ip.get(ip)?;
         self.touch(slot);
-        Some(self.leases[slot].domain.clone())
+        Some(self.leases[slot].domain.to_string())
     }
 
     /// 只读查询，不更新最近使用顺序（诊断用）。
@@ -90,11 +88,20 @@ impl FakeIpPool {
         self.by_domain.get(domain).map(|&slot| self.leases[slot].ip)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn lookup_ip(&mut self, domain: &str) -> Option<Ipv4Addr> {
         let slot = *self.by_domain.get(domain)?;
         self.touch(slot);
         Some(self.leases[slot].ip)
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// 把已经出现在链路上、但池里没有记录的地址补登记。不淘汰已有租约。
@@ -102,15 +109,16 @@ impl FakeIpPool {
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if domain.is_empty()
             || domain.len() > 253
+            || domain.starts_with('@')
             || !self.contains(IpAddr::V4(ip))
             || self.by_ip.contains_key(&ip)
-            || self.by_domain.contains_key(&domain)
+            || self.by_domain.contains_key(domain.as_str())
             || self.leases.len() >= CAPACITY
         {
             return false;
         }
         self.insert_lease(&domain, ip, None);
-        self.dirty = true;
+        self.mark_dirty();
         true
     }
 
@@ -129,7 +137,7 @@ impl FakeIpPool {
         let at_capacity = self.leases.len() >= CAPACITY;
         if let (Some(addr), false) = (free, at_capacity) {
             self.insert_lease(domain, addr, None);
-            self.dirty = true;
+            self.mark_dirty();
             return Some(addr);
         }
         // 身份租约不能在容量压力下被复用给另一身份；仅在淘汰时遍历跳过。
@@ -143,11 +151,11 @@ impl FakeIpPool {
         self.detach(slot);
         let old = &self.leases[slot];
         let old_ip = old.ip;
-        self.by_domain.remove(&old.domain);
+        self.by_domain.remove(old.domain.as_ref());
         self.by_ip.remove(&old_ip);
         let addr = free.unwrap_or(old_ip);
         self.insert_lease(domain, addr, Some(slot));
-        self.dirty = true;
+        self.mark_dirty();
         Some(addr)
     }
 
@@ -209,7 +217,24 @@ impl FakeIpPool {
         let Some(path) = self.path.clone() else {
             return;
         };
-        if self.write(&path).is_ok() {
+        let bytes = self.encode();
+        if write_file(&path, &bytes).is_ok() {
+            self.dirty = false;
+            self.last_save = Instant::now();
+        }
+    }
+
+    /// 供异步防抖持久化使用：在持锁下快速编码快照，把磁盘 I/O 移到锁外与阻塞线程池执行。
+    pub(crate) fn take_snapshot(&self) -> Option<(PathBuf, Vec<u8>, u64)> {
+        if !self.dirty {
+            return None;
+        }
+        let path = self.path.clone()?;
+        Some((path, self.encode(), self.dirty_gen))
+    }
+
+    pub(crate) fn finish_snapshot(&mut self, gen: u64, ok: bool) {
+        if ok && self.dirty_gen == gen {
             self.dirty = false;
             self.last_save = Instant::now();
         }
@@ -248,8 +273,9 @@ impl FakeIpPool {
 
     fn insert_lease(&mut self, domain: &str, ip: Ipv4Addr, reuse: Option<usize>) {
         let slot = reuse.unwrap_or(self.leases.len());
+        let shared: Arc<str> = Arc::from(domain);
         let lease = Lease {
-            domain: domain.to_string(),
+            domain: shared.clone(),
             ip,
             prev: NO_SLOT,
             next: NO_SLOT,
@@ -259,7 +285,7 @@ impl FakeIpPool {
         } else {
             self.leases.push(lease);
         }
-        self.by_domain.insert(domain.to_string(), slot);
+        self.by_domain.insert(shared, slot);
         self.by_ip.insert(ip, slot);
         self.append(slot);
     }
@@ -360,7 +386,7 @@ impl FakeIpPool {
         self.dirty = truncated;
     }
 
-    fn write(&self, path: &Path) -> io::Result<()> {
+    fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32 + self.by_domain.len() * 32);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.start.to_be_bytes());
@@ -376,34 +402,42 @@ impl FakeIpPool {
             out.extend_from_slice(bytes);
             out.extend_from_slice(&lease.ip.octets());
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("bin.tmp");
-        fs::write(&tmp, out)?;
-        fs::rename(tmp, path)
+        out
     }
 }
 
+pub(crate) fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("bin.tmp");
+    fs::write(&tmp, data)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn reverse_name(ip: Ipv4Addr) -> String {
     let [a, b, c, d] = ip.octets();
     format!("{d}.{c}.{b}.{a}.in-addr.arpa")
 }
 
 pub fn parse_reverse_name(name: &str) -> Option<Ipv4Addr> {
-    let labels: Vec<_> = name.trim_end_matches('.').split('.').collect();
-    if labels.len() != 6
-        || !labels[4].eq_ignore_ascii_case("in-addr")
-        || !labels[5].eq_ignore_ascii_case("arpa")
+    let mut parts = name.trim_end_matches('.').split('.');
+    let d: u8 = parts.next()?.parse().ok()?;
+    let c: u8 = parts.next()?.parse().ok()?;
+    let b: u8 = parts.next()?.parse().ok()?;
+    let a: u8 = parts.next()?.parse().ok()?;
+    if !parts.next()?.eq_ignore_ascii_case("in-addr")
+        || !parts.next()?.eq_ignore_ascii_case("arpa")
+        || parts.next().is_some()
     {
         return None;
     }
-    Some(Ipv4Addr::new(
-        labels[3].parse().ok()?,
-        labels[2].parse().ok()?,
-        labels[1].parse().ok()?,
-        labels[0].parse().ok()?,
-    ))
+    Some(Ipv4Addr::new(a, b, c, d))
 }
 
 #[cfg(test)]
@@ -590,7 +624,7 @@ mod tests {
         }
         let actual: Vec<_> = pool
             .ordered_leases()
-            .map(|l| (l.domain.clone(), l.ip))
+            .map(|l| (l.domain.to_string(), l.ip))
             .collect();
         assert_eq!(actual, reference.into_iter().collect::<Vec<_>>());
         assert_eq!(pool.leases.len(), CAPACITY);
@@ -675,7 +709,7 @@ mod tests {
         first.save_if_due(true);
         let mut second = FakeIpPool::new(range);
         second.set_path(Some(&dir));
-        let ordered: Vec<_> = second.ordered_leases().map(|l| l.domain.as_str()).collect();
+        let ordered: Vec<_> = second.ordered_leases().map(|l| l.domain.as_ref()).collect();
         assert_eq!(ordered, ["other.example", "persist.example"]);
         assert_eq!(second.peek_ip("other.example"), Some(other));
         assert_eq!(second.lookup_domain(&ip), Some("persist.example".into()));

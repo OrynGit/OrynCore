@@ -13,10 +13,11 @@
 //! 回复是对端第一条记录的首字节：0 隧道（其后即数据）、2 错误（错误码 + 消息）。
 //! 半关闭写一个零长记录；`reuse` 时双方都收到零长记录后，这条 TCP 回到连接池给下一个请求用。
 mod udp_shared;
-mod v4;
+pub(crate) mod v4;
 mod v5;
-mod v6;
+pub(crate) mod v6;
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
@@ -25,14 +26,19 @@ use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use oryn_config::{SnellMode, SnellObfs, SnellSpec, SnellVersion, TargetAddr};
 use oryn_udp::DatagramFactory;
+use rand::{rngs::SmallRng, RngCore, SeedableRng};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 
-use crate::{BoxStream, Dialer, Outbound, PacketConn, Resolver};
+use crate::{with_timeout, BoxStream, Dialer, Outbound, PacketConn, Resolver};
+
+thread_local! {
+    static SNELL_RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+}
 
 pub(super) const HEADER_VERSION: u8 = 0x04;
 pub(super) const HEADER_PLAIN: usize = 7;
@@ -65,8 +71,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_CHUNK: usize = 32 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
 
-pub(super) enum Frame {
-    Data(Vec<u8>),
+pub(crate) enum Frame {
+    Data(Bytes),
     Eof,
 }
 
@@ -96,34 +102,70 @@ impl Aead {
         }
     }
 
-    pub(super) fn seal(&mut self, plain: &[u8], aad: &[u8]) -> Vec<u8> {
-        let mut data = plain.to_vec();
+    /// 原地加密 `buf[..len - TAG]` 并将 16 字节认证标签写入末尾 `buf[len - TAG..]`。
+    pub(super) fn seal_in_place(&mut self, buf: &mut [u8], aad: &[u8]) {
+        let split = buf.len() - TAG;
+        let (body, tag_slot) = buf.split_at_mut(split);
         let tag = self
             .key
             .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(self.nonce),
                 Aad::from(aad),
-                &mut data,
+                body,
             )
             .expect("AES-GCM seal");
-        data.extend_from_slice(tag.as_ref());
+        tag_slot.copy_from_slice(tag.as_ref());
         self.advance();
-        data
     }
 
-    pub(super) fn open(&mut self, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, ()> {
-        let mut data = sealed.to_vec();
-        let len = self
+    /// 直接把明文加密并连同标签追加进 `out`，避免中间 `Vec` 分配与二次拷贝。
+    pub(super) fn seal_into(&mut self, plain: &[u8], aad: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(plain);
+        out.resize(start + plain.len() + TAG, 0);
+        self.seal_in_place(&mut out[start..], aad);
+    }
+
+    /// 栈上解密 7 字节记录首部（+ 16 字节标签），零堆分配。
+    pub(super) fn open_header(
+        &mut self,
+        sealed: &[u8],
+        aad: &[u8],
+    ) -> Result<[u8; HEADER_PLAIN], ()> {
+        if sealed.len() != HEADER_CIPHER {
+            return Err(());
+        }
+        let mut buf = [0u8; HEADER_CIPHER];
+        buf.copy_from_slice(sealed);
+        let plain = self
             .key
             .open_in_place(
                 Nonce::assume_unique_for_key(self.nonce),
                 Aad::from(aad),
-                &mut data,
+                &mut buf,
             )
+            .map_err(|_| ())?;
+        let out: [u8; HEADER_PLAIN] = plain.try_into().map_err(|_| ())?;
+        self.advance();
+        Ok(out)
+    }
+
+    /// 原地解密 `buf`，返回明文长度（不含标签）。
+    pub(super) fn open_in_place(&mut self, buf: &mut [u8], aad: &[u8]) -> Result<usize, ()> {
+        let len = self
+            .key
+            .open_in_place(Nonce::assume_unique_for_key(self.nonce), Aad::from(aad), buf)
             .map_err(|_| ())?
             .len();
-        data.truncate(len);
         self.advance();
+        Ok(len)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open(&mut self, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, ()> {
+        let mut data = sealed.to_vec();
+        let len = self.open_in_place(&mut data, aad)?;
+        data.truncate(len);
         Ok(data)
     }
 }
@@ -293,10 +335,52 @@ impl Config {
     }
 }
 
-/// 回复记录：返回隧道后的剩余数据。
-fn parse_reply(record: &[u8]) -> io::Result<Vec<u8>> {
+/// 解析目标地址为规范化的 `SocketAddr`，优先 IPv4。
+pub(super) async fn resolve_prefer_v4(
+    resolver: &dyn Resolver,
+    target: &TargetAddr,
+) -> io::Result<std::net::SocketAddr> {
+    match target {
+        TargetAddr::Ip(addr) => Ok(std::net::SocketAddr::new(
+            addr.ip().to_canonical(),
+            addr.port(),
+        )),
+        TargetAddr::Domain(host, port) => {
+            let ips = resolver.resolve(host).await?;
+            let ip = ips
+                .iter()
+                .find(|ip| ip.is_ipv4())
+                .or_else(|| ips.first())
+                .copied()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AddrNotAvailable, "snell: resolved empty")
+                })?;
+            Ok(std::net::SocketAddr::new(ip.to_canonical(), *port))
+        }
+    }
+}
+
+fn poll_read_into(
+    io: Pin<&mut BoxStream>,
+    cx: &mut Context<'_>,
+    buf: &mut BytesMut,
+    chunk: usize,
+) -> Poll<io::Result<usize>> {
+    buf.reserve(chunk);
+    let spare = buf.spare_capacity_mut();
+    let cap = spare.len().min(chunk);
+    let mut rb = ReadBuf::uninit(&mut spare[..cap]);
+    ready!(io.poll_read(cx, &mut rb))?;
+    let n = rb.filled().len();
+    // SAFETY: AsyncRead::poll_read 保证前 n 字节已初始化。
+    unsafe { buf.advance_mut(n) };
+    Poll::Ready(Ok(n))
+}
+
+/// 回复记录：返回隧道后的剩余数据（零拷贝切片）。
+fn parse_reply(record: Bytes) -> io::Result<Bytes> {
     match record.first() {
-        Some(&REPLY_TUNNEL) => Ok(record[1..].to_vec()),
+        Some(&REPLY_TUNNEL) => Ok(record.slice(1..)),
         Some(&REPLY_ERROR) => {
             let code = record.get(1).copied().unwrap_or(0);
             let len = record.get(2).copied().unwrap_or(0) as usize;
@@ -331,12 +415,8 @@ struct Session {
 /// 第 `attempt`（从 1 起）次重试前的等待：`RETRY_BACKOFF × 2^(attempt-1)` 加最多 50% 的随机抖动。
 fn retry_delay(attempt: u8) -> Duration {
     let base = RETRY_BACKOFF * (1u32 << (attempt.saturating_sub(1).min(6)));
-    let mut random = [0u8; 2];
-    let jitter = if SystemRandom::new().fill(&mut random).is_ok() {
-        base.mul_f64(0.5 * f64::from(u16::from_be_bytes(random)) / f64::from(u16::MAX))
-    } else {
-        Duration::ZERO
-    };
+    let r = SNELL_RNG.with(|rng| rng.borrow_mut().next_u32()) as u16;
+    let jitter = base.mul_f64(0.5 * f64::from(r) / f64::from(u16::MAX));
     base + jitter
 }
 
@@ -485,61 +565,51 @@ impl SnellOutbound {
 
     /// UDP 目标的 IP 地址：域名用完整 DNS 流程解析，优先 IPv4；解析失败返回 None。
     async fn udp_target_addr(&self, target: &TargetAddr) -> Option<std::net::SocketAddr> {
-        match target {
-            TargetAddr::Ip(addr) => Some(std::net::SocketAddr::new(
-                addr.ip().to_canonical(),
-                addr.port(),
-            )),
-            TargetAddr::Domain(host, port) => {
-                let ips = self.resolver.resolve(host).await.ok()?;
-                let ip = ips
-                    .iter()
-                    .find(|ip| ip.is_ipv4())
-                    .or_else(|| ips.first())
-                    .copied()?;
-                Some(std::net::SocketAddr::new(ip.to_canonical(), *port))
-            }
-        }
+        resolve_prefer_v4(self.resolver.as_ref(), target).await.ok()
     }
 
     /// 新建一条 Snell UDP 连接：发 UDP 请求并读到回复。返回会话、写端状态和回复之后已读到的记录。
-    async fn open_udp(&self) -> io::Result<(Session, Tx, VecDeque<Vec<u8>>)> {
-        let mut session = self.dial().await?;
-        let mut tx = self.cfg.new_tx()?;
-        let mut out = Vec::new();
-        tx.stream(&self.cfg.request(COMMAND_UDP, None)?, &mut out)?;
-        session.io.write_all(&out).await?;
-        session.io.flush().await?;
-        let mut queue = VecDeque::new();
-        loop {
-            match session.rx.parse(self.cfg.psk(), &mut session.inbuf)? {
-                Some(Frame::Data(record)) => {
-                    let rest = parse_reply(&record)?;
-                    if !rest.is_empty() {
-                        queue.push_back(rest);
+    async fn open_udp(&self) -> io::Result<(Session, Tx, VecDeque<Bytes>)> {
+        with_timeout(
+            async {
+                let mut session = self.dial().await?;
+                let mut tx = self.cfg.new_tx()?;
+                let mut out = Vec::new();
+                tx.stream(&self.cfg.request(COMMAND_UDP, None)?, &mut out)?;
+                session.io.write_all(&out).await?;
+                session.io.flush().await?;
+                let mut queue = VecDeque::new();
+                loop {
+                    match session.rx.parse(self.cfg.psk(), &mut session.inbuf)? {
+                        Some(Frame::Data(record)) => {
+                            let rest = parse_reply(record)?;
+                            if !rest.is_empty() {
+                                queue.push_back(rest);
+                            }
+                            break;
+                        }
+                        Some(Frame::Eof) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "snell: no udp reply",
+                            ))
+                        }
+                        None => {
+                            session.inbuf.reserve(READ_CHUNK);
+                            if session.io.read_buf(&mut session.inbuf).await? == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "snell: no udp reply",
+                                ));
+                            }
+                        }
                     }
-                    break;
                 }
-                Some(Frame::Eof) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "snell: no udp reply",
-                    ))
-                }
-                None => {
-                    let mut tmp = vec![0u8; READ_CHUNK];
-                    let n = session.io.read(&mut tmp).await?;
-                    if n == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "snell: no udp reply",
-                        ));
-                    }
-                    session.inbuf.extend_from_slice(&tmp[..n]);
-                }
-            }
-        }
-        Ok((session, tx, queue))
+                Ok((session, tx, queue))
+            },
+            "snell udp handshake",
+        )
+        .await
     }
 
     /// 把会话挂到共用 UDP 连接上；池满或地址冲突时返回 None，由调用方回退独占连接。
@@ -602,46 +672,52 @@ impl SnellOutbound {
 }
 
 async fn dial_session(cfg: Arc<Config>, dialer: Arc<dyn Dialer>) -> io::Result<Session> {
-    let started = Instant::now();
-    let stream = dialer.dial_tcp(&cfg.spec.server).await?;
-    log::debug!(
-        "snell: TCP to node established in {} ms",
-        started.elapsed().as_millis()
-    );
-    let io: BoxStream = match &cfg.spec.obfs {
-        None => stream,
-        Some(SnellObfs::Simple(obfs)) if obfs.tls => {
-            let host = if obfs.host.is_empty() {
-                "cloudfront.net"
-            } else {
-                obfs.host.as_str()
+    with_timeout(
+        async {
+            let started = Instant::now();
+            let stream = dialer.dial_tcp(&cfg.spec.server).await?;
+            log::debug!(
+                "snell: TCP to node established in {} ms",
+                started.elapsed().as_millis()
+            );
+            let io: BoxStream = match &cfg.spec.obfs {
+                None => stream,
+                Some(SnellObfs::Simple(obfs)) if obfs.tls => {
+                    let host = if obfs.host.is_empty() {
+                        "cloudfront.net"
+                    } else {
+                        obfs.host.as_str()
+                    };
+                    Box::new(oryn_transport::TlsObfs::new(stream, host))
+                }
+                Some(SnellObfs::Simple(obfs)) => {
+                    let host = if obfs.host.is_empty() {
+                        "bing.com"
+                    } else {
+                        obfs.host.as_str()
+                    };
+                    Box::new(oryn_transport::HttpObfs::new(
+                        stream,
+                        host,
+                        cfg.spec.server.port(),
+                    ))
+                }
+                Some(SnellObfs::ShadowTls(spec)) => match spec.version {
+                    1 => Box::new(oryn_tls::shadowtls::connect_v1(stream, spec).await?),
+                    2 => Box::new(oryn_tls::shadowtls::connect_v2(stream, spec).await?),
+                    _ => Box::new(oryn_tls::shadowtls::connect(stream, spec).await?),
+                },
             };
-            Box::new(oryn_transport::TlsObfs::new(stream, host))
-        }
-        Some(SnellObfs::Simple(obfs)) => {
-            let host = if obfs.host.is_empty() {
-                "bing.com"
-            } else {
-                obfs.host.as_str()
-            };
-            Box::new(oryn_transport::HttpObfs::new(
-                stream,
-                host,
-                cfg.spec.server.port(),
-            ))
-        }
-        Some(SnellObfs::ShadowTls(spec)) => match spec.version {
-            1 => Box::new(oryn_tls::shadowtls::connect_v1(stream, spec).await?),
-            2 => Box::new(oryn_tls::shadowtls::connect_v2(stream, spec).await?),
-            _ => Box::new(oryn_tls::shadowtls::connect(stream, spec).await?),
+            Ok(Session {
+                io,
+                tx: None,
+                rx: cfg.new_rx(),
+                inbuf: BytesMut::new(),
+            })
         },
-    };
-    Ok(Session {
-        io,
-        tx: None,
-        rx: cfg.new_rx(),
-        inbuf: BytesMut::new(),
-    })
+        "snell dial",
+    )
+    .await
 }
 
 impl SnellOutbound {
@@ -715,8 +791,7 @@ impl Outbound for SnellOutbound {
             read_eof: false,
             zero_sent: false,
             broken: false,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain: Bytes::new(),
             out: Vec::new(),
             out_pos: 0,
         }))
@@ -729,7 +804,8 @@ impl Outbound for SnellOutbound {
             ));
         }
         // v5 专属：延迟按首包分流——QUIC Initial 走 UDP-over-UDP QUIC Proxy Mode，普通 UDP 走 UDP-over-TCP。
-        if self.cfg.spec.version == SnellVersion::V5 {
+        // 启用 obfs / shadow-tls 时端口由混淆前端监听而非原始 Snell UDP，不可绕过混淆直发 UDP。
+        if self.cfg.spec.version == SnellVersion::V5 && self.cfg.spec.obfs.is_none() {
             if let Some(outbound) = self.self_ref.upgrade() {
                 return Ok(Box::new(v5::V5Packet::new(outbound, target.clone())));
             }
@@ -789,8 +865,7 @@ struct SnellStream {
     read_eof: bool,
     zero_sent: bool,
     broken: bool,
-    plain: Vec<u8>,
-    plain_pos: usize,
+    plain: Bytes,
     /// 已加密、尚未写完的字节；同时只有一批，保证缓冲有上限。
     out: Vec<u8>,
     out_pos: usize,
@@ -942,16 +1017,22 @@ impl AsyncRead for SnellStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        if this.broken && !this.read_eof {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell stream failed",
+            )));
+        }
         ready!(this.poll_redial(cx))?;
         this.send_request()?;
         if let Poll::Ready(Err(err)) = this.poll_out(cx) {
             return Poll::Ready(Err(err));
         }
         loop {
-            if this.plain_pos < this.plain.len() {
-                let n = buf.remaining().min(this.plain.len() - this.plain_pos);
-                buf.put_slice(&this.plain[this.plain_pos..this.plain_pos + n]);
-                this.plain_pos += n;
+            if !this.plain.is_empty() {
+                let n = buf.remaining().min(this.plain.len());
+                buf.put_slice(&this.plain[..n]);
+                this.plain.advance(n);
                 return Poll::Ready(Ok(()));
             }
             if this.read_eof {
@@ -971,7 +1052,7 @@ impl AsyncRead for SnellStream {
                     } else {
                         this.reply_read = true;
                         this.replay = None;
-                        match parse_reply(&record) {
+                        match parse_reply(record) {
                             Ok(rest) => rest,
                             Err(err) => {
                                 this.broken = true;
@@ -980,7 +1061,6 @@ impl AsyncRead for SnellStream {
                         }
                     };
                     this.plain = data;
-                    this.plain_pos = 0;
                 }
                 Ok(Some(Frame::Eof)) => {
                     if !this.reply_read {
@@ -993,21 +1073,21 @@ impl AsyncRead for SnellStream {
                     this.read_eof = true;
                 }
                 Ok(None) => {
-                    let mut tmp = [0u8; READ_CHUNK];
-                    let mut rb = ReadBuf::new(&mut tmp);
-                    let failure = match ready!(Pin::new(&mut session.io).poll_read(cx, &mut rb)) {
+                    let failure = match ready!(poll_read_into(
+                        Pin::new(&mut session.io),
+                        cx,
+                        &mut session.inbuf,
+                        READ_CHUNK,
+                    )) {
                         Err(err) => Some(err),
                         // 没有零长记录就断开：连接不能复用；还没收到回复则是错误
-                        Ok(()) if rb.filled().is_empty() && !this.reply_read => Some(no_reply()),
-                        Ok(()) if rb.filled().is_empty() => {
+                        Ok(0) if !this.reply_read => Some(no_reply()),
+                        Ok(0) => {
                             this.broken = true;
                             this.read_eof = true;
                             return Poll::Ready(Ok(()));
                         }
-                        Ok(()) => {
-                            session.inbuf.extend_from_slice(rb.filled());
-                            None
-                        }
+                        Ok(_) => None,
                     };
                     if let Some(err) = failure {
                         ready!(this.poll_recover(cx, err))?;
@@ -1028,6 +1108,12 @@ impl AsyncWrite for SnellStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
+        if this.broken {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell stream failed",
+            )));
+        }
         ready!(this.poll_out(cx))?;
         if this.zero_sent {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -1116,12 +1202,10 @@ impl Drop for SnellStream {
                                 }
                             }
                             None => {
-                                let mut tmp = vec![0u8; READ_CHUNK];
-                                let n = session.io.read(&mut tmp).await?;
-                                if n == 0 {
+                                session.inbuf.reserve(READ_CHUNK);
+                                if session.io.read_buf(&mut session.inbuf).await? == 0 {
                                     return Err(io::ErrorKind::UnexpectedEof.into());
                                 }
-                                session.inbuf.extend_from_slice(&tmp[..n]);
                             }
                         }
                     }
@@ -1145,7 +1229,7 @@ struct PacketReader {
     io: ReadHalf<BoxStream>,
     rx: Rx,
     inbuf: BytesMut,
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<Bytes>,
 }
 
 struct SnellPacket {
@@ -1289,7 +1373,8 @@ fn decode_udp_response(record: &[u8], v4: bool) -> io::Result<Option<(TargetAddr
 #[async_trait]
 impl PacketConn for SnellPacket {
     async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> io::Result<()> {
-        let mut packet = vec![UDP_FORWARD];
+        let mut packet = Vec::with_capacity(buf.len() + 24);
+        packet.push(UDP_FORWARD);
         encode_udp_target(target, &mut packet)?;
         packet.extend_from_slice(buf);
         let mut guard = self.write.lock().await;
@@ -1317,16 +1402,14 @@ impl PacketConn for SnellPacket {
                     ))
                 }
                 None => {
-                    // 取消安全：读到的字节先进 inbuf，再解析
-                    let mut tmp = vec![0u8; READ_CHUNK];
-                    let n = reader.io.read(&mut tmp).await?;
-                    if n == 0 {
+                    // 取消安全：读到的字节直接进 inbuf，再解析
+                    reader.inbuf.reserve(READ_CHUNK);
+                    if reader.io.read_buf(&mut reader.inbuf).await? == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "snell udp closed",
                         ));
                     }
-                    reader.inbuf.extend_from_slice(&tmp[..n]);
                 }
             }
         }
@@ -1391,8 +1474,8 @@ mod tests {
 
     #[test]
     fn reply_parsing() {
-        assert_eq!(parse_reply(&[0, 1, 2]).unwrap(), vec![1, 2]);
-        let err = parse_reply(&[2, 7, 3, b'b', b'a', b'd']).unwrap_err();
+        assert_eq!(parse_reply(Bytes::from_static(&[0, 1, 2])).unwrap().as_ref(), &[1, 2]);
+        let err = parse_reply(Bytes::from_static(&[2, 7, 3, b'b', b'a', b'd'])).unwrap_err();
         assert!(err.to_string().contains("server error 7: bad"));
     }
 
@@ -1506,7 +1589,7 @@ mod tests {
                 let mut records = Vec::new();
                 while records.len() < 2 {
                     match rx.parse(cfg.psk(), &mut input).unwrap() {
-                        Some(Frame::Data(data)) => records.push(data),
+                        Some(Frame::Data(data)) => records.push(data.to_vec()),
                         Some(Frame::Eof) => panic!("unexpected eof"),
                         None => {
                             let mut buf = [0u8; 4096];
@@ -1603,7 +1686,7 @@ mod tests {
             let (client, server) = tokio::io::duplex(64 * 1024);
             let dropped = self
                 .drop_first
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                     |n| n.checked_sub(1),
@@ -1641,8 +1724,7 @@ mod tests {
             read_eof: false,
             zero_sent: false,
             broken: false,
-            plain: Vec::new(),
-            plain_pos: 0,
+            plain: Bytes::new(),
             out: Vec::new(),
             out_pos: 0,
         }

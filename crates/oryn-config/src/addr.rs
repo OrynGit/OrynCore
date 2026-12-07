@@ -40,3 +40,55 @@ impl fmt::Display for TargetAddr {
         }
     }
 }
+
+/// 拆分 `host:port` / `[ipv6]:port`；缺省端口时使用 `default_port`。
+/// 端口必须非 0，裸 IPv6（多个 `:` 且无括号）不会误拆最后一个 `:`。
+pub(crate) fn split_host_port(s: &str, default_port: Option<u16>) -> Option<(&str, u16)> {
+    let s = s.trim();
+    if let Some(inner) = s.strip_prefix('[') {
+        let (h, tail) = inner.split_once(']')?;
+        if h.is_empty() {
+            return None;
+        }
+        if let Some(p) = tail.strip_prefix(':') {
+            let port = p.parse::<u16>().ok().filter(|&p| p != 0)?;
+            Some((h, port))
+        } else if tail.is_empty() {
+            default_port.map(|p| (h, p))
+        } else {
+            None
+        }
+    } else if let Some((h, p)) = s.rsplit_once(':') {
+        if !h.contains(':') {
+            if h.is_empty() {
+                return None;
+            }
+            let port = p.parse::<u16>().ok().filter(|&p| p != 0)?;
+            Some((h, port))
+        } else {
+            default_port.map(|p| (s, p))
+        }
+    } else if s.is_empty() {
+        None
+    } else {
+        default_port.map(|p| (s, p))
+    }
+}
+
+/// 拆分带可选端口的主机列表项（允许 `:0` 表示任意端口）；无显式端口或裸 IPv6 返回 `None`。
+pub(crate) fn split_host_port_allow_zero(s: &str) -> Option<(&str, u16)> {
+    if let Some(inner) = s.strip_prefix('[') {
+        let (h, tail) = inner.split_once(']')?;
+        if h.is_empty() {
+            return None;
+        }
+        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+        Some((h, port))
+    } else {
+        let (h, raw) = s.rsplit_once(':')?;
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        Some((h, raw.parse::<u16>().ok()?))
+    }
+}

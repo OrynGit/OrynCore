@@ -9,6 +9,7 @@
 //! 流程：每个地址族各开一个 UDP 套接字 → 向 STUN 服务器查询公网地址 → 带着地址与打洞元数据（nonce、混淆密钥）
 //! 向会合服务器 `POST /v1/{realm}/connect` → 用返回的服务端地址与元数据在各套接字上并发打洞，先成功的胜出 →
 //! QUIC 跑在胜出的套接字上。未移植端口映射（UPnP / NAT-PMP），mihomo 也没有对应配置。
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -20,6 +21,8 @@ use bytes::Bytes;
 use oryn_config::{RealmSpec, TargetAddr, REALM_MAX_ADDRESSES};
 use oryn_quic::Rendezvous;
 use oryn_udp::{DatagramFactory, Datagrams};
+use rand::rngs::SmallRng;
+use rand::{RngCore, SeedableRng};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::time::Instant;
 
@@ -105,41 +108,44 @@ impl Realm {
         metadata: &PunchMetadata,
     ) -> io::Result<(Vec<SocketAddr>, PunchMetadata)> {
         let spec = &self.spec;
-        let tcp = self
-            .dialer
-            .dial_tcp(&TargetAddr::from_host(&spec.host, spec.port))
-            .await?;
-        let io: BoxStream = if spec.tls {
-            let name = spec.sni.as_deref().unwrap_or(&spec.host);
-            Box::new(
-                oryn_tls::connect_pinned(
-                    tcp,
-                    name,
-                    &[b"h2"],
-                    spec.skip_cert_verify,
-                    spec.fingerprint,
+        let work = async {
+            let tcp = self
+                .dialer
+                .dial_tcp(&TargetAddr::from_host(&spec.host, spec.port))
+                .await?;
+            let io: BoxStream = if spec.tls {
+                let name = spec.sni.as_deref().unwrap_or(&spec.host);
+                Box::new(
+                    oryn_tls::connect_pinned(
+                        tcp,
+                        name,
+                        &[b"h2"],
+                        spec.skip_cert_verify,
+                        spec.fingerprint,
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            tcp
-        };
-        let (client, connection) = h2::client::handshake(io).await.map_err(io::Error::other)?;
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let result = async {
+            } else {
+                tcp
+            };
+            let (client, connection) = h2::client::handshake(io).await.map_err(io::Error::other)?;
+            let driver = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _driver_guard = AbortOnDrop(driver);
             let body = serde_json::json!({
                 "addresses": addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
                 "nonce": hex(&metadata.nonce),
                 "obfs": hex(&metadata.obfs),
             })
             .to_string();
-            let authority = if spec.host.contains(':') {
-                format!("[{}]:{}", spec.host, spec.port)
-            } else {
-                format!("{}:{}", spec.host, spec.port)
-            };
+            let authority = TargetAddr::from_host(&spec.host, spec.port);
             let uri = format!(
                 "{}://{}{}/v1/{}/connect",
                 if spec.tls { "https" } else { "http" },
@@ -166,10 +172,7 @@ impl Realm {
                 let chunk = chunk.map_err(io::Error::other)?;
                 let _ = recv.flow_control().release_capacity(chunk.len());
                 if data.len() + chunk.len() > MAX_RESPONSE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "realm response too large",
-                    ));
+                    return Err(crate::invalid("realm response too large"));
                 }
                 data.extend_from_slice(&chunk);
             }
@@ -190,17 +193,14 @@ impl Realm {
             }
             parse_connect_response(&json)
         };
-        let result = tokio::time::timeout(CONTROL_TIMEOUT, result)
+        tokio::time::timeout(CONTROL_TIMEOUT, work)
             .await
             .unwrap_or_else(|_| {
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "realm connect timed out",
                 ))
-            });
-        drop(client);
-        driver.abort();
-        result
+            })
     }
 }
 
@@ -299,7 +299,13 @@ impl Rendezvous for Realm {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
 }
 
 fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -379,9 +385,12 @@ fn binding_request() -> io::Result<([u8; STUN_HEADER], [u8; 12])> {
     Ok((raw, id))
 }
 
-/// 解析 STUN 响应，返回事务 ID 与 XOR-MAPPED-ADDRESS。
+/// 解析 STUN Binding Success 响应，返回事务 ID 与 XOR-MAPPED-ADDRESS。
 fn parse_binding_response(data: &[u8]) -> Option<([u8; 12], Option<SocketAddr>)> {
-    if data.len() < STUN_HEADER || data[4..8] != STUN_COOKIE.to_be_bytes() {
+    if data.len() < STUN_HEADER
+        || data[0..2] != [0x01, 0x01]
+        || data[4..8] != STUN_COOKIE.to_be_bytes()
+    {
         return None;
     }
     let len = u16::from_be_bytes([data[2], data[3]]) as usize;
@@ -452,10 +461,11 @@ async fn discover(udp: &dyn Datagrams, servers: &[SocketAddr]) -> io::Result<Vec
             else {
                 break;
             };
-            // 单次接收错误（如某个 STUN 服务器回 ICMP 不可达）不放弃整个地址族：进入下一轮重发，
-            // 轮数有限，持续出错时最终按「没有响应」失败
-            let Ok((n, _)) = received else {
-                break;
+            // 单次瞬时接收错误（如某个 STUN 服务器回 ICMP 不可达）继续接收其余服务器响应
+            let (n, _) = match received {
+                Ok(v) => v,
+                Err(e) if crate::is_transient_udp_send_error(&e) => continue,
+                Err(_) => break,
             };
             let Some((id, addr)) = parse_binding_response(&buf[..n]) else {
                 continue;
@@ -494,22 +504,22 @@ fn xor_obfuscate(key: &[u8; 32], salt: &[u8], body: &mut [u8]) {
     }
 }
 
-fn encode_punch(kind: u8, metadata: &PunchMetadata) -> io::Result<Vec<u8>> {
-    let mut random = vec![0u8; SALT + 2 + MAX_PADDING];
-    SystemRandom::new()
-        .fill(&mut random)
-        .map_err(|_| io::Error::other("system random source failed"))?;
-    let padding =
-        (usize::from(random[SALT]) << 8 | usize::from(random[SALT + 1])) % (MAX_PADDING + 1);
+fn encode_punch(kind: u8, metadata: &PunchMetadata) -> Vec<u8> {
+    thread_local! {
+        static RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+    }
+    let mut head = [0u8; SALT + 2];
+    RNG.with(|rng| rng.borrow_mut().fill_bytes(&mut head));
+    let padding = (usize::from(head[SALT]) << 8 | usize::from(head[SALT + 1])) % (MAX_PADDING + 1);
     let mut packet = vec![0u8; SALT + MIN_BODY + padding];
-    packet[..SALT].copy_from_slice(&random[..SALT]);
+    packet[..SALT].copy_from_slice(&head[..SALT]);
     let (salt, body) = packet.split_at_mut(SALT);
     body[..MAGIC.len()].copy_from_slice(&MAGIC);
     body[MAGIC.len()] = kind;
     body[MAGIC.len() + 1..MIN_BODY].copy_from_slice(&metadata.nonce);
-    body[MIN_BODY..].copy_from_slice(&random[SALT + 2..SALT + 2 + padding]);
+    RNG.with(|rng| rng.borrow_mut().fill_bytes(&mut body[MIN_BODY..]));
     xor_obfuscate(&metadata.obfs, salt, body);
-    Ok(packet)
+    packet
 }
 
 fn decode_punch(data: &[u8], metadata: &PunchMetadata) -> Option<u8> {
@@ -596,7 +606,7 @@ async fn punch(
         }
         if now >= next_send {
             for target in &targets {
-                let _ = udp.try_send_to(&encode_punch(PUNCH_HELLO, metadata)?, *target);
+                let _ = udp.try_send_to(&encode_punch(PUNCH_HELLO, metadata), *target);
             }
             next_send = now + PUNCH_INTERVAL;
         }
@@ -605,11 +615,15 @@ async fn punch(
         else {
             continue;
         };
-        let (n, from) = received?;
+        let (n, from) = match received {
+            Ok(v) => v,
+            Err(e) if crate::is_transient_udp_send_error(&e) => continue,
+            Err(e) => return Err(e),
+        };
         let from = SocketAddr::new(canonical(from.ip()), from.port());
         if let Some(kind) = decode_punch(&buf[..n], metadata) {
             if kind == PUNCH_HELLO {
-                let _ = udp.try_send_to(&encode_punch(PUNCH_ACK, metadata)?, from);
+                let _ = udp.try_send_to(&encode_punch(PUNCH_ACK, metadata), from);
             }
             return Ok(from);
         }
@@ -624,7 +638,7 @@ mod tests {
     fn punch_packet_roundtrip() {
         let metadata = random_metadata().unwrap();
         for kind in [PUNCH_HELLO, PUNCH_ACK] {
-            let packet = encode_punch(kind, &metadata).unwrap();
+            let packet = encode_punch(kind, &metadata);
             assert!(
                 packet.len() >= SALT + MIN_BODY && packet.len() <= SALT + MIN_BODY + MAX_PADDING
             );

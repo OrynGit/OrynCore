@@ -12,6 +12,7 @@ use oryn_config::TargetAddr;
 use oryn_http_inspect::{Message, Plan};
 use oryn_outbound::Outbound;
 use std::{
+    cell::{Cell, RefCell},
     collections::VecDeque,
     convert::Infallible,
     future::Future,
@@ -61,6 +62,13 @@ pub struct Inspector {
     pub bodies: Arc<Semaphore>,
     pub max_body: usize,
 }
+#[derive(Clone, Default)]
+struct UpgradeState {
+    upgraded: Rc<Cell<bool>>,
+    done: Rc<RefCell<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    task: Rc<RefCell<Option<Driver>>>,
+}
+
 impl Inspector {
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + 'static>(
         self,
@@ -69,12 +77,15 @@ impl Inspector {
     ) -> io::Result<()> {
         let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let served_for_service = Arc::clone(&served);
+        let upgrade = UpgradeState::default();
+        let upgrade_for_service = upgrade.clone();
         let service = service_fn(move |req| {
             served_for_service.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let this = self.clone();
+            let upgrade = upgrade_for_service.clone();
             async move {
                 let response =
-                    match tokio::time::timeout(Duration::from_secs(120), this.exchange(req)).await {
+                    match tokio::time::timeout(Duration::from_secs(120), this.exchange(req, upgrade)).await {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionAborted => {
                             return Err(e)
@@ -148,7 +159,22 @@ impl Inspector {
             tokio::pin!(up, serving);
             tokio::select! {
                 biased;
-                res = &mut serving => res,
+                res = &mut serving => {
+                    res?;
+                    if upgrade.upgraded.get() {
+                        // HTTP/1.1 Upgrade 成功后 http_io 已移交 upgrade 任务；继续泵客户端上行字节直到对端或客户端结束。
+                        let done = upgrade.done.borrow_mut().take();
+                        match done {
+                            Some(rx) => tokio::select! {
+                                r = &mut up => r.map(|_| ()),
+                                _ = rx => Ok(()),
+                            },
+                            None => up.await.map(|_| ()),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
                 up_res = &mut up => match up_res {
                     Ok(_) => serving.await,
                     Err(e) => Err(e),
@@ -169,7 +195,11 @@ impl Inspector {
             }
         }
     }
-    async fn exchange(&self, mut req: Request<Incoming>) -> io::Result<Response<BoxBody>> {
+    async fn exchange(
+        &self,
+        mut req: Request<Incoming>,
+        upgrade: UpgradeState,
+    ) -> io::Result<Response<BoxBody>> {
         // 满额时排队等其他事务结束（有界等待），而不是立刻失败
         let _transaction = match self.transactions.clone() {
             Some(semaphore) => Some(
@@ -181,10 +211,10 @@ impl Inspector {
             ),
             None => None,
         };
-        let upgrading = req.headers().contains_key("upgrade");
-        let downstream_upgrade = hyper::upgrade::on(&mut req);
+        let downstream_h2 = req.version() == Version::HTTP_2;
+        let upgrading = !downstream_h2 && req.headers().contains_key("upgrade");
+        let downstream_upgrade = upgrading.then(|| hyper::upgrade::on(&mut req));
         let (parts, body) = req.into_parts();
-        let downstream_h2 = parts.version == Version::HTTP_2;
         // 解密后的源站连接里不应出现 CONNECT。h2 扩展 CONNECT（RFC 8441）只在服务端通告
         // SETTINGS_ENABLE_CONNECT_PROTOCOL 后才会使用；这里不通告，浏览器的 WebSocket 会另开
         // HTTP/1.1 连接走 Upgrade（已支持双向桥接）。
@@ -337,8 +367,9 @@ impl Inspector {
                 }
             }
         }
-        // 无 response 正文脚本时无需跨网络等待期保留请求正文与页面配额，发送完毕即由 GuardedBody 释放。
-        let keep_req_body = buffered && self.plan.has_response_body_scripts();
+        // 仅当此请求本身可能命中响应正文脚本时，才跨网络等待期保留请求正文与页面配额。
+        let might_need_resp_body = self.plan.might_need_response_body(&message);
+        let keep_req_body = buffered && might_need_resp_body && self.plan.has_response_body_scripts();
         let (body, _request_body_permit, request_meta) = if buffered {
             if keep_req_body {
                 let body = full_trailers(message.body.clone(), request_trailers);
@@ -437,7 +468,7 @@ impl Inspector {
             strip_hop(outgoing.headers_mut());
         }
         // 响应正文可能命中重写或脚本时，去掉不被本地解压器支持的压缩算法（如 zstd）。
-        if self.plan.might_need_response_body(&request_meta) {
+        if might_need_resp_body {
             sanitize_accept_encoding(outgoing.headers_mut());
         }
         if h2 {
@@ -503,25 +534,32 @@ impl Inspector {
             (tx.send_request(outgoing).await.map_err(err)?, driver)
         };
         if upgrading && response.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-            let upstream_upgrade = hyper::upgrade::on(&mut response);
-            let mut result = Response::builder()
-                .status(101)
-                .body(full(vec![]))
-                .map_err(err)?;
-            *result.headers_mut() = response.headers().clone();
-            tokio::task::spawn_local(async move {
-                let _driver = driver;
-                let _permit = _transaction;
-                let tunnel = async {
-                    let (a, b) =
-                        tokio::try_join!(downstream_upgrade, upstream_upgrade).map_err(err)?;
-                    tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b))
-                        .await
-                        .map(|_| ())
-                };
-                let _ = tokio::time::timeout(Duration::from_secs(3600), tunnel).await;
-            });
-            return Ok(result);
+            if let Some(downstream_upgrade) = downstream_upgrade {
+                let upstream_upgrade = hyper::upgrade::on(&mut response);
+                let mut result = Response::builder()
+                    .status(101)
+                    .body(full(vec![]))
+                    .map_err(err)?;
+                *result.headers_mut() = response.headers().clone();
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                upgrade.upgraded.set(true);
+                *upgrade.done.borrow_mut() = Some(done_rx);
+                let handle = tokio::task::spawn_local(async move {
+                    let _driver = driver;
+                    let _permit = _transaction;
+                    let _done = done_tx;
+                    let tunnel = async {
+                        let (a, b) =
+                            tokio::try_join!(downstream_upgrade, upstream_upgrade).map_err(err)?;
+                        tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b))
+                            .await
+                            .map(|_| ())
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(3600), tunnel).await;
+                });
+                *upgrade.task.borrow_mut() = Some(Driver(handle));
+                return Ok(result);
+            }
         }
         let (parts, body) = response.into_parts();
         let mut msg = Message {
@@ -632,9 +670,10 @@ impl Inspector {
                 http::HeaderValue::from_static("chunked"),
             );
         }
-        // driver 在 response 被消费或取消之前存活，取消请求不会遗留后台连接。
+        // 已缓冲完上游正文时立刻释放上游 driver；未缓冲流式转发时保活至消费或取消。
+        let driver = if buffered { None } else { Some(driver) };
         let body = std::mem::replace(response.body_mut(), full(vec![]));
-        *response.body_mut() = DrivenBody::new(body, Some(driver), _transaction, permit).boxed_unsync();
+        *response.body_mut() = DrivenBody::wrap(body, driver, _transaction, permit);
         Ok(response)
     }
     fn local_response(
@@ -655,22 +694,29 @@ impl Inspector {
                 message.delete_header("Content-Length");
             }
         }
-        let need_pages = u32::try_from(body_budget_pages(message.body.len())).unwrap_or(u32::MAX);
-        let permit = match permit {
-            Some(mut p) => {
-                if p.num_permits() < need_pages as usize {
-                    let extra = need_pages - p.num_permits() as u32;
-                    let Ok(more) = self.bodies.clone().try_acquire_many_owned(extra) else {
-                        return Ok(error_response(503));
-                    };
-                    p.merge(more);
+        let permit = if message.body.is_empty() {
+            drop(permit);
+            None
+        } else {
+            let need_pages = u32::try_from(body_budget_pages(message.body.len())).unwrap_or(u32::MAX);
+            match permit {
+                Some(mut p) => {
+                    if p.num_permits() < need_pages as usize {
+                        let extra = need_pages - p.num_permits() as u32;
+                        let Ok(more) = self.bodies.clone().try_acquire_many_owned(extra) else {
+                            return Ok(error_response(503));
+                        };
+                        p.merge(more);
+                    } else if p.num_permits() > need_pages as usize {
+                        let _ = p.split(p.num_permits() - need_pages as usize);
+                    }
+                    Some(p)
                 }
-                p
+                None => match self.bodies.clone().try_acquire_many_owned(need_pages) {
+                    Ok(p) => Some(p),
+                    Err(_) => return Ok(error_response(503)),
+                },
             }
-            None => match self.bodies.clone().try_acquire_many_owned(need_pages) {
-                Ok(p) => p,
-                Err(_) => return Ok(error_response(503)),
-            },
         };
         let grpc_trailers = if !bodyless
             && downstream_h2
@@ -691,7 +737,7 @@ impl Inspector {
             response_from_message(message, full(vec![]), true, None)?
         };
         let body = std::mem::replace(response.body_mut(), full(vec![]));
-        *response.body_mut() = DrivenBody::new(body, None, transaction, Some(permit)).boxed_unsync();
+        *response.body_mut() = DrivenBody::wrap(body, None, transaction, permit);
         Ok(response)
     }
 }
@@ -1117,13 +1163,13 @@ impl Drop for Driver {
 const BODY_STALL: Duration = Duration::from_secs(60);
 /// 正文转发期间持有的资源；客户端长时间不读取时由看门狗提前释放。
 struct BodyHold {
+    /// 上次把一帧交给客户端的时间。
+    last: std::time::Instant,
     driver: Option<Driver>,
     transaction: Option<OwnedSemaphorePermit>,
     body: Option<OwnedSemaphorePermit>,
 }
 struct BodyWatch {
-    /// 上次把一帧交给客户端的时间。
-    last: std::sync::Mutex<std::time::Instant>,
     /// 正在等待上游数据（返回了 Pending）：这时没有数据可写，不算客户端停读。
     waiting: std::sync::atomic::AtomicBool,
     expired: std::sync::atomic::AtomicBool,
@@ -1132,48 +1178,74 @@ struct BodyWatch {
 struct DrivenBody {
     inner: BoxBody,
     watch: Arc<BodyWatch>,
+    watchdog: Option<JoinHandle<()>>,
 }
 impl DrivenBody {
+    fn wrap(
+        inner: BoxBody,
+        driver: Option<Driver>,
+        transaction: Option<OwnedSemaphorePermit>,
+        body: Option<OwnedSemaphorePermit>,
+    ) -> BoxBody {
+        if driver.is_none() && transaction.is_none() && body.is_none() {
+            return inner;
+        }
+        Self::new(inner, driver, transaction, body).boxed_unsync()
+    }
     fn new(
         inner: BoxBody,
         driver: Option<Driver>,
         transaction: Option<OwnedSemaphorePermit>,
         body: Option<OwnedSemaphorePermit>,
     ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ended = inner.is_end_stream();
         let watch = Arc::new(BodyWatch {
-            last: std::sync::Mutex::new(std::time::Instant::now()),
-            waiting: std::sync::atomic::AtomicBool::new(false),
-            expired: std::sync::atomic::AtomicBool::new(false),
+            waiting: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
             hold: std::sync::Mutex::new(BodyHold {
+                last: std::time::Instant::now(),
                 driver,
                 transaction,
                 body,
             }),
         });
-        let w = Arc::downgrade(&watch);
-        tokio::task::spawn_local(async move {
-            loop {
-                tokio::time::sleep(BODY_STALL / 6).await;
-                let Some(watch) = w.upgrade() else { break };
-                let stalled = !watch.waiting.load(std::sync::atomic::Ordering::Relaxed)
-                    && watch.last.lock().unwrap().elapsed() >= BODY_STALL;
-                if stalled {
-                    watch.expired.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let mut hold = watch.hold.lock().unwrap();
-                    hold.driver = None;
-                    hold.transaction = None;
-                    hold.body = None;
-                    log::debug!("HTTP response body stalled by client; resources released");
-                    break;
+        let watchdog = if ended {
+            None
+        } else {
+            let w = Arc::downgrade(&watch);
+            Some(tokio::task::spawn_local(async move {
+                loop {
+                    tokio::time::sleep(BODY_STALL / 6).await;
+                    let Some(watch) = w.upgrade() else { break };
+                    if !watch.waiting.load(Ordering::Relaxed) {
+                        let mut hold = watch.hold.lock().unwrap_or_else(|e| e.into_inner());
+                        if hold.last.elapsed() >= BODY_STALL {
+                            watch.expired.store(true, Ordering::Relaxed);
+                            hold.driver = None;
+                            hold.transaction = None;
+                            hold.body = None;
+                            drop(hold);
+                            log::debug!("HTTP response body stalled by client; resources released");
+                            break;
+                        }
+                    }
                 }
-            }
-        });
-        Self { inner, watch }
+            }))
+        };
+        Self {
+            inner,
+            watch,
+            watchdog,
+        }
     }
 }
 impl Drop for DrivenBody {
     fn drop(&mut self) {
-        let mut hold = self.watch.hold.lock().unwrap();
+        if let Some(w) = self.watchdog.take() {
+            w.abort();
+        }
+        let mut hold = self.watch.hold.lock().unwrap_or_else(|e| e.into_inner());
         hold.driver = None;
         hold.transaction = None;
         hold.body = None;
@@ -1186,15 +1258,19 @@ impl Body for DrivenBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.watch.expired.load(Relaxed) {
+        use std::sync::atomic::Ordering;
+        if self.watch.expired.load(Ordering::Relaxed) {
             return Poll::Ready(Some(Err(err("response body stalled by client"))));
         }
         let poll = Pin::new(&mut self.inner).poll_frame(cx);
         let pending = poll.is_pending();
-        self.watch.waiting.store(pending, Relaxed);
+        self.watch.waiting.store(pending, Ordering::Relaxed);
         if !pending {
-            *self.watch.last.lock().unwrap() = std::time::Instant::now();
+            self.watch
+                .hold
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last = std::time::Instant::now();
         }
         poll
     }
@@ -1341,7 +1417,7 @@ mod tests {
                     upstream_establish: upstream_establish.clone(),
                     max_body: oryn_http_inspect::MAX_BODY,
                 };
-                let admission = crate::admission::Admission::default();
+                let admission = crate::admission::Admission::from_limits(Some(64), 8, 8, 4);
                 let entries: Vec<_> = (0..8).map(|_| admission.try_tcp().unwrap()).collect();
                 assert!(admission.try_tcp().is_none());
                 let mut clients = Vec::new();
@@ -2755,6 +2831,81 @@ response if ${url} ~= /fixture/ && ${response.header['X-State']} == "new" then s
             let serve_res = serving.await.unwrap();
             assert!(serve_res.is_ok(), "unexpected serve error: {serve_res:?}");
             peer.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http1_websocket_upgrade_relays_bidirectional_frames() {
+        tokio::task::LocalSet::new().run_until(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = tokio::task::spawn_local(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let b = socket.read_u8().await.unwrap();
+                    head.push(b);
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          Connection: Upgrade\r\n\
+                          Upgrade: websocket\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut frame = [0u8; 11];
+                socket.read_exact(&mut frame).await.unwrap();
+                assert_eq!(&frame, b"ping-client");
+                socket.write_all(b"pong-server").await.unwrap();
+            });
+
+            let inspector = Inspector {
+                scripts: Arc::new(crate::scripts::ScriptHost::new(None)),
+                plan: Rc::new(Plan::default()),
+                outbound: Arc::new(Peer(addr)),
+                origin: "http://ws.test:8000".into(),
+                original_target: None,
+                skip_verify: false,
+                transactions: Some(Arc::new(Semaphore::new(8))),
+                upstream_establish: Arc::new(Semaphore::new(8)),
+                bodies: Arc::new(Semaphore::new(body_budget_pages(1024 * 1024))),
+                max_body: oryn_http_inspect::MAX_BODY,
+            };
+            let (mut client, server) = tokio::io::duplex(8192);
+            let serving = tokio::task::spawn_local(inspector.serve(server, false));
+            client
+                .write_all(
+                    b"GET /chat HTTP/1.1\r\n\
+                      Host: ws.test:8000\r\n\
+                      Connection: Upgrade\r\n\
+                      Upgrade: websocket\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await.unwrap());
+                }
+            })
+            .await
+            .expect("101 response timed out");
+            let text = String::from_utf8_lossy(&head);
+            assert!(text.contains("101 Switching Protocols"), "{text}");
+
+            // 升级后客户端到服务端和服务端到客户端均必须持续双向转发，不能在 serving 返回时断流。
+            client.write_all(b"ping-client").await.unwrap();
+            let mut reply = [0u8; 11];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+                .await
+                .expect("upgraded echo timed out")
+                .unwrap();
+            assert_eq!(&reply, b"pong-server");
+            drop(client);
+            let _ = tokio::time::timeout(Duration::from_secs(2), serving).await;
+            peer.await.unwrap();
         })
         .await;
     }

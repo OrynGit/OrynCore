@@ -72,6 +72,9 @@ impl Traffic {
             let Ok(n) = value.trim().parse::<f64>() else {
                 continue;
             };
+            if !n.is_finite() {
+                continue;
+            }
             let n = n.max(0.0) as u64;
             match key.trim().to_ascii_lowercase().as_str() {
                 "upload" => t.upload = n,
@@ -110,7 +113,7 @@ pub fn compile_with_overrides(
     overrides: &HashMap<String, String>,
 ) -> Result<RuntimeConfig, ConfigError> {
     let load = |path: &str| -> Option<String> {
-        let bytes = std::fs::read(data_dir?.join(path)).ok()?;
+        let bytes = crate::providers::read_bounded(&data_dir?.join(path), MAX_BODY).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
     };
     let over = |name: &str| -> Option<String> { overrides.get(name).cloned() };
@@ -234,11 +237,6 @@ pub fn spawn_updates_with_changed(
     }
 }
 
-#[allow(dead_code)]
-pub fn spawn_updates(ctx: &Rc<EngineCtx>, state: &Rc<RuntimeState>) {
-    spawn_updates_with_changed(ctx, state, &[]);
-}
-
 async fn update_loop(
     ctx: Rc<EngineCtx>,
     state: Weak<RuntimeState>,
@@ -255,10 +253,13 @@ async fn update_loop(
         let loaded = st.config.proxy_providers.get(i).is_some_and(|p| p.loaded);
         drop(st);
         match result {
-            // 内容变化：重新编译后整个运行状态被替换，本任务随旧状态结束
+            // 内容变化：重新编译后整个运行状态被替换，本任务随旧状态结束；
+            // 编译失败时保留循环并退避重试，避免永久停更。
             Ok(changed) if changed || !loaded => {
-                schedule_reload(&ctx);
-                return;
+                if schedule_reload(&ctx) {
+                    return;
+                }
+                wait = interval.map_or(RETRY, |iv| iv.min(RETRY * 10));
             }
             Ok(_) => match interval {
                 Some(iv) => wait = iv,
@@ -332,12 +333,25 @@ pub async fn download(
     {
         request_headers.push(("Accept", "application/yaml, text/yaml, application/json, text/plain, */*"));
     }
+    let is_current_provider = || {
+        ctx.state().config.proxy_providers.iter().any(|p| {
+            p.name == spec.name
+                && matches!(
+                    &p.source,
+                    ProxyProviderSource::Http {
+                        url: cur_url,
+                        cache_path: cur_path,
+                        ..
+                    } if cur_url == url && cur_path == cache_path
+                )
+        })
+    };
     let result = async {
         let _permit = DOWNLOAD_LIMIT
             .acquire()
             .await
             .map_err(|_| "proxy provider download limiter closed".to_string())?;
-        warn!("proxy provider `{}` downloading", spec.name);
+        info!("proxy provider `{}` downloading", spec.name);
         let request = || Request {
             method: "GET",
             url,
@@ -346,6 +360,7 @@ pub async fn download(
         };
         let resp = fetch_via(
             &state.routing,
+            Some(&ctx.dns),
             state.config.direct_index(),
             *via,
             request,
@@ -364,6 +379,9 @@ pub async fn download(
         if node_count == 0 {
             return Err("the downloaded content has no proxies".into());
         }
+        if !is_current_provider() {
+            return Err("proxy provider configuration changed".into());
+        }
         let traffic = resp
             .headers
             .iter()
@@ -374,8 +392,14 @@ pub async fn download(
             crate::providers::write_atomic(&path, &resp.body)
                 .map_err(|e| format!("cannot write cache: {e}"))?;
         } else {
-            // 内容没变也刷新修改时间，下次按间隔计算
-            let _ = crate::providers::write_atomic(&path, &resp.body);
+            // 内容没变仅刷新修改时间，避免重写多 MB 缓存文件；失败时回退原子写。
+            let touched = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(SystemTime::now()));
+            if touched.is_err() {
+                let _ = crate::providers::write_atomic(&path, &resp.body);
+            }
         }
         if let Some(raw) = &traffic {
             let _ = crate::providers::write_atomic(&userinfo_path(&path), raw.as_bytes());
@@ -387,8 +411,8 @@ pub async fn download(
         ))
     }
     .await;
-    let traffic_and_ok = result.is_ok();
-    if traffic_and_ok {
+    let still_current = is_current_provider();
+    if result.is_ok() && still_current {
         ctx.proxy_provider_overrides.borrow_mut().remove(&spec.name);
     }
     drop(_updating);
@@ -418,13 +442,15 @@ pub async fn download(
             Ok(changed)
         }
         Err(e) => {
-            warn!("proxy provider `{}` update failed: {e}", spec.name);
-            crate::events::push(
-                "resource",
-                "Proxy provider update failed",
-                format!("{}: {e}", spec.name),
-            );
-            status.error = Some(e.clone());
+            if still_current {
+                warn!("proxy provider `{}` update failed: {e}", spec.name);
+                crate::events::push(
+                    "resource",
+                    "Proxy provider update failed",
+                    format!("{}: {e}", spec.name),
+                );
+                status.error = Some(e.clone());
+            }
             status.updating = false;
             Err(e)
         }
@@ -476,14 +502,14 @@ pub(crate) fn carry_prepared_modules(
     true
 }
 
-/// 用保存的配置原文重新编译并部分增量应用（集合内容变化后）。
-pub fn schedule_reload(ctx: &Rc<EngineCtx>) {
+/// 用保存的配置原文重新编译并部分增量应用（集合内容变化后）。返回是否已成功调度。
+pub fn schedule_reload(ctx: &Rc<EngineCtx>) -> bool {
     if ctx.reload_compiling.get() {
         ctx.reload_provider_dirty.set(true);
-        return;
+        return true;
     }
     let Some(source) = ctx.config_source.borrow().clone() else {
-        return;
+        return false;
     };
     let mut config = match compile_with_overrides(
         &source.text,
@@ -494,15 +520,12 @@ pub fn schedule_reload(ctx: &Rc<EngineCtx>) {
         Ok(c) => c,
         Err(e) => {
             warn!("proxy providers: recompiling the configuration failed: {e}");
-            return;
+            return false;
         }
     };
     let c = ctx.clone();
-    if let Some(previous) = ctx.pending_reload.borrow_mut().take() {
-        previous.abort();
-    }
     let carry = carry_prepared_modules(&ctx.state().base_config.modules, &mut config.modules);
-    *ctx.pending_reload.borrow_mut() = Some(tokio::task::spawn_local(async move {
+    ctx.replace_pending_reload(async move {
         if carry {
             c.apply_partial(config);
         } else {
@@ -510,87 +533,64 @@ pub fn schedule_reload(ctx: &Rc<EngineCtx>) {
             c.apply_prepared_partial(prepared);
         }
         info!("configuration recompiled after a proxy provider update");
-    }));
+    });
+    true
 }
 
-fn apply_recompiled_provider(
-    ctx: &Rc<EngineCtx>,
-    mut config: RuntimeConfig,
-) {
+fn apply_recompiled_provider(ctx: &Rc<EngineCtx>, mut config: RuntimeConfig) {
     if carry_prepared_modules(&ctx.state().base_config.modules, &mut config.modules) {
         ctx.apply_partial(config);
     } else {
-        if let Some(previous) = ctx.pending_reload.borrow_mut().take() {
-            previous.abort();
-        }
         let c = ctx.clone();
-        *ctx.pending_reload.borrow_mut() = Some(tokio::task::spawn_local(async move {
+        ctx.replace_pending_reload(async move {
             let prepared = crate::modules::prepare_for_apply(&c, config).await;
             c.apply_prepared_partial(prepared);
-        }));
+        });
     }
 }
 
-/// 立即重新读取本地 `file` 代理集合并增量应用。
-pub fn reload_file(ctx: &Rc<EngineCtx>, name: &str) -> Result<usize, String> {
-    let state = ctx.state();
-    let spec = state
-        .config
-        .proxy_providers
-        .iter()
-        .find(|p| p.name == name)
-        .ok_or_else(|| format!("no such proxy provider `{name}`"))?;
-    let ProxyProviderSource::File { path } = &spec.source else {
-        return Err("not a file proxy provider".into());
-    };
-    let dir = ctx
-        .data_dir()
-        .ok_or("no data directory for file proxy provider")?;
-    let full = dir.join(path);
-    if !full.exists() {
-        return Err(format!("cannot read {}", full.display()));
-    }
-    if ctx
-        .proxy_provider_status
-        .borrow()
-        .get(name)
-        .is_some_and(|s| s.updating)
-    {
-        return Err("proxy provider update already in progress".into());
-    }
-    let source = ctx
-        .config_source
-        .borrow()
-        .clone()
-        .ok_or("configuration source is unavailable for proxy provider reload")?;
-    drop(state);
-
-    let mut overrides = ctx.proxy_provider_overrides.borrow().clone();
-    overrides.remove(name);
+fn recompile_provider(
+    ctx: &Rc<EngineCtx>,
+    name: &str,
+    source: &ConfigSource,
+    overrides: &HashMap<String, String>,
+    record_error: bool,
+) -> Result<(RuntimeConfig, usize), String> {
     let config = compile_with_overrides(
         &source.text,
         source.inspection.as_deref(),
         ctx.data_dir(),
-        &overrides,
+        overrides,
     )
     .map_err(|e| e.to_string())?;
     ctx.validate_virtual_interface(&config)?;
-
     let p = config
         .proxy_providers
         .iter()
         .find(|p| p.name == name)
         .ok_or_else(|| format!("proxy provider `{name}` missing after recompile"))?;
     if let Some(err) = &p.error {
-        let mut statuses = ctx.proxy_provider_status.borrow_mut();
-        statuses.entry(name.to_string()).or_default().error = Some(err.clone());
+        if record_error {
+            ctx.proxy_provider_status
+                .borrow_mut()
+                .entry(name.to_string())
+                .or_default()
+                .error = Some(err.clone());
+        }
         return Err(err.clone());
     }
     let count = p.members.len();
-    let updated = std::fs::metadata(&full)
-        .and_then(|m| m.modified())
-        .unwrap_or_else(|_| SystemTime::now());
-    ctx.proxy_provider_overrides.borrow_mut().remove(name);
+    Ok((config, count))
+}
+
+fn commit_provider_update(
+    ctx: &Rc<EngineCtx>,
+    name: &str,
+    config: RuntimeConfig,
+    count: usize,
+    updated: SystemTime,
+    action: &str,
+) -> usize {
     {
         let mut statuses = ctx.proxy_provider_status.borrow_mut();
         let entry = statuses.entry(name.to_string()).or_default();
@@ -599,22 +599,20 @@ pub fn reload_file(ctx: &Rc<EngineCtx>, name: &str) -> Result<usize, String> {
         entry.updating = false;
     }
     apply_recompiled_provider(ctx, config);
-    info!("proxy provider `{name}` reloaded from file: {count} proxies");
+    info!("proxy provider `{name}` {action}: {count} proxies");
     crate::events::push(
         "resource",
         "Proxy provider updated",
         format!("{name}: {count} proxies"),
     );
-    Ok(count)
+    count
 }
 
-/// 直接推送代理集合内容并增量生效（不重启、不重建隧道）。
-pub fn apply_content(
+fn begin_manual_provider_update(
     ctx: &Rc<EngineCtx>,
     name: &str,
-    content: &str,
-    persist: bool,
-) -> Result<usize, String> {
+    unavailable_msg: &str,
+) -> Result<(oryn_config::ProxyProviderSpec, ConfigSource), String> {
     let state = ctx.state();
     let spec = state
         .config
@@ -635,34 +633,62 @@ pub fn apply_content(
         .config_source
         .borrow()
         .clone()
-        .ok_or("configuration source is unavailable for proxy provider update")?;
-    drop(state);
+        .ok_or_else(|| unavailable_msg.to_string())?;
+    Ok((spec, source))
+}
 
-    let nodes = oryn_config::proxy_provider_nodes(content).map_err(|e| e.to_string())?;
-    if nodes.is_empty() {
-        return Err("the pushed content has no proxies".into());
+/// 立即重新读取本地 `file` 代理集合并增量应用。
+pub fn reload_file(ctx: &Rc<EngineCtx>, name: &str) -> Result<usize, String> {
+    let (spec, source) = begin_manual_provider_update(
+        ctx,
+        name,
+        "configuration source is unavailable for proxy provider reload",
+    )?;
+    let ProxyProviderSource::File { path } = &spec.source else {
+        return Err("not a file proxy provider".into());
+    };
+    let dir = ctx
+        .data_dir()
+        .ok_or("no data directory for file proxy provider")?;
+    let full = dir.join(path);
+    if !full.exists() {
+        return Err(format!("cannot read {}", full.display()));
     }
+    let mut overrides = ctx.proxy_provider_overrides.borrow().clone();
+    overrides.remove(name);
+    let (config, count) = recompile_provider(ctx, name, &source, &overrides, true)?;
+    let updated = std::fs::metadata(&full)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    ctx.proxy_provider_overrides.borrow_mut().remove(name);
+    Ok(commit_provider_update(
+        ctx,
+        name,
+        config,
+        count,
+        updated,
+        "reloaded from file",
+    ))
+}
 
+/// 直接推送代理集合内容并增量生效（不重启、不重建隧道）。
+pub fn apply_content(
+    ctx: &Rc<EngineCtx>,
+    name: &str,
+    content: &str,
+    persist: bool,
+) -> Result<usize, String> {
+    let (spec, source) = begin_manual_provider_update(
+        ctx,
+        name,
+        "configuration source is unavailable for proxy provider update",
+    )?;
     let mut overrides = ctx.proxy_provider_overrides.borrow().clone();
     overrides.insert(name.to_string(), content.to_string());
-    let config = compile_with_overrides(
-        &source.text,
-        source.inspection.as_deref(),
-        ctx.data_dir(),
-        &overrides,
-    )
-    .map_err(|e| e.to_string())?;
-    ctx.validate_virtual_interface(&config)?;
-
-    let p = config
-        .proxy_providers
-        .iter()
-        .find(|p| p.name == name)
-        .ok_or_else(|| format!("proxy provider `{name}` missing after recompile"))?;
-    if let Some(err) = &p.error {
-        return Err(err.clone());
+    let (config, count) = recompile_provider(ctx, name, &source, &overrides, false)?;
+    if count == 0 {
+        return Err("the pushed content has no proxies".into());
     }
-    let count = p.members.len();
 
     let mut disk_synced = false;
     if persist {
@@ -684,47 +710,42 @@ pub fn apply_content(
             .borrow_mut()
             .insert(name.to_string(), content.to_string());
     }
-    {
-        let mut statuses = ctx.proxy_provider_status.borrow_mut();
-        let entry = statuses.entry(name.to_string()).or_default();
-        entry.error = None;
-        entry.updated = Some(SystemTime::now());
-        entry.updating = false;
-    }
-    apply_recompiled_provider(ctx, config);
-    info!("proxy provider `{name}` pushed: {count} proxies");
-    crate::events::push(
-        "resource",
-        "Proxy provider updated",
-        format!("{name}: {count} proxies"),
-    );
-    Ok(count)
+    Ok(commit_provider_update(
+        ctx,
+        name,
+        config,
+        count,
+        SystemTime::now(),
+        "pushed",
+    ))
 }
 
 /// `providers` 命令里的代理集合列表。
 pub fn status_json(ctx: &EngineCtx, state: &RuntimeState) -> Vec<serde_json::Value> {
-    let statuses: HashMap<String, Status> = ctx.proxy_provider_status.borrow().clone();
+    let statuses = ctx.proxy_provider_status.borrow();
     state
         .config
         .proxy_providers
         .iter()
         .map(|p| {
-            let status = statuses.get(&p.name).cloned().unwrap_or_default();
+            let status = statuses.get(&p.name);
             let (kind, url) = match &p.source {
                 ProxyProviderSource::Http { url, .. } => ("http", Some(url.clone())),
                 ProxyProviderSource::File { .. } => ("file", None),
                 ProxyProviderSource::Inline => ("inline", None),
             };
-            let updated = status.updated.or_else(|| {
+            let updated = status.and_then(|s| s.updated).or_else(|| {
                 let f = ctx.data_dir()?.join(p.file_path()?);
                 std::fs::metadata(f).and_then(|m| m.modified()).ok()
             });
             // 重启后没有下载过时，用缓存旁边保存的响应头
-            let traffic = status.traffic.clone().or_else(|| {
-                let f = ctx.data_dir()?.join(p.file_path()?);
-                let raw = std::fs::read_to_string(userinfo_path(&f)).ok()?;
-                Traffic::parse(&raw)
-            });
+            let traffic = status
+                .and_then(|s| s.traffic.clone())
+                .or_else(|| {
+                    let f = ctx.data_dir()?.join(p.file_path()?);
+                    let raw = std::fs::read_to_string(userinfo_path(&f)).ok()?;
+                    Traffic::parse(&raw)
+                });
             serde_json::json!({
                 "traffic": traffic.map(|t| serde_json::json!({
                     "upload": t.upload, "download": t.download, "total": t.total, "expire": t.expire,
@@ -739,8 +760,8 @@ pub fn status_json(ctx: &EngineCtx, state: &RuntimeState) -> Vec<serde_json::Val
                 "updated_at": updated
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_secs_f64()),
-                "error": status.error.or_else(|| p.error.clone()),
-                "updating": status.updating,
+                "error": status.and_then(|s| s.error.clone()).or_else(|| p.error.clone()),
+                "updating": status.is_some_and(|s| s.updating),
             })
         })
         .collect()

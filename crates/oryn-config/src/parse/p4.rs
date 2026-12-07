@@ -2,7 +2,7 @@
 
 use yaml_rust2::Yaml;
 
-use super::proxies::{error, password_value, server};
+use super::proxies::{error, parse_shadow_tls, parse_uot_version, password_value, server};
 use super::Builder;
 use crate::model::*;
 use crate::yaml::{bool_of, get, int_of, list_of, str_of};
@@ -141,13 +141,14 @@ fn naive(p: &Yaml, name: &str, b: &mut Builder) -> Result<OutboundKind, ConfigEr
     tls.alpn = vec![if quic { "h3" } else { "h2" }.into()];
     let headers = super::proxies::transport_headers(p, name)?;
     let uot = if bool_of(p, "udp").unwrap_or(false) {
-        match get(p, "udp-over-tcp-version") {
-            None => Some(2),
-            Some(_) => match int_of(p, "udp-over-tcp-version") {
-                Some(v @ 1..=2) => Some(v as u8),
-                _ => return Err(error(name, "udp-over-tcp-version must be 1 or 2")),
-            },
-        }
+        Some(parse_uot_version(
+            p,
+            name,
+            "udp-over-tcp-version",
+            2,
+            false,
+            "udp-over-tcp-version must be 1 or 2",
+        )?)
     } else {
         None
     };
@@ -228,40 +229,13 @@ fn snell(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, 
                 }))
             }
             "shadow-tls" if matches!(version, SnellVersion::V4 | SnellVersion::V5) => {
-                let st_version = match get(opts, "version") {
-                    None => 2,
-                    Some(_) => int_of(opts, "version").unwrap_or(0),
-                };
-                if !(1..=3).contains(&st_version) {
-                    return Err(error(name, "ShadowTLS version must be 1, 2 or 3"));
-                }
-                let st_host = str_of(opts, "host")
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| error(name, "ShadowTLS requires host"))?;
-                let password = if st_version == 1 {
-                    password_value(opts).unwrap_or_default()
-                } else {
-                    password_value(opts)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| error(name, "missing password"))?
-                };
-                let alpn = crate::yaml::list_of(opts, "alpn");
-                if st_host.len() > 253
-                    || alpn.len() > 16
-                    || alpn.iter().any(|s| s.len() > 255)
-                {
-                    return Err(error(name, "invalid ShadowTLS host or ALPN"));
-                }
-                obfs = Some(SnellObfs::ShadowTls(ShadowTlsSpec {
-                    version: st_version as u8,
-                    host: st_host,
-                    password,
-                    alpn,
-                    skip_cert_verify: bool_of(opts, "skip-cert-verify")
-                        .or_else(|| bool_of(p, "skip-cert-verify"))
-                        .unwrap_or(false),
-                    client_fingerprint: Some(client_fingerprint.clone()),
-                }));
+                obfs = Some(SnellObfs::ShadowTls(parse_shadow_tls(
+                    p,
+                    opts,
+                    name,
+                    2,
+                    Some(client_fingerprint.clone()),
+                )?));
             }
             "http" | "tls" | "shadow-tls" => b.warn(format!(
                 "proxy {name}: ignored obfs-opts; snell v6 has no obfs"

@@ -12,8 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oryn_config::TargetAddr;
-use oryn_outbound::{resolve, BoxStream, Outbound, PickMeta};
-use oryn_router::{FlowContext, Network};
+use oryn_outbound::{BoxStream, Outbound};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -27,6 +26,7 @@ const MAX_THREADS: u64 = 8;
 const MAX_SAMPLES: usize = 122;
 const MAX_JSON: usize = 64 * 1024;
 const BLOCK: usize = 64 * 1024;
+static ZEROS: [u8; BLOCK] = [0; BLOCK];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PARAM_EXCHANGE: u8 = 9;
 const CREATE_STREAMS: u8 = 10;
@@ -131,6 +131,12 @@ pub struct Manager {
     task: RefCell<Option<JoinHandle<()>>>,
 }
 
+impl Drop for Manager {
+    fn drop(&mut self) {
+        self.cancel("engine stopped");
+    }
+}
+
 impl Manager {
     pub fn cancel(&self, reason: &str) {
         if let Some(flag) = self.cancel.borrow_mut().take() {
@@ -222,26 +228,14 @@ fn start(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
         .get("outbound")
         .and_then(Value::as_str)
         .unwrap_or("DIRECT");
-    let Some(index) = state.config.outbound_index(outbound_name) else {
-        return json!({"error":format!("unknown outbound `{outbound_name}`")});
-    };
-    let Ok(destination) = format!("0.0.0.0:{port}").parse() else {
-        return json!({"error":"invalid iperf3 destination"});
-    };
-    let mut flow = FlowContext::new(0, Network::Tcp, "0.0.0.0:0".parse().unwrap(), destination);
-    let Some(decision) = state.router().route_explicit(&mut flow, index) else {
-        return json!({"error":"selected outbound is unavailable"});
-    };
-    let Some(start_outbound) = state.routing.outbounds.get(decision.outbound).cloned() else {
-        return json!({"error":"selected outbound is unavailable"});
-    };
-    let meta = PickMeta {
-        source: None,
-        target: &target,
-        network: Network::Tcp,
-    };
-    let Some(resolved) = resolve(&start_outbound, &meta) else {
-        return json!({"error":"selected outbound rejected the iperf3 test"});
+    let resolved = match crate::download::resolve_explicit_outbound(
+        &state,
+        outbound_name,
+        &target,
+        "selected outbound rejected the iperf3 test",
+    ) {
+        Ok((_, resolved)) => resolved,
+        Err(error) => return json!({"error": error}),
     };
     let chain = resolved.chain;
     let leaf = resolved.leaf;
@@ -335,9 +329,9 @@ async fn run_phase(
     threads: usize,
 ) -> Result<Phase, String> {
     snapshot.borrow_mut().samples.clear();
-    let mut control = leaf
-        .connect_tcp(&target)
+    let mut control = tokio::time::timeout(CONNECT_TIMEOUT, leaf.connect_tcp(&target))
         .await
+        .map_err(|_| "control connection timed out".to_string())?
         .map_err(|e| format!("control connection failed: {e}"))?;
     let cookie = cookie();
     write_all_timeout(&mut control, &cookie).await?;
@@ -358,9 +352,9 @@ async fn run_phase(
     expect_state(&mut control, CREATE_STREAMS).await?;
     let mut data = Vec::with_capacity(threads);
     for _ in 0..threads {
-        let mut stream = leaf
-            .connect_tcp(&target)
+        let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, leaf.connect_tcp(&target))
             .await
+            .map_err(|_| "data connection timed out".to_string())?
             .map_err(|e| format!("data connection failed: {e}"))?;
         write_all_timeout(&mut stream, &cookie).await?;
         data.push(stream);
@@ -507,12 +501,11 @@ async fn stream_worker(
     failure: Rc<RefCell<Option<String>>>,
     failed: Rc<Notify>,
 ) {
-    let mut buf = vec![0_u8; BLOCK];
+    let mut buf = (direction == Direction::Download).then(|| vec![0_u8; BLOCK]);
     let error = loop {
-        let result = if direction == Direction::Upload {
-            stream.write(&buf).await
-        } else {
-            stream.read(&mut buf).await
+        let result = match &mut buf {
+            None => stream.write(&ZEROS).await,
+            Some(b) => stream.read(b).await,
         };
         match result {
             Ok(0) => break "iperf3 data connection closed".to_string(),

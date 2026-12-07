@@ -83,9 +83,17 @@ pub async fn udp_associate<S>(s: &mut S, server_ip: IpAddr) -> io::Result<Socket
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let any = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    let unspec = if server_ip.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    };
+    let any = TargetAddr::Ip(SocketAddr::new(unspec, 0));
     match request(s, CMD_UDP_ASSOCIATE, &any).await? {
         TargetAddr::Ip(mut a) => {
+            if a.port() == 0 {
+                return Err(proto_err("SOCKS5: UDP relay port is zero"));
+            }
             if a.ip().is_unspecified() {
                 a.set_ip(server_ip);
             }
@@ -156,23 +164,28 @@ pub async fn read_addr<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<TargetAddr
     let atyp = s.read_u8().await?;
     let addr = match atyp {
         ATYP_V4 => {
-            let mut b = [0u8; 4];
+            let mut b = [0u8; 6];
             s.read_exact(&mut b).await?;
-            let port = s.read_u16().await?;
-            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(b)), port))
+            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            let port = u16::from_be_bytes([b[4], b[5]]);
+            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(ip), port))
         }
         ATYP_V6 => {
-            let mut b = [0u8; 16];
+            let mut b = [0u8; 18];
             s.read_exact(&mut b).await?;
-            let port = s.read_u16().await?;
-            TargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(b)), port))
+            let ip_bytes: [u8; 16] = b[..16].try_into().unwrap();
+            let port = u16::from_be_bytes([b[16], b[17]]);
+            TargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), port))
         }
         ATYP_DOMAIN => {
             let len = s.read_u8().await? as usize;
-            let mut b = vec![0u8; len];
-            s.read_exact(&mut b).await?;
-            let port = s.read_u16().await?;
-            TargetAddr::Domain(String::from_utf8_lossy(&b).into_owned(), port)
+            if len == 0 {
+                return Err(proto_err("SOCKS5: empty domain"));
+            }
+            let mut b = [0u8; 257];
+            s.read_exact(&mut b[..len + 2]).await?;
+            let port = u16::from_be_bytes([b[len], b[len + 1]]);
+            TargetAddr::Domain(String::from_utf8_lossy(&b[..len]).into_owned(), port)
         }
         t => return Err(proto_err(format!("SOCKS5: unknown address type {t}"))),
     };
@@ -181,16 +194,21 @@ pub async fn read_addr<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<TargetAddr
 
 /// UDP 数据报头：`RSV(2) FRAG(1) ATYP ADDR PORT`。
 pub fn encode_udp(target: &TargetAddr, payload: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(payload.len() + 22);
+    let addr_len = match target {
+        TargetAddr::Ip(SocketAddr::V4(_)) => 7,
+        TargetAddr::Ip(SocketAddr::V6(_)) => 19,
+        TargetAddr::Domain(d, _) => 4 + d.len(),
+    };
+    let mut out = Vec::with_capacity(3 + addr_len + payload.len());
     out.extend_from_slice(&[0, 0, 0]);
     encode_addr(target, &mut out)?;
     out.extend_from_slice(payload);
     Ok(out)
 }
 
-/// 解析 UDP 数据报；分片（FRAG ≠ 0）直接丢弃。
+/// 解析 UDP 数据报；RSV 非零或分片（FRAG ≠ 0）直接丢弃。
 pub fn decode_udp(buf: &[u8]) -> Option<(TargetAddr, &[u8])> {
-    if buf.len() < 4 || buf[2] != 0 {
+    if buf.len() < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
         return None;
     }
     let (addr, used) = decode_addr(&buf[3..])?;
@@ -218,7 +236,7 @@ pub fn decode_addr(rest: &[u8]) -> Option<(TargetAddr, usize)> {
         }
         ATYP_DOMAIN if rest.len() >= 2 => {
             let len = rest[1] as usize;
-            if rest.len() < 2 + len + 2 {
+            if len == 0 || rest.len() < 2 + len + 2 {
                 return None;
             }
             let d = String::from_utf8_lossy(&rest[2..2 + len]).into_owned();

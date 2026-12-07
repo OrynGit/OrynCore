@@ -12,12 +12,8 @@ use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::util::{crc32, hmac_sha1, random_below, random_bytes, unix_now};
-use crate::BoxStream;
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
-}
+use super::util::{append_padding, crc32, hmac_sha1, random_below, unix_now};
+use crate::{invalid, BoxStream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -92,7 +88,8 @@ impl Obfs {
             }
             Kind::RandomHead => {
                 // 先发一段带 CRC 的随机数据，读掉服务端回的随机数据，再发真正的数据
-                let mut head = random_bytes(random_below(96) + 4);
+                let mut head = Vec::with_capacity(104);
+                append_padding(&mut head, random_below(96) + 4);
                 let crc = 0xffff_ffffu32.wrapping_sub(crc32(&head));
                 head.extend_from_slice(&crc.to_le_bytes());
                 io.write_all(&head).await?;
@@ -133,19 +130,23 @@ impl Obfs {
         }
         let hosts: Vec<&str> = host.split(',').collect();
         let host = hosts[random_below(hosts.len())];
-        let mut out = String::new();
+        let mut out = String::with_capacity(head.len() * 3 + 256);
         out.push_str(if self.kind == Kind::HttpPost {
             "POST /"
         } else {
             "GET /"
         });
-        for b in head {
-            out.push_str(&format!("%{b:02x}"));
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &b in head {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
         }
         out.push_str(" HTTP/1.1\r\nHost: ");
         out.push_str(host);
         if self.port != 80 {
-            out.push_str(&format!(":{}", self.port));
+            use std::fmt::Write;
+            let _ = write!(out, ":{}", self.port);
         }
         out.push_str("\r\n");
         if !body.is_empty() {
@@ -178,24 +179,26 @@ impl Obfs {
     }
 
     fn tls_host(&self) -> String {
-        let host = if self.param.is_empty() {
-            self.host.clone()
+        let raw = if self.param.is_empty() {
+            self.host.as_str()
         } else {
-            self.param.clone()
+            self.param.as_str()
         };
-        // IP 地址不作 SNI
-        if host.ends_with(|c: char| c.is_ascii_digit()) {
+        let hosts: Vec<&str> = raw.split(',').collect();
+        let picked = hosts[random_below(hosts.len())].trim();
+        // IP 地址（含 IPv6 十六进制形式）不作 SNI
+        if picked.parse::<std::net::IpAddr>().is_ok() {
             return String::new();
         }
-        let hosts: Vec<&str> = host.split(',').collect();
-        hosts[random_below(hosts.len())].to_string()
+        picked.to_string()
     }
 
     async fn tls_handshake(&self, mut io: BoxStream, first: Vec<u8>) -> io::Result<BoxStream> {
         // ClientHello：随机数里带时间与认证，session ID 是客户端编号，扩展里有 SNI 与随机 ticket
         let mut data = vec![3, 3];
-        let mut auth = unix_now().to_be_bytes().to_vec();
-        auth.extend_from_slice(&random_bytes(18));
+        let mut auth = [0u8; 22];
+        auth[..4].copy_from_slice(&unix_now().to_be_bytes());
+        super::util::fill_padding(&mut auth[4..]);
         let mac = self.tls_hmac(&auth);
         data.extend_from_slice(&auth);
         data.extend_from_slice(&mac);
@@ -220,7 +223,7 @@ impl Obfs {
         let ticket_len = 16 * (random_below(17) + 8);
         ext.extend_from_slice(&[0, 0x23]);
         ext.extend_from_slice(&(ticket_len as u16).to_be_bytes());
-        ext.extend_from_slice(&random_bytes(ticket_len));
+        append_padding(&mut ext, ticket_len);
         ext.extend_from_slice(&[
             0x00, 0x0d, 0x00, 0x16, 0x00, 0x14, 0x06, 0x01, 0x06, 0x03, 0x05, 0x01, 0x05, 0x03,
             0x04, 0x01, 0x04, 0x03, 0x03, 0x01, 0x03, 0x03, 0x02, 0x01, 0x02, 0x03,
@@ -269,7 +272,7 @@ impl Obfs {
             return Err(invalid("tls1.2_ticket_auth hmac verification failed"));
         }
         let mut finish = vec![0x14, 3, 3, 0, 1, 1, 0x16, 3, 3, 0, 0x20];
-        finish.extend_from_slice(&random_bytes(22));
+        append_padding(&mut finish, 22);
         let mac = self.tls_hmac(&finish);
         finish.extend_from_slice(&mac);
         pack_records(&first, &mut finish);
@@ -283,6 +286,7 @@ impl Obfs {
             body_left: 0,
             pending: Vec::new(),
             pending_pos: 0,
+            write_failed: false,
         }))
     }
 }
@@ -321,10 +325,17 @@ impl AsyncRead for HttpResponse {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if this.rest_pos < this.rest.len() {
             let n = (this.rest.len() - this.rest_pos).min(out.remaining());
             out.put_slice(&this.rest[this.rest_pos..this.rest_pos + n]);
             this.rest_pos += n;
+            if this.rest_pos == this.rest.len() {
+                this.rest = Vec::new();
+                this.rest_pos = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         if this.done {
@@ -379,6 +390,7 @@ struct TlsTicket {
     body_left: usize,
     pending: Vec<u8>,
     pending_pos: usize,
+    write_failed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -394,6 +406,9 @@ impl AsyncRead for TlsTicket {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         // 读之前推进尚未写出的记录，避免「写后不 flush 就读」的调用方死等
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
             return Poll::Ready(Err(e));
@@ -447,13 +462,21 @@ impl AsyncRead for TlsTicket {
 impl TlsTicket {
     /// 把已打包的记录写进底层。
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_failed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         while self.pending_pos < self.pending.len() {
-            let n =
-                ready!(Pin::new(&mut self.io).poll_write(cx, &self.pending[self.pending_pos..]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            match ready!(Pin::new(&mut self.io).poll_write(cx, &self.pending[self.pending_pos..])) {
+                Ok(0) => {
+                    self.write_failed = true;
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                Ok(n) => self.pending_pos += n,
+                Err(err) => {
+                    self.write_failed = true;
+                    return Poll::Ready(Err(err));
+                }
             }
-            self.pending_pos += n;
         }
         self.pending.clear();
         self.pending_pos = 0;

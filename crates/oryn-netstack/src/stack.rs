@@ -797,4 +797,74 @@ mod tests {
         stack.trim_memory(0, 0);
         assert_eq!(stack.lwip_mem_stats().1, 0, "slabs should unmap after closing");
     }
+
+    #[test]
+    fn short_connection_close_sends_fin_and_delivers_buffered_response() {
+        let _guard = STACK_TEST_LOCK.lock().unwrap();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let stack = LwipStack::new(1500).unwrap();
+        let client: SocketAddr = "198.18.0.2:41200".parse().unwrap();
+        let server: SocketAddr = "198.18.0.9:80".parse().unwrap();
+
+        let (mut stream, mut c_seq, mut c_ack) = handshake(&stack, client, server, 5000);
+        // 发送极短请求（远小于 512 KiB 的 TCP_WND_MAX），验证关闭连接不会误发 RST 清空响应。
+        let req = b"GET / HTTP/1.1\r\n\r\n";
+        let req_pkt = build_tcp(
+            client,
+            server,
+            c_seq,
+            c_ack,
+            TCP_FLAG_ACK | TCP_FLAG_PSH,
+            65535,
+            req,
+        )
+        .unwrap();
+        stack.input_packet(&req_pkt);
+        stack.flush_acks();
+        c_seq = c_seq.wrapping_add(req.len() as u32);
+        let mut req_buf = [0u8; 64];
+        let mut rb = ReadBuf::new(&mut req_buf);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled(), req);
+        let _ = stack.take_output();
+
+        // 写入跨多段响应（20 KiB > 初始 cwnd）并立即关闭句柄，对端尚未发 FIN。
+        let response: Vec<u8> = (0..20_000).map(|i| (i * 31 % 251) as u8).collect();
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &response),
+            Poll::Ready(Ok(20_000))
+        ));
+        drop(stream);
+
+        let mut received = Vec::new();
+        let mut saw_fin = false;
+        for _ in 0..64 {
+            let pkts = stack.take_output();
+            assert!(!pkts.is_empty() || saw_fin, "stalled at {} bytes", received.len());
+            for p in &pkts {
+                let seg = parse_tcp(p).unwrap();
+                assert_eq!(seg.flags & crate::packet::TCP_FLAG_RST, 0, "unexpected RST on clean close");
+                if !seg.payload.is_empty() {
+                    received.extend_from_slice(&seg.payload);
+                    c_ack = seg.seq.wrapping_add(seg.payload.len() as u32);
+                }
+                if seg.flags & crate::packet::TCP_FLAG_FIN != 0 {
+                    saw_fin = true;
+                    c_ack = c_ack.wrapping_add(1);
+                }
+            }
+            let ack = build_tcp(client, server, c_seq, c_ack, TCP_FLAG_ACK, 65535, &[]).unwrap();
+            stack.input_packet(&ack);
+            if saw_fin {
+                break;
+            }
+        }
+        assert!(saw_fin, "expected FIN after response");
+        assert_eq!(received, response);
+    }
 }

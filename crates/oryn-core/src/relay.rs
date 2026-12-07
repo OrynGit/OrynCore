@@ -59,23 +59,86 @@ fn tag(what: &'static str) -> impl FnOnce(io::Error) -> io::Error {
     move |e| io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
-/// 把任意 `AsyncRead` 包装为 4→64 KiB 自适应 `AsyncBufRead`，供不支持零拷贝缓冲读的流复用同一套 `CopyBuf`。
-struct DynamicBufReader<R> {
-    inner: R,
+/// 4→64 KiB 自适应读缓冲：初始分配 4 KiB，每次恰好填满后翻倍至 64 KiB，供 `DynamicBufReader` 与 `OffloadReadHalf` 共用。
+pub(crate) struct AdaptiveReadBuf {
     buf: Vec<u8>,
     pos: usize,
     len: usize,
     grow: bool,
 }
 
-impl<R> DynamicBufReader<R> {
-    fn new(inner: R) -> Self {
+impl AdaptiveReadBuf {
+    pub(crate) fn new() -> Self {
         Self {
-            inner,
             buf: Vec::new(),
             pos: 0,
             len: 0,
             grow: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    pub(crate) fn release(&mut self) {
+        if self.buf.capacity() > 0 {
+            self.buf = Vec::new();
+        }
+        self.pos = 0;
+        self.len = 0;
+        self.grow = false;
+    }
+
+    pub(crate) fn has_buffered(&self) -> bool {
+        self.pos < self.len
+    }
+
+    pub(crate) fn buffered(&self) -> &[u8] {
+        &self.buf[self.pos..self.len]
+    }
+
+    pub(crate) fn prepare_fill(&mut self) -> &mut [u8] {
+        self.pos = 0;
+        self.len = 0;
+        if self.buf.is_empty() {
+            self.buf = vec![0u8; BUF_SIZE];
+        } else if self.grow {
+            self.grow = false;
+            let next = (self.buf.len() * 2).min(BUF_MAX);
+            self.buf.resize(next, 0);
+        }
+        &mut self.buf
+    }
+
+    pub(crate) fn finish_fill(&mut self, n: usize) {
+        self.len = n;
+        if n == self.buf.len() && self.buf.len() < BUF_MAX {
+            self.grow = true;
+        }
+    }
+
+    pub(crate) fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.len);
+        if self.pos >= self.len {
+            self.pos = 0;
+            self.len = 0;
+        }
+    }
+}
+
+/// 把任意 `AsyncRead` 包装为 4→64 KiB 自适应 `AsyncBufRead`，供不支持零拷贝缓冲读的流复用同一套 `CopyBuf`。
+struct DynamicBufReader<R> {
+    inner: R,
+    buf: AdaptiveReadBuf,
+}
+
+impl<R> DynamicBufReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: AdaptiveReadBuf::new(),
         }
     }
 }
@@ -97,35 +160,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for DynamicBufReader<R> {
 impl<R: AsyncRead + Unpin> AsyncBufRead for DynamicBufReader<R> {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         let this = self.get_mut();
-        if this.pos < this.len {
-            return Poll::Ready(Ok(&this.buf[this.pos..this.len]));
+        if this.buf.has_buffered() {
+            return Poll::Ready(Ok(this.buf.buffered()));
         }
-        this.pos = 0;
-        this.len = 0;
-        if this.buf.is_empty() {
-            this.buf = vec![0u8; BUF_SIZE];
-        } else if this.grow {
-            this.grow = false;
-            let next = (this.buf.len() * 2).min(BUF_MAX);
-            this.buf.resize(next, 0);
-        }
-        let mut rb = ReadBuf::new(&mut this.buf);
+        let mut rb = ReadBuf::new(this.buf.prepare_fill());
         ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
         let n = rb.filled().len();
-        this.len = n;
-        if n == this.buf.len() && this.buf.len() < BUF_MAX {
-            this.grow = true;
-        }
-        Poll::Ready(Ok(&this.buf[..n]))
+        this.buf.finish_fill(n);
+        Poll::Ready(Ok(this.buf.buffered()))
     }
 
     fn consume(self: Pin<&mut Self>, amt: usize) {
-        let this = self.get_mut();
-        this.pos = (this.pos + amt).min(this.len);
-        if this.pos >= this.len {
-            this.pos = 0;
-            this.len = 0;
-        }
+        self.get_mut().buf.consume(amt);
     }
 }
 
@@ -204,6 +250,8 @@ where
         tokio::select! {
             r = &mut up, if !up_done => {
                 up_done = true;
+                last_active = Instant::now();
+                activity.set(false);
                 if let Err(e) = r {
                     return RelayEnd {
                         first_down: first_down.get().map(|t| t.duration_since(started)),
@@ -214,6 +262,8 @@ where
             }
             r = &mut down, if !down_done => {
                 down_done = true;
+                last_active = Instant::now();
+                activity.set(false);
                 if let Err(e) = r {
                     return RelayEnd {
                         first_down: first_down.get().map(|t| t.duration_since(started)),

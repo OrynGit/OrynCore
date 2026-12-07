@@ -31,6 +31,15 @@ enum ListenerKind {
     Socks,
 }
 
+impl ListenerKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Http => "HTTP",
+            Self::Socks => "SOCKS5",
+        }
+    }
+}
+
 pub fn restart(ctx: &Rc<EngineCtx>) {
     if let Some(handle) = ctx.local_proxy_abort.borrow_mut().take() {
         handle.abort();
@@ -64,22 +73,31 @@ async fn bind(host: Ipv4Addr, port: u16, kind: ListenerKind) -> Option<TcpListen
     let address = SocketAddr::new(IpAddr::V4(host), port);
     match TcpListener::bind(address).await {
         Ok(listener) => {
-            let name = match kind {
-                ListenerKind::Http => "HTTP",
-                ListenerKind::Socks => "SOCKS5",
-            };
-            debug!("local {name} proxy listening on {address}");
+            debug!("local {} proxy listening on {address}", kind.name());
             Some(listener)
         }
         Err(error) => {
-            let name = match kind {
-                ListenerKind::Http => "HTTP",
-                ListenerKind::Socks => "SOCKS5",
-            };
-            warn!("local {name} proxy failed to bind {address}: {error}");
+            warn!(
+                "local {} proxy failed to bind {address}: {error}",
+                kind.name()
+            );
             None
         }
     }
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
 }
 
 async fn accept_loop(ctx: Rc<EngineCtx>, listener: Option<TcpListener>, kind: ListenerKind) {
@@ -87,12 +105,17 @@ async fn accept_loop(ctx: Rc<EngineCtx>, listener: Option<TcpListener>, kind: Li
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
                 if let Some(operation) = admit(ctx.clone(), stream, peer, kind) {
                     tokio::task::spawn_local(operation);
                 }
             }
+            Err(error) if is_transient_accept_error(&error) => {
+                warn!("local {} proxy transient accept error: {error}", kind.name());
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             Err(error) => {
-                warn!("local proxy accept failed: {error}");
+                warn!("local {} proxy accept failed: {error}", kind.name());
                 return;
             }
         }
@@ -140,11 +163,10 @@ async fn handle_http(
     let request = read_headers(stream).await?;
     let (head, remainder) = split_headers(&request)?;
     let mut lines = head.split(|byte| *byte == b'\n');
-    let request_line = lines
+    let raw_line = lines
         .next()
-        .ok_or_else(|| invalid_data("HTTP request line is missing"))?
-        .strip_suffix(b"\r")
-        .unwrap_or_default();
+        .ok_or_else(|| invalid_data("HTTP request line is missing"))?;
+    let request_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
     let parts: Vec<&[u8]> = request_line.split(|byte| *byte == b' ').collect();
     if parts.len() < 3 {
         return http_error(stream, "400 Bad Request").await;
@@ -154,20 +176,27 @@ async fn handle_http(
     let version = parts[2];
     if method.eq_ignore_ascii_case("CONNECT") {
         let target = parse_authority(&target_text, 443)?;
-        let (remote, conn) = open_flow(ctx, peer, &target).await?;
+        let (mut remote, conn) = match open_flow(ctx, peer, &target).await {
+            Ok(value) => value,
+            Err(error) => {
+                let status = if error.kind() == io::ErrorKind::ConnectionRefused {
+                    "403 Forbidden"
+                } else {
+                    "502 Bad Gateway"
+                };
+                let _ = http_error(stream, status).await;
+                return Err(error);
+            }
+        };
         stream
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
         if !remainder.is_empty() {
-            let mut remote = remote;
             remote.write_all(remainder).await?;
             remote.flush().await?;
-            phase.complete();
-            relay::relay(stream, remote, &conn, &ctx.stats).await;
-        } else {
-            phase.complete();
-            relay::relay(stream, remote, &conn, &ctx.stats).await;
         }
+        phase.complete();
+        relay::relay(stream, remote, &conn, &ctx.stats).await;
         return Ok(());
     }
 
@@ -182,7 +211,18 @@ async fn handle_http(
     let default_port = if url.scheme() == "https" { 443 } else { 80 };
     let port = url.port().unwrap_or(default_port);
     let target = TargetAddr::from_host(host, port);
-    let (remote, conn) = open_flow(ctx, peer, &target).await?;
+    let (mut remote, conn) = match open_flow(ctx, peer, &target).await {
+        Ok(value) => value,
+        Err(error) => {
+            let status = if error.kind() == io::ErrorKind::ConnectionRefused {
+                "403 Forbidden"
+            } else {
+                "502 Bad Gateway"
+            };
+            let _ = http_error(stream, status).await;
+            return Err(error);
+        }
+    };
     let path = if url.path().is_empty() {
         "/"
     } else {
@@ -201,10 +241,13 @@ async fn handle_http(
     rewritten.extend_from_slice(b"\r\n");
     for line in head.split(|byte| *byte == b'\n').skip(1) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.eq_ignore_ascii_case(b"proxy-connection: keep-alive")
-            || line.eq_ignore_ascii_case(b"proxy-connection: close")
-        {
-            continue;
+        if let Some(colon) = line.iter().position(|b| *b == b':') {
+            let name = line[..colon].trim_ascii();
+            if name.eq_ignore_ascii_case(b"proxy-connection")
+                || name.eq_ignore_ascii_case(b"proxy-authorization")
+            {
+                continue;
+            }
         }
         if !line.is_empty() {
             rewritten.extend_from_slice(line);
@@ -213,7 +256,6 @@ async fn handle_http(
     }
     rewritten.extend_from_slice(b"\r\n");
     rewritten.extend_from_slice(remainder);
-    let mut remote = remote;
     remote.write_all(&rewritten).await?;
     remote.flush().await?;
     phase.complete();
@@ -232,8 +274,9 @@ async fn handle_socks(
     if greeting[0] != 5 {
         return Err(invalid_data("SOCKS version is not 5"));
     }
-    let mut methods = vec![0u8; greeting[1] as usize];
-    stream.read_exact(&mut methods).await?;
+    let mut method_buf = [0u8; 255];
+    let methods = &mut method_buf[..greeting[1] as usize];
+    stream.read_exact(methods).await?;
     if !methods.contains(&0) {
         stream.write_all(&[5, 0xff]).await?;
         return Err(invalid_data("SOCKS5 no-authentication is required"));
@@ -360,50 +403,78 @@ fn parse_authority(value: &str, default_port: u16) -> io::Result<TargetAddr> {
             .find(']')
             .ok_or_else(|| invalid_data("invalid IPv6 authority"))?;
         let host = &value[1..end];
-        let port = value[end + 1..]
-            .strip_prefix(':')
-            .and_then(|port| port.parse().ok())
-            .unwrap_or(default_port);
         if host.parse::<Ipv6Addr>().is_err() {
             return Err(invalid_data("invalid IPv6 authority"));
         }
+        let rest = &value[end + 1..];
+        let port = if rest.is_empty() {
+            default_port
+        } else {
+            let port_str = rest
+                .strip_prefix(':')
+                .ok_or_else(|| invalid_data("invalid IPv6 authority"))?;
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| invalid_data("invalid proxy port"))?;
+            if port == 0 {
+                return Err(invalid_data("invalid proxy port"));
+            }
+            port
+        };
         return Ok(TargetAddr::from_host(host, port));
     }
-    if let Some((host, port)) = value.rsplit_once(':') {
-        if let Ok(port) = port.parse::<u16>() {
-            return Ok(TargetAddr::from_host(host, port));
+    if let Some((host, port_str)) = value.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err(invalid_data("invalid proxy authority"));
         }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| invalid_data("invalid proxy port"))?;
+        if port == 0 {
+            return Err(invalid_data("invalid proxy port"));
+        }
+        return Ok(TargetAddr::from_host(host, port));
     }
     Ok(TargetAddr::from_host(value, default_port))
 }
 
 async fn read_socks_target(stream: &mut TcpStream, atyp: u8) -> io::Result<TargetAddr> {
-    let host = match atyp {
+    let mut domain_buf = [0u8; MAX_DOMAIN];
+    let target = match atyp {
         1 => {
             let mut bytes = [0u8; 4];
             stream.read_exact(&mut bytes).await?;
-            IpAddr::V4(Ipv4Addr::from(bytes)).to_string()
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).await?;
+            TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(bytes)),
+                u16::from_be_bytes(port),
+            ))
         }
         3 => {
             let mut length = [0u8; 1];
             stream.read_exact(&mut length).await?;
-            if length[0] as usize > MAX_DOMAIN {
-                return Err(invalid_data("SOCKS5 domain is too long"));
-            }
-            let mut bytes = vec![0u8; length[0] as usize];
-            stream.read_exact(&mut bytes).await?;
-            String::from_utf8(bytes).map_err(|_| invalid_data("SOCKS5 domain is invalid"))?
+            let len = length[0] as usize;
+            stream.read_exact(&mut domain_buf[..len]).await?;
+            let host = std::str::from_utf8(&domain_buf[..len])
+                .map_err(|_| invalid_data("SOCKS5 domain is invalid"))?;
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).await?;
+            TargetAddr::from_host(host, u16::from_be_bytes(port))
         }
         4 => {
             let mut bytes = [0u8; 16];
             stream.read_exact(&mut bytes).await?;
-            IpAddr::V6(Ipv6Addr::from(bytes)).to_string()
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).await?;
+            TargetAddr::Ip(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(bytes)),
+                u16::from_be_bytes(port),
+            ))
         }
         _ => return Err(invalid_data("SOCKS5 address type is unsupported")),
     };
-    let mut port = [0u8; 2];
-    stream.read_exact(&mut port).await?;
-    Ok(TargetAddr::from_host(&host, u16::from_be_bytes(port)))
+    Ok(target)
 }
 
 async fn write_socks_reply(stream: &mut TcpStream, code: u8) -> io::Result<()> {

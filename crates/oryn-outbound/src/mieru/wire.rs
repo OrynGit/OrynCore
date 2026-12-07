@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::pattern::{self, Pattern};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    XChaCha20Poly1305,
+    aead::{AeadInPlace, KeyInit},
+    Tag, XChaCha20Poly1305,
 };
 use ring::{digest, pbkdf2};
 use std::{
@@ -114,16 +114,18 @@ impl Frame {
 pub struct Codec {
     cipher: XChaCha20Poly1305,
     nonce: Option<[u8; 24]>,
-    user: String,
+    user_ctx: digest::Context,
     packet: bool,
     pub pattern: Pattern,
 }
 impl Codec {
     pub fn new(key: &[u8; 32], user: String, packet: bool, pattern: Pattern) -> Self {
+        let mut user_ctx = digest::Context::new(&digest::SHA256);
+        user_ctx.update(user.as_bytes());
         Self {
             cipher: XChaCha20Poly1305::new(key.into()),
             nonce: None,
-            user,
+            user_ctx,
             packet,
             pattern,
         }
@@ -139,15 +141,13 @@ impl Codec {
         }
         Err(bad("Mieru nonce exhausted"))
     }
-    fn seal(&self, nonce: &[u8; 24], data: &[u8]) -> io::Result<Vec<u8>> {
+    fn open_meta(&self, nonce: &[u8; 24], encrypted: &[u8]) -> io::Result<[u8; 32]> {
+        let mut meta = [0u8; 32];
+        meta.copy_from_slice(&encrypted[..32]);
         self.cipher
-            .encrypt(nonce.into(), data)
-            .map_err(|_| bad("Mieru encryption failed"))
-    }
-    fn open(&self, nonce: &[u8; 24], data: &[u8]) -> io::Result<Vec<u8>> {
-        self.cipher
-            .decrypt(nonce.into(), data)
-            .map_err(|_| bad("Mieru authentication failed"))
+            .decrypt_in_place_detached(nonce.into(), &[], &mut meta, Tag::from_slice(&encrypted[32..48]))
+            .map_err(|_| bad("Mieru authentication failed"))?;
+        Ok(meta)
     }
     pub fn encode(&mut self, frame: &Frame) -> io::Result<Vec<u8>> {
         let first = self.nonce.is_none();
@@ -157,8 +157,7 @@ impl Codec {
             if first || self.pattern.nonce_all {
                 self.pattern.nonce(&mut n)?;
             }
-            let mut hash = digest::Context::new(&digest::SHA256);
-            hash.update(self.user.as_bytes());
+            let mut hash = self.user_ctx.clone();
             hash.update(&n[..16]);
             n[20..].copy_from_slice(&hash.finish().as_ref()[..4]);
             self.nonce = Some(n);
@@ -172,24 +171,24 @@ impl Codec {
         } else {
             frame.payload.len()
         };
-        let mut padding = random::<255>()?;
-        for byte in &mut padding {
-            *byte = 32 + *byte % 95;
-        }
-        let rand = random::<2>()?;
-        let budget = if self.packet {
-            1400usize.saturating_sub(88 + length)
+        let (prefix, suffix) = if self.pattern.middle == 0 && self.pattern.end == 0 {
+            (0, 0)
         } else {
-            510
+            let rand = random::<2>()?;
+            let budget = if self.packet {
+                1400usize.saturating_sub(88 + length)
+            } else {
+                510
+            };
+            let prefix = if frame.kind > 5 {
+                (usize::from(rand[0]) % (usize::from(self.pattern.middle) + 1)).min(budget)
+            } else {
+                0
+            };
+            let suffix =
+                (usize::from(rand[1]) % (usize::from(self.pattern.end) + 1)).min(budget - prefix);
+            (prefix, suffix)
         };
-        let prefix = if frame.kind > 5 {
-            usize::from(rand[0]) % (usize::from(self.pattern.middle) + 1)
-        } else {
-            0
-        };
-        let prefix = prefix.min(budget);
-        let suffix =
-            (usize::from(rand[1]) % (usize::from(self.pattern.end) + 1)).min(budget - prefix);
         let mut meta = frame.metadata(suffix as u8)?;
         let mut half = 0;
         if frame.kind > 5 {
@@ -204,20 +203,51 @@ impl Codec {
             meta[29..31].copy_from_slice(&(frame.payload.len() as u16).to_be_bytes());
             meta[31] = self.pattern.rotation;
         }
-        let mut out = Vec::with_capacity(length + 600);
+        let cap = (if explicit { 24 } else { 0 })
+            + 48
+            + prefix
+            + if frame.payload.is_empty() {
+                0
+            } else {
+                length + 16
+            }
+            + suffix;
+        let mut out = Vec::with_capacity(cap);
         if explicit {
             out.extend_from_slice(&nonce);
         }
-        out.extend_from_slice(&self.seal(&nonce, &meta)?);
-        out.extend_from_slice(&padding[..prefix]);
+        let meta_tag = self
+            .cipher
+            .encrypt_in_place_detached((&nonce).into(), &[], &mut meta)
+            .map_err(|_| bad("Mieru encryption failed"))?;
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(&meta_tag);
+        let fill_pad = |out: &mut Vec<u8>, len: usize| {
+            if len == 0 {
+                return;
+            }
+            let start = out.len();
+            out.resize(start + len, 0);
+            rand::Rng::fill(&mut rand::rng(), &mut out[start..]);
+            for byte in &mut out[start..] {
+                *byte = 32 + *byte % 95;
+            }
+        };
+        fill_pad(&mut out, prefix);
         if !frame.payload.is_empty() {
             let n = if self.packet {
                 nonce
             } else {
                 self.increment()?
             };
-            let encrypted = self.seal(&n, &frame.payload)?;
             if low {
+                let mut encrypted = Vec::with_capacity(frame.payload.len() + 16);
+                encrypted.extend_from_slice(&frame.payload);
+                let tag = self
+                    .cipher
+                    .encrypt_in_place_detached((&n).into(), &[], &mut encrypted)
+                    .map_err(|_| bad("Mieru encryption failed"))?;
+                encrypted.extend_from_slice(&tag);
                 out.extend_from_slice(&pattern::encode(
                     &encrypted,
                     self.pattern.mode,
@@ -225,10 +255,16 @@ impl Codec {
                     self.pattern.rotation,
                 )?);
             } else {
-                out.extend_from_slice(&encrypted);
+                let pay_start = out.len();
+                out.extend_from_slice(&frame.payload);
+                let tag = self
+                    .cipher
+                    .encrypt_in_place_detached((&n).into(), &[], &mut out[pay_start..])
+                    .map_err(|_| bad("Mieru encryption failed"))?;
+                out.extend_from_slice(&tag);
             }
         }
-        out.extend_from_slice(&padding[..suffix]);
+        fill_pad(&mut out, suffix);
         Ok(out)
     }
     fn parse(meta: &[u8]) -> io::Result<(Frame, usize, usize, usize)> {
@@ -304,7 +340,7 @@ impl Codec {
         };
         let mut encrypted = [0; 48];
         reader.read_exact(&mut encrypted).await?;
-        let meta = self.open(&nonce, &encrypted)?;
+        let meta = self.open_meta(&nonce, &encrypted)?;
         let (mut frame, len, prefix, suffix) = Self::parse(&meta)?;
         let mut padding = [0; 255];
         reader.read_exact(&mut padding[..prefix]).await?;
@@ -315,7 +351,13 @@ impl Codec {
             if meta[0] == 11 {
                 data = pattern::decode(&data, &meta)?;
             }
-            frame.payload = self.open(&n, &data)?;
+            let body_len = data.len() - 16;
+            let (body, tag) = data.split_at_mut(body_len);
+            self.cipher
+                .decrypt_in_place_detached((&n).into(), &[], body, Tag::from_slice(tag))
+                .map_err(|_| bad("Mieru authentication failed"))?;
+            data.truncate(body_len);
+            frame.payload = data;
         }
         reader.read_exact(&mut padding[..suffix]).await?;
         Ok(frame)
@@ -325,7 +367,7 @@ impl Codec {
             return Err(bad("Mieru invalid datagram size"));
         }
         let nonce: [u8; 24] = packet[..24].try_into().unwrap();
-        let meta = self.open(&nonce, &packet[24..72])?;
+        let meta = self.open_meta(&nonce, &packet[24..72])?;
         let (mut frame, len, prefix, suffix) = Self::parse(&meta)?;
         let wire_len = if len == 0 { 0 } else { len + 16 };
         if packet.len() != 72 + prefix + wire_len + suffix {
@@ -333,11 +375,18 @@ impl Codec {
         }
         if len > 0 {
             let data = &packet[72 + prefix..72 + prefix + wire_len];
-            frame.payload = if meta[0] == 11 {
-                self.open(&nonce, &pattern::decode(data, &meta)?)?
+            let mut buf = if meta[0] == 11 {
+                pattern::decode(data, &meta)?
             } else {
-                self.open(&nonce, data)?
+                data.to_vec()
             };
+            let body_len = buf.len() - 16;
+            let (body, tag) = buf.split_at_mut(body_len);
+            self.cipher
+                .decrypt_in_place_detached((&nonce).into(), &[], body, Tag::from_slice(tag))
+                .map_err(|_| bad("Mieru authentication failed"))?;
+            buf.truncate(body_len);
+            frame.payload = buf;
         }
         Ok(frame)
     }

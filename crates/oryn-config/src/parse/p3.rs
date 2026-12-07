@@ -2,13 +2,15 @@
 //!
 //! feature 关闭时调用方不会进入 [`parse`]，只发出「未编译」警告。
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 
 use base64::Engine;
 use yaml_rust2::Yaml;
 
-use super::proxies::{error, hex, parse_uuid, password_value};
-use super::Builder;
+use super::proxies::{
+    error, parse_sha256_fingerprint, parse_uot_version, parse_uuid, password_value,
+};
+use super::{parse_bounded_int, parse_bps, parse_u64_range, Builder};
 use crate::model::*;
 use crate::yaml::{bool_of, get, int_of, list_of, scalar, str_of};
 use crate::{ConfigError, IpCidr, TargetAddr};
@@ -52,13 +54,10 @@ fn hysteria2(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKin
         // 0 与不写相同，取缺省值：sing-quic hysteria2/client.go 对 0 套用缺省（512 / 1200），
         // mihomo 的字段带 omitempty，0 也按缺省处理（OrynCore#63）。线上上限 2048。
         let size = |key: &str, default: i64| -> Result<u16, ConfigError> {
-            match get(p, key) {
-                None => Ok(default as u16),
-                Some(_) => int_of(p, key)
-                    .filter(|n| (0..=2048).contains(n))
-                    .map(|n| if n == 0 { default } else { n } as u16)
-                    .ok_or_else(|| error(name, "invalid gecko packet size")),
-            }
+            let n = parse_bounded_int(p, key, default, 0, 2048, || {
+                error(name, "invalid gecko packet size")
+            })?;
+            Ok(if n == 0 { default } else { n } as u16)
         };
         let (min, max) = (
             size("obfs-min-packet-size", 512)?,
@@ -158,33 +157,9 @@ fn realm(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<RealmSpec>, Con
         None => (rest, ""),
     };
     let default_port = if tls { 443 } else { 80 };
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
-        let (host, tail) = inner
-            .split_once(']')
-            .ok_or_else(|| error(name, "invalid realm server-url"))?;
-        let port = match tail.strip_prefix(':') {
-            Some(port) => port
-                .parse::<u16>()
-                .map_err(|_| error(name, "invalid realm server-url"))?,
-            None if tail.is_empty() => default_port,
-            None => return Err(error(name, "invalid realm server-url")),
-        };
-        (host.to_string(), port)
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => (
-                host.to_string(),
-                port.parse::<u16>()
-                    .map_err(|_| error(name, "invalid realm server-url"))?,
-            ),
-            None => (authority.to_string(), default_port),
-        }
-    };
-    if host.is_empty()
-        || port == 0
-        || path.contains(['?', '#'])
-        || path.chars().any(|c| c.is_control() || c == ' ')
-    {
+    let (host, port) = crate::addr::split_host_port(authority, Some(default_port))
+        .ok_or_else(|| error(name, "invalid realm server-url"))?;
+    if path.contains(['?', '#']) || path.chars().any(|c| c.is_control() || c == ' ') {
         return Err(error(name, "invalid realm server-url"));
     }
     let realm_id = str_of(opts, "realm-id").unwrap_or_default();
@@ -206,34 +181,13 @@ fn realm(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<RealmSpec>, Con
     }
     let mut stun_servers = Vec::new();
     for item in list_of(opts, "stun-servers") {
-        let item = item.trim();
-        let parsed = if let Some(inner) = item.strip_prefix('[') {
-            match inner.split_once(']') {
-                Some((host, "")) => Some(TargetAddr::from_host(host, 3478)),
-                Some((host, tail)) => tail
-                    .strip_prefix(':')
-                    .and_then(|port| port.parse::<u16>().ok())
-                    .map(|port| TargetAddr::from_host(host, port)),
-                None => None,
-            }
-        } else if item.matches(':').count() > 1 {
-            // 不带括号的 IPv6
-            item.parse::<std::net::IpAddr>()
-                .ok()
-                .map(|ip| TargetAddr::Ip(SocketAddr::new(ip, 3478)))
-        } else {
-            match item.rsplit_once(':') {
-                Some((host, port)) => port
-                    .parse::<u16>()
-                    .ok()
-                    .map(|port| TargetAddr::from_host(host, port)),
-                None => Some(TargetAddr::from_host(item, 3478)),
-            }
-        };
-        match parsed {
-            Some(addr) if !item.is_empty() && addr.port() != 0 => stun_servers.push(addr),
-            _ => return Err(error(name, "invalid realm stun-servers")),
+        let (host, port) = crate::addr::split_host_port(&item, Some(3478))
+            .ok_or_else(|| error(name, "invalid realm stun-servers"))?;
+        // 裸 IPv6 必须是合法 IP 地址（避免把含多个冒号的非法主机名当作地址）。
+        if host.contains(':') && host.parse::<std::net::IpAddr>().is_err() {
+            return Err(error(name, "invalid realm stun-servers"));
         }
+        stun_servers.push(TargetAddr::from_host(host, port));
     }
     if stun_servers.is_empty() {
         return Err(error(name, "realm requires stun-servers"));
@@ -244,13 +198,7 @@ fn realm(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<RealmSpec>, Con
         ));
         stun_servers.truncate(REALM_MAX_STUN_SERVERS);
     }
-    let fingerprint = match str_of(opts, "fingerprint") {
-        Some(s) => Some(
-            hex::<32>(&s.replace(':', ""))
-                .ok_or_else(|| error(name, "invalid realm SHA-256 fingerprint"))?,
-        ),
-        None => None,
-    };
+    let fingerprint = parse_sha256_fingerprint(opts, name, "invalid realm SHA-256 fingerprint")?;
     Ok(Some(RealmSpec {
         tls,
         host: host.to_ascii_lowercase(),
@@ -387,11 +335,14 @@ fn tuic(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, C
     }
     // 与 mihomo 一致：版本缺省（或 0）为旧版 1，只接受 1 和 2
     let udp_over_stream = if bool_of(p, "udp-over-stream").unwrap_or(false) {
-        match get(p, "udp-over-stream-version").map(|_| int_of(p, "udp-over-stream-version")) {
-            None | Some(Some(0)) | Some(Some(1)) => Some(1),
-            Some(Some(2)) => Some(2),
-            Some(_) => return Err(error(name, "invalid udp-over-stream-version")),
-        }
+        Some(parse_uot_version(
+            p,
+            name,
+            "udp-over-stream-version",
+            1,
+            true,
+            "invalid udp-over-stream-version",
+        )?)
     } else {
         None
     };
@@ -423,42 +374,27 @@ fn tuic(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKind>, C
         }
         _ => return Err(error(name, "invalid congestion-controller")),
     };
-    let heartbeat_ms = match get(p, "heartbeat-interval") {
-        None => 10_000,
-        Some(_) => {
-            let n = int_of(p, "heartbeat-interval").unwrap_or(-1);
-            if n == 0 {
-                10_000
-            } else if (1000..=60_000).contains(&n) {
-                n as u64
-            } else {
-                return Err(error(name, "invalid heartbeat-interval"));
-            }
-        }
+    let heartbeat_ms = match parse_bounded_int(p, "heartbeat-interval", 10_000, 0, 60_000, || {
+        error(name, "invalid heartbeat-interval")
+    })? {
+        0 => 10_000,
+        n if n >= 1000 => n as u64,
+        _ => return Err(error(name, "invalid heartbeat-interval")),
     };
-    let max_udp_packet = match get(p, "max-udp-relay-packet-size") {
-        None => 1500,
-        Some(_) => {
-            let n = int_of(p, "max-udp-relay-packet-size").unwrap_or(-1);
-            if !(1..=2048).contains(&n) {
-                return Err(error(name, "invalid max-udp-relay-packet-size"));
-            }
+    let max_udp_packet = parse_bounded_int(p, "max-udp-relay-packet-size", 1500, 1, 2048, || {
+        error(name, "invalid max-udp-relay-packet-size")
+    })? as usize;
+    let max_streams = {
+        let n = parse_bounded_int(p, "max-open-streams", 128, 1, i64::MAX, || {
+            error(name, "invalid max-open-streams")
+        })?;
+        if n > 128 {
+            b.warn(format!("proxy {name}: max-open-streams is clamped to 128"));
+            128
+        } else {
             n as usize
         }
     };
-    let mut max_streams = 128usize;
-    if get(p, "max-open-streams").is_some() {
-        let n = int_of(p, "max-open-streams").unwrap_or(-1);
-        if n < 1 {
-            return Err(error(name, "invalid max-open-streams"));
-        }
-        if n > 128 {
-            b.warn(format!("proxy {name}: max-open-streams is clamped to 128"));
-            max_streams = 128;
-        } else {
-            max_streams = n as usize;
-        }
-    }
     Ok(Some(OutboundKind::Tuic(TuicSpec {
         server: super::proxies::server(p, name)?,
         uuid,
@@ -548,33 +484,18 @@ fn wireguard(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKin
         std::net::IpAddr::V6(v6) => (v6, prefix),
         std::net::IpAddr::V4(_) => unreachable!("ipv6 field is IPv6"),
     });
-    let mtu = match get(p, "mtu") {
-        None => 1280,
-        Some(_) => {
-            let n = int_of(p, "mtu").unwrap_or(-1);
-            if !(1280..=1420).contains(&n) {
-                return Err(error(name, "invalid mtu"));
-            }
-            n as u16
-        }
-    };
-    let keepalive_secs = match get(p, "persistent-keepalive") {
-        None => 0,
-        Some(_) => {
-            let n = int_of(p, "persistent-keepalive").unwrap_or(-1);
-            if !(0..=65535).contains(&n) {
-                return Err(error(name, "invalid persistent-keepalive"));
-            }
-            let mut n = n as u16;
-            if (1..10).contains(&n) {
-                b.warn(format!(
-                    "proxy {name}: persistent-keepalive is clamped to 10 seconds"
-                ));
-                n = 10;
-            }
-            n
-        }
-    };
+    let mtu = parse_bounded_int(p, "mtu", 1280, 1280, 1420, || {
+        error(name, "invalid mtu")
+    })? as u16;
+    let mut keepalive_secs = parse_bounded_int(p, "persistent-keepalive", 0, 0, 65535, || {
+        error(name, "invalid persistent-keepalive")
+    })? as u16;
+    if (1..10).contains(&keepalive_secs) {
+        b.warn(format!(
+            "proxy {name}: persistent-keepalive is clamped to 10 seconds"
+        ));
+        keepalive_secs = 10;
+    }
     let remote_dns = bool_of(p, "remote-dns-resolve").unwrap_or(false);
     let dns = if remote_dns {
         let list = list_of(p, "dns");
@@ -594,20 +515,16 @@ fn wireguard(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKin
         }
         Vec::new()
     };
-    let refresh_secs = match get(p, "refresh-server-ip-interval") {
-        None => None,
-        Some(_) => {
-            let n = int_of(p, "refresh-server-ip-interval").unwrap_or(-1);
-            if n == 0 {
-                None
-            } else if (10..=86_400).contains(&n) {
-                Some(n as u64)
-            } else {
-                return Err(error(
-                    name,
-                    "refresh-server-ip-interval must be 0 or 10 to 86400",
-                ));
-            }
+    let refresh_secs = match parse_bounded_int(p, "refresh-server-ip-interval", 0, 0, 86_400, || {
+        error(name, "refresh-server-ip-interval must be 0 or 10 to 86400")
+    })? {
+        0 => None,
+        n if n >= 10 => Some(n as u64),
+        _ => {
+            return Err(error(
+                name,
+                "refresh-server-ip-interval must be 0 or 10 to 86400",
+            ))
         }
     };
     let tcp_buffers = wg_tcp_buffers(p, name)?;
@@ -631,16 +548,10 @@ fn wireguard(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<OutboundKin
 fn wg_tcp_buffers(p: &Yaml, name: &str) -> Result<WireGuardTcpBuffers, ConfigError> {
     type B = WireGuardTcpBuffers;
     let size = |key: &str, default: usize, min: usize, max: usize| -> Result<usize, ConfigError> {
-        match get(p, key) {
-            None => Ok(default),
-            Some(_) => match int_of(p, key) {
-                Some(n) if n >= min as i64 && n <= max as i64 => Ok(n as usize),
-                _ => Err(error(
-                    name,
-                    &format!("{key} must be an integer from {min} to {max}"),
-                )),
-            },
-        }
+        parse_bounded_int(p, key, default as i64, min as i64, max as i64, || {
+            error(name, &format!("{key} must be an integer from {min} to {max}"))
+        })
+        .map(|n| n as usize)
     };
     let rx = size("tcp-rx-buffer", B::RX_DEFAULT, B::RX_MIN, B::BUFFER_MAX)?;
     let tx = size("tcp-tx-buffer", B::TX_DEFAULT, B::TX_MIN, B::BUFFER_MAX)?;
@@ -664,14 +575,9 @@ fn amnezia(p: &Yaml, name: &str, b: &mut Builder) -> Result<Option<AmneziaSpec>,
         }
     }
     let number = |key: &str, default: i64, min: i64, max: i64| -> Result<i64, ConfigError> {
-        let n = match get(opts, key) {
-            None => default,
-            Some(_) => int_of(opts, key).ok_or_else(|| error(name, "invalid AmneziaWG option"))?,
-        };
-        if !(min..=max).contains(&n) {
-            return Err(error(name, "invalid AmneziaWG option"));
-        }
-        Ok(n)
+        parse_bounded_int(opts, key, default, min, max, || {
+            error(name, "invalid AmneziaWG option")
+        })
     };
     let jc = number("jc", 4, 0, 128)?;
     let jmin = number("jmin", 40, 0, 1280)?;
@@ -755,42 +661,14 @@ fn hop_interval(p: &Yaml, name: &str, b: &mut Builder) -> Result<(u64, u64), Con
     let Some(raw) = get(p, "hop-interval").and_then(scalar) else {
         return Ok((30, 30));
     };
-    let raw = raw.trim();
-    if raw.contains(',') {
-        return Err(error(name, "invalid hop-interval"));
-    }
-    let (min, max) = if let Some((a, btxt)) = raw.split_once('-') {
-        let min: u64 = a
-            .trim()
-            .parse()
-            .map_err(|_| error(name, "invalid hop-interval"))?;
-        let max: u64 = btxt
-            .trim()
-            .parse()
-            .map_err(|_| error(name, "invalid hop-interval"))?;
-        if min == 0 || max == 0 || min > max {
-            return Err(error(name, "invalid hop-interval"));
-        }
-        (min, max)
-    } else {
-        let n: u64 = raw
-            .parse()
-            .map_err(|_| error(name, "invalid hop-interval"))?;
-        if n == 0 {
-            return Err(error(name, "invalid hop-interval"));
-        }
-        (n, n)
-    };
-    let mut min = min;
-    let mut max = max;
+    let (mut min, mut max) = parse_u64_range(&raw, 1, u64::MAX)
+        .ok_or_else(|| error(name, "invalid hop-interval"))?;
     if min < 5 {
         b.warn(format!(
             "proxy {name}: hop-interval is clamped to 5 seconds"
         ));
         min = 5;
-        if max < 5 {
-            max = 5;
-        }
+        max = max.max(5);
     }
     Ok((min, max))
 }
@@ -807,30 +685,6 @@ fn bandwidth(p: &Yaml, name: &str, key: &str) -> Result<Option<u64>, ConfigError
         return Err(error(name, "bandwidth exceeds 1000 Mbps"));
     }
     Ok(Some(bits / 8))
-}
-
-fn parse_bps(raw: &str) -> Result<u64, ()> {
-    let s = raw
-        .split_whitespace()
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
-    if split == 0 {
-        return Err(());
-    }
-    let num: f64 = s[..split].parse().map_err(|_| ())?;
-    if !num.is_finite() || num < 0.0 {
-        return Err(());
-    }
-    let unit = s[split..].trim_end_matches("/s");
-    let mult = match unit {
-        "" | "mbps" => 1_000_000.0,
-        "bps" => 1.0,
-        "kbps" => 1_000.0,
-        "gbps" => 1_000_000_000.0,
-        _ => return Err(()),
-    };
-    Ok((num * mult) as u64)
 }
 
 fn quic_tls(p: &Yaml, name: &str, b: &mut Builder) -> Result<TlsSpec, ConfigError> {
@@ -861,13 +715,7 @@ fn quic_tls_alpn(
     {
         return Err(error(name, "invalid ALPN"));
     }
-    let fingerprint = match str_of(p, "fingerprint") {
-        Some(s) => Some(
-            hex::<32>(&s.replace(':', ""))
-                .ok_or_else(|| error(name, "invalid SHA-256 fingerprint"))?,
-        ),
-        None => None,
-    };
+    let fingerprint = parse_sha256_fingerprint(p, name, "invalid SHA-256 fingerprint")?;
     Ok(TlsSpec {
         sni: str_of(p, "sni").or_else(|| str_of(p, "servername")),
         skip_cert_verify: bool_of(p, "skip-cert-verify").unwrap_or(false),
@@ -900,7 +748,7 @@ fn wg_key(
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
-    if !required && key == "pre-shared-key" && bytes.iter().all(|b| *b == 0) {
+    if !required && key == "pre-shared-key" && out == [0u8; 32] {
         return Ok(None);
     }
     Ok(Some(out))
@@ -915,33 +763,10 @@ fn iface_addr(
     let Some(text) = str_of(p, key) else {
         return Ok(None);
     };
-    let (addr, prefix) = if let Some((ip, pref)) = text.split_once('/') {
-        let prefix: u8 = pref
-            .parse()
-            .map_err(|_| error(name, "invalid interface address"))?;
-        (ip, Some(prefix))
-    } else {
-        (text.as_str(), None)
-    };
-    if v4 {
-        let ip: Ipv4Addr = addr
-            .parse()
-            .map_err(|_| error(name, "invalid interface address"))?;
-        let prefix = prefix.unwrap_or(32);
-        if prefix > 32 {
-            return Err(error(name, "invalid interface address"));
-        }
-        Ok(Some((ip.into(), prefix)))
-    } else {
-        let ip: Ipv6Addr = addr
-            .parse()
-            .map_err(|_| error(name, "invalid interface address"))?;
-        let prefix = prefix.unwrap_or(128);
-        if prefix > 128 {
-            return Err(error(name, "invalid interface address"));
-        }
-        Ok(Some((ip.into(), prefix)))
-    }
+    let cidr = IpCidr::parse(&text)
+        .filter(|c| c.is_ipv4() == v4)
+        .ok_or_else(|| error(name, "invalid interface address"))?;
+    Ok(Some((cidr.addr(), cidr.prefix())))
 }
 
 fn reserved(p: &Yaml, name: &str) -> Result<[u8; 3], ConfigError> {
@@ -981,18 +806,14 @@ fn reserved(p: &Yaml, name: &str) -> Result<[u8; 3], ConfigError> {
 }
 
 fn parse_dns_server(text: &str) -> Result<SocketAddr, ()> {
-    if let Ok(addr) = text.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    if let Ok(ip) = text.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, 53));
-    }
-    Err(())
+    let (host, port) = crate::addr::split_host_port(text, Some(53)).ok_or(())?;
+    let ip = host.parse::<std::net::IpAddr>().map_err(|_| ())?;
+    Ok(SocketAddr::new(ip, port))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bps;
+    use crate::parse::parse_bps;
 
     #[test]
     fn bandwidth_units() {

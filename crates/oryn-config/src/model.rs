@@ -576,16 +576,6 @@ pub enum SnellVersion {
     V6,
 }
 
-impl SnellVersion {
-    pub const fn as_u8(self) -> u8 {
-        match self {
-            Self::V4 => 4,
-            Self::V5 => 5,
-            Self::V6 => 6,
-        }
-    }
-}
-
 /// Snell v4 / v5 的混淆层配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnellObfs {
@@ -1196,10 +1186,6 @@ impl DnsProto {
             DnsProto::Https | DnsProto::H3 => 443,
         }
     }
-
-    pub fn is_encrypted(self) -> bool {
-        !matches!(self, DnsProto::Udp | DnsProto::Tcp)
-    }
 }
 
 /// 查询发往该服务器时使用的出站。
@@ -1520,10 +1506,8 @@ impl MitmSpec {
             if item.is_empty() || item.starts_with('-') {
                 return false;
             }
-            let wanted = item
-                .rsplit_once(':')
-                .and_then(|(host, raw)| raw.parse::<u16>().ok().filter(|_| !host.is_empty()))
-                .unwrap_or(443);
+            let wanted = crate::addr::split_host_port_allow_zero(item)
+                .map_or(443, |(_, port)| port);
             wanted == 0 || wanted == port
         })
     }

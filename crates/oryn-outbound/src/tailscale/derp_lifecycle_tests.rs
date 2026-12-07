@@ -52,6 +52,7 @@ fn pipeline(flush_pending: bool) -> (Relay, DuplexStream, Arc<AtomicBool>) {
     let blocked = Arc::new(AtomicBool::new(false));
     let routes = BTreeMap::from([(endpoint(0), (1, [7; 32]))]);
     let (incoming_tx, incoming) = mpsc::channel(QUEUE);
+    let closed = tokio_util::sync::CancellationToken::new();
     let (tx, tasks) = start_region(
         Box::new(Backpressure {
             io,
@@ -61,6 +62,7 @@ fn pipeline(flush_pending: bool) -> (Relay, DuplexStream, Arc<AtomicBool>) {
         incoming_tx,
         BTreeMap::from([([7; 32], endpoint(0))]),
         routes.clone(),
+        closed.clone(),
     );
     (
         Relay {
@@ -68,6 +70,7 @@ fn pipeline(flush_pending: bool) -> (Relay, DuplexStream, Arc<AtomicBool>) {
             senders: BTreeMap::from([(1, tx)]),
             direct: BTreeMap::new(),
             incoming: Mutex::new(incoming),
+            closed,
             _tasks: tasks,
         },
         peer,

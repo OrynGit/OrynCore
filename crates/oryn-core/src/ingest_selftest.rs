@@ -21,6 +21,7 @@ use crate::context::EngineCtx;
 pub const SOURCE: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 250);
 const PAYLOAD: usize = 3900;
 const RUN: Duration = Duration::from_secs(6);
+const MAX_CAPTURE_PACKETS: usize = 4096;
 
 thread_local! {
     static CAPTURE: RefCell<Option<VecDeque<Vec<u8>>>> = const { RefCell::new(None) };
@@ -34,7 +35,9 @@ pub fn capture(out: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
         let mut rest = Vec::with_capacity(out.len());
         for packet in out {
             if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[16..20] == SOURCE.octets() {
-                queue.push_back(packet);
+                if queue.len() < MAX_CAPTURE_PACKETS {
+                    queue.push_back(packet);
+                }
             } else {
                 rest.push(packet);
             }
@@ -56,11 +59,19 @@ fn thread_cpu_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+struct CaptureGuard;
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 pub async fn run(ctx: Rc<EngineCtx>) {
     tokio::time::sleep(Duration::from_secs(3)).await;
     CAPTURE.with(|slot| *slot.borrow_mut() = Some(VecDeque::new()));
+    let _guard = CaptureGuard;
     let result = upload(&ctx).await;
-    CAPTURE.with(|slot| *slot.borrow_mut() = None);
+    drop(_guard);
     let json = match result {
         Ok(value) => value,
         Err(e) => serde_json::json!({ "error": e }),

@@ -82,10 +82,33 @@ fn status_of(e: &EngineError) -> i32 {
     }
 }
 
+fn make_c_string(s: &str) -> Result<CString, std::ffi::NulError> {
+    if !s.contains('\0') {
+        CString::new(s)
+    } else {
+        CString::new(s.replace('\0', " "))
+    }
+}
+
 fn to_c_string(s: &str) -> *mut c_char {
-    CString::new(s.replace('\0', " "))
+    make_c_string(s)
         .map(CString::into_raw)
         .unwrap_or(ptr::null_mut())
+}
+
+fn peek_prestart_cmd(req: &[u8]) -> Option<&'static str> {
+    if req.len() > 256
+        && !req.windows(22).any(|w| w == b"virtual_interface_plan")
+        && !req.windows(17).any(|w| w == b"startup_downloads")
+    {
+        return None;
+    }
+    let v = serde_json::from_slice::<serde_json::Value>(req).ok()?;
+    match v.get("cmd").and_then(|c| c.as_str()) {
+        Some("virtual_interface_plan") => Some("virtual_interface_plan"),
+        Some("startup_downloads") => Some("startup_downloads"),
+        _ => None,
+    }
 }
 
 unsafe fn write_error(out: *mut *mut c_char, msg: &str) {
@@ -156,7 +179,7 @@ pub extern "C" fn oryn_set_log_callback(callback: OrynLogFn, context: *mut c_voi
                 log::Level::Debug => 4,
                 log::Level::Trace => 5,
             };
-            if let Ok(c) = CString::new(msg.replace('\0', " ")) {
+            if let Ok(c) = make_c_string(msg) {
                 unsafe { cb(ctx.0, level, c.as_ptr()) };
             }
         }))),
@@ -177,7 +200,7 @@ pub unsafe extern "C" fn oryn_set_socket_protect_callback(
     callback: OrynSocketProtectFn,
     context: *mut c_void,
 ) {
-    oryn_udp::set_socket_protect_callback(callback, context);
+    guard((), || oryn_udp::set_socket_protect_callback(callback, context));
 }
 
 #[no_mangle]
@@ -194,6 +217,10 @@ pub unsafe extern "C" fn oryn_engine_create(
             *status = s;
         }
     };
+    set_status(ORYN_ERR_INTERNAL);
+    if !error_message.is_null() {
+        *error_message = ptr::null_mut();
+    }
     guard(ptr::null_mut(), || {
         let (Some(cfg), Some(opts)) = (bytes(config, config_len), bytes(options, options_len))
         else {
@@ -241,7 +268,7 @@ pub unsafe extern "C" fn oryn_engine_start(
         };
         match g.start_utun(fd) {
             Ok(()) => {
-                *e.handle.write().unwrap() = g.handle();
+                *e.handle.write().unwrap_or_else(|p| p.into_inner()) = g.handle();
                 ORYN_OK
             }
             Err(err) => {
@@ -268,7 +295,7 @@ pub unsafe extern "C" fn oryn_engine_start_proxy(
         };
         match g.start_proxy_only() {
             Ok(()) => {
-                *e.handle.write().unwrap() = g.handle();
+                *e.handle.write().unwrap_or_else(|p| p.into_inner()) = g.handle();
                 ORYN_OK
             }
             Err(err) => {
@@ -302,17 +329,28 @@ pub unsafe extern "C" fn oryn_engine_command(
         let Some(req) = bytes(request, request_len) else {
             return to_c_string(r#"{"error":"request is a null pointer"}"#);
         };
-        let cmd = serde_json::from_slice::<serde_json::Value>(req).ok().and_then(|v| v["cmd"].as_str().map(str::to_owned));
-        if cmd.as_deref() == Some("virtual_interface_plan") {
-            return to_c_string(&engine.as_ref().map(|e| e.virtual_interface_plan.clone()).unwrap_or(serde_json::json!({"error":"invalid engine"})).to_string());
-        }
-        // 启动前即可查询，不等待（也不需要）事件循环。
-        if cmd.as_deref() == Some("startup_downloads") {
-            return to_c_string(&engine.as_ref().map(|e| serde_json::json!({"proxy_providers": e.startup_downloads})).unwrap_or(serde_json::json!({"error":"invalid engine"})).to_string());
+        if let Some(cmd) = peek_prestart_cmd(req) {
+            if cmd == "virtual_interface_plan" {
+                return to_c_string(
+                    &engine
+                        .as_ref()
+                        .map(|e| e.virtual_interface_plan.clone())
+                        .unwrap_or(serde_json::json!({"error":"invalid engine"}))
+                        .to_string(),
+                );
+            }
+            // 启动前即可查询，不等待（也不需要）事件循环。
+            return to_c_string(
+                &engine
+                    .as_ref()
+                    .map(|e| serde_json::json!({"proxy_providers": e.startup_downloads}))
+                    .unwrap_or(serde_json::json!({"error":"invalid engine"}))
+                    .to_string(),
+            );
         }
         let handle = engine
             .as_ref()
-            .and_then(|e| e.handle.read().ok().and_then(|h| h.clone()));
+            .and_then(|e| e.handle.read().unwrap_or_else(|p| p.into_inner()).clone());
         to_c_string(&run_command(handle.as_ref(), req).to_string())
     })
 }
@@ -322,12 +360,8 @@ pub unsafe extern "C" fn oryn_engine_command(
 pub unsafe extern "C" fn oryn_engine_stop(engine: *mut OrynEngine) {
     let Some(e) = engine.as_ref() else { return };
     guard((), || {
-        if let Ok(mut h) = e.handle.write() {
-            *h = None;
-        }
-        if let Ok(mut g) = e.engine.lock() {
-            g.stop();
-        }
+        *e.handle.write().unwrap_or_else(|p| p.into_inner()) = None;
+        e.engine.lock().unwrap_or_else(|p| p.into_inner()).stop();
     })
 }
 

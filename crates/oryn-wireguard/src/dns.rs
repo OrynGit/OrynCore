@@ -22,7 +22,11 @@ pub fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + name.len() + 6);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-    for label in name.trim_end_matches('.').split('.') {
+    for label in name
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|l| !l.is_empty())
+    {
         let label = &label.as_bytes()[..label.len().min(63)];
         out.push(label.len() as u8);
         out.extend_from_slice(label);
@@ -42,34 +46,40 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
     for _ in 0..128 {
         let len = *buf.get(pos)?;
         if len & 0xC0 == 0xC0 {
-            buf.get(pos + 1)?;
-            return Some(pos + 2);
+            buf.get(pos.checked_add(1)?)?;
+            return pos.checked_add(2);
         }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        pos = pos.checked_add(1 + usize::from(len))?;
         if len == 0 {
-            return Some(pos + 1);
+            return Some(pos);
         }
-        pos += 1 + usize::from(len);
     }
     None
 }
 
-/// 响应中的 A / AAAA 地址；不是响应或解析失败返回 None。
-pub fn parse_ips(buf: &[u8]) -> Option<Vec<IpAddr>> {
-    if buf.len() < HEADER || buf[2] & 0x80 == 0 {
+/// 解析响应中的 RCODE 与 A / AAAA 地址；不是响应、已截断或解析失败返回 None。
+pub fn parse_answer(buf: &[u8]) -> Option<(u8, Vec<IpAddr>)> {
+    if buf.len() < HEADER || buf[2] & 0x80 == 0 || buf[2] & 0x02 != 0 {
         return None;
     }
-    let qd = usize::from(u16::from_be_bytes([buf[4], buf[5]]));
-    let an = usize::from(u16::from_be_bytes([buf[6], buf[7]]));
+    let read16 = |p: usize| Some(u16::from_be_bytes([*buf.get(p)?, *buf.get(p + 1)?]));
+    let qd = usize::from(read16(4)?);
+    let an = usize::from(read16(6)?);
     let mut pos = HEADER;
     for _ in 0..qd {
-        pos = skip_name(buf, pos)? + 4;
+        pos = skip_name(buf, pos)?.checked_add(4)?;
     }
     let mut ips = Vec::new();
     for _ in 0..an {
         let p = skip_name(buf, pos)?;
-        let rtype = u16::from_be_bytes([*buf.get(p)?, *buf.get(p + 1)?]);
-        let len = usize::from(u16::from_be_bytes([*buf.get(p + 8)?, *buf.get(p + 9)?]));
-        let data = buf.get(p + 10..p + 10 + len)?;
+        let rtype = read16(p)?;
+        let len = usize::from(read16(p.checked_add(8)?)?);
+        let start = p.checked_add(10)?;
+        let end = start.checked_add(len)?;
+        let data = buf.get(start..end)?;
         match (rtype, len) {
             (TYPE_A, 4) => ips.push(IpAddr::V4(Ipv4Addr::new(
                 data[0], data[1], data[2], data[3],
@@ -80,9 +90,14 @@ pub fn parse_ips(buf: &[u8]) -> Option<Vec<IpAddr>> {
             }
             _ => {}
         }
-        pos = p + 10 + len;
+        pos = end;
     }
-    Some(ips)
+    Some((buf[3] & 0x0f, ips))
+}
+
+/// 响应中的 A / AAAA 地址；不是响应或解析失败返回 None。
+pub fn parse_ips(buf: &[u8]) -> Option<Vec<IpAddr>> {
+    parse_answer(buf).map(|(_, ips)| ips)
 }
 
 #[cfg(test)]

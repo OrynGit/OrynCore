@@ -69,10 +69,8 @@ pub(crate) fn parse_server(s: &str, b: &Builder) -> Result<ServerSpec, String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
-    let (host, port) = split_host_port(authority)?;
-    if host.is_empty() {
-        return Err(format!("`{raw}` has no host"));
-    }
+    let (host, port) = crate::addr::split_host_port(authority, Some(proto.default_port()))
+        .ok_or_else(|| format!("invalid address `{authority}`"))?;
     let is_ip = host.parse::<IpAddr>().is_ok();
     if !is_ip && !host.contains('.') {
         return Err(format!("`{raw}` has an invalid host"));
@@ -81,7 +79,7 @@ pub(crate) fn parse_server(s: &str, b: &Builder) -> Result<ServerSpec, String> {
         raw: raw.clone(),
         proto,
         host: host.to_ascii_lowercase(),
-        port: port.unwrap_or_else(|| proto.default_port()),
+        port,
         path: match proto {
             DnsProto::Https | DnsProto::H3 if path.is_empty() || path == "/" => "/dns-query".into(),
             DnsProto::Https | DnsProto::H3 => path.to_string(),
@@ -135,29 +133,11 @@ pub(crate) fn parse_server(s: &str, b: &Builder) -> Result<ServerSpec, String> {
     Ok(spec)
 }
 
-fn split_host_port(authority: &str) -> Result<(String, Option<u16>), String> {
-    let port = |p: &str| {
-        p.parse::<u16>()
-            .map_err(|_| format!("invalid port in `{authority}`"))
-    };
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (host, after) = rest
-            .split_once(']')
-            .ok_or_else(|| format!("invalid address `{authority}`"))?;
-        let p = match after.strip_prefix(':') {
-            Some(p) => Some(port(p)?),
-            None if after.is_empty() => None,
-            None => return Err(format!("invalid address `{authority}`")),
-        };
-        return Ok((host.to_string(), p));
-    }
-    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Ok((authority.to_string(), None));
-    }
-    match authority.rsplit_once(':') {
-        Some((h, p)) => Ok((h.to_string(), Some(port(p)?))),
-        None => Ok((authority.to_string(), None)),
-    }
+fn is_tailscale_dns(s: &str) -> bool {
+    let s = s.trim();
+    s.get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("tailscale://"))
+        || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ts://"))
 }
 
 struct DnsBuilder<'a> {
@@ -205,14 +185,13 @@ pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<DnsSpec, ConfigError
     // 私域 DNS 错误不能被当成普通兼容警告后退到公网。
     fn validate(value: &Yaml, b: &Builder) -> Result<(), ConfigError> {
         match value {
-            Yaml::String(s) if s.starts_with("tailscale://") || s.starts_with("ts://") => {
+            Yaml::String(s) if is_tailscale_dns(s) => {
                 parse_server(s, b).map_err(ConfigError)?;
             }
             Yaml::Array(items) => {
-                let ts = items.iter().any(|v| {
-                    v.as_str()
-                        .is_some_and(|s| s.starts_with("tailscale://") || s.starts_with("ts://"))
-                });
+                let ts = items
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(is_tailscale_dns));
                 if ts && items.len() != 1 {
                     return Err(ConfigError(
                         "Tailscale DNS cannot be mixed with fallback servers".into(),
@@ -234,7 +213,7 @@ pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<DnsSpec, ConfigError
     validate(d, b)?;
     if list_of(d, "default-nameserver")
         .iter()
-        .any(|s| s.starts_with("ts://") || s.starts_with("tailscale://"))
+        .any(|s| is_tailscale_dns(s))
     {
         return Err(ConfigError(
             "Tailscale DNS cannot be used for bootstrap".into(),
@@ -410,16 +389,8 @@ pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<DnsSpec, ConfigError
         }
         if value.to_ascii_lowercase().starts_with("geosite:") {
             db.b.warn("dns fake-ip-filter geosite is not supported");
-        } else if value == "*" {
-            fake_ip_filter.push(FakeIpFilter::Glob("*".into()));
-        } else if let Some(rest) = value.strip_prefix("+.") {
-            if rest.contains('*') {
-                fake_ip_filter.push(FakeIpFilter::Glob(format!("*.{rest}")));
-            } else if let Some(pattern) = DomainPattern::parse(value) {
-                fake_ip_filter.push(FakeIpFilter::Domain(pattern));
-            }
-        } else if let Some(pattern) = DomainPattern::parse(value) {
-            fake_ip_filter.push(FakeIpFilter::Domain(pattern));
+        } else if let Some(entry) = super::parse_fake_ip_filter_entry(value) {
+            fake_ip_filter.push(entry);
         }
     }
     let fake_ip_filter_mode = match str_of(d, "fake-ip-filter-mode")
@@ -532,7 +503,7 @@ fn forward_rule(line: &str, db: &mut DnsBuilder) -> Result<Option<ForwardRule>, 
         "DOMAIN-KEYWORD" => ForwardMatch::DomainKeyword(value.to_ascii_lowercase()),
         "DOMAIN-WILDCARD" => ForwardMatch::DomainWildcard(value.to_ascii_lowercase()),
         "DOMAIN-REGEX" => {
-            regex::Regex::new(&value).map_err(|_| format!("invalid regex `{value}`"))?;
+            super::bounded_regex(&value).map_err(|_| format!("invalid regex `{value}`"))?;
             ForwardMatch::DomainRegex(value)
         }
         "RULE-SET" => match db.b.provider_names.get(&value) {

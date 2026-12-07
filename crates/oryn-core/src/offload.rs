@@ -24,15 +24,14 @@ use std::task::{Context, Poll, Waker};
 
 use oryn_outbound::BoxStream;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
+
+use crate::relay::AdaptiveReadBuf;
 
 /// 从出站流读出的累计字节超过这么多后卸载。
 pub const PROMOTE_BYTES: u64 = 512 * 1024;
 /// 单块大小。
 const CHUNK: usize = 64 * 1024;
-/// 直连阶段（未卸载前）的初始读缓冲与上限；卸载后立即释放，改由 `PipeEnd` 零拷贝交付块。
-const DIRECT_BUF_INIT: usize = 4 * 1024;
-const DIRECT_BUF_MAX: usize = CHUNK;
 /// 每方向最多排队的字节数。
 const QUEUE_CAP: usize = 128 * 1024;
 /// 全局块缓冲池最多保留的块数（≈ 2 MiB）。
@@ -116,6 +115,8 @@ struct Shared {
     writer: Notify,
     /// 唤醒读任务：队列腾出了空间或关闭。
     reader: Notify,
+    /// 事件循环侧丢弃或出错时的取消信号：立刻打断工作线程里阻塞中的 `read_buf`/`write_all`。
+    cancel: watch::Sender<bool>,
 }
 
 impl Shared {
@@ -128,6 +129,7 @@ impl Shared {
         state.writer_waiting = false;
         let wakers = (state.read_waker.take(), state.write_waker.take());
         drop(state);
+        let _ = self.cancel.send(true);
         self.reader.notify_one();
         self.writer.notify_one();
         wake_all(wakers);
@@ -167,8 +169,8 @@ impl PipeEnd {
             }
             return Poll::Ready(Ok(Some((chunk, offset))));
         }
-        if let Some((kind, message)) = state.error.take() {
-            return Poll::Ready(Err(io::Error::new(kind, message)));
+        if let Some((kind, message)) = &state.error {
+            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
         }
         if state.remote_eof {
             return Poll::Ready(Ok(None));
@@ -205,8 +207,8 @@ impl PipeEnd {
             }
             return Poll::Ready(Ok(()));
         }
-        if let Some((kind, message)) = state.error.take() {
-            return Poll::Ready(Err(io::Error::new(kind, message)));
+        if let Some((kind, message)) = &state.error {
+            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
         }
         if state.remote_eof {
             return Poll::Ready(Ok(()));
@@ -221,8 +223,8 @@ impl PipeEnd {
         }
         {
             let mut state = self.shared.state.lock().unwrap();
-            if let Some((kind, message)) = state.error.take() {
-                return Poll::Ready(Err(io::Error::new(kind, message)));
+            if let Some((kind, message)) = &state.error {
+                return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
             }
             if state.local_shutdown {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -269,13 +271,16 @@ impl Drop for PipeEnd {
         state.local_dropped = true;
         state.reader_waiting = false;
         state.writer_waiting = false;
-        // 丢弃没读走的数据，块还给池
-        let leftover: Vec<Vec<u8>> = state.from_remote.drain(..).map(|(c, _)| c).collect();
+        // 丢弃没读走/没写完的数据，块还给池
+        let mut leftover: Vec<Vec<u8>> = state.from_remote.drain(..).map(|(c, _)| c).collect();
         state.from_remote_bytes = 0;
+        leftover.extend(state.to_remote.drain(..));
+        state.to_remote_bytes = 0;
         drop(state);
         for chunk in leftover {
             give_chunk(chunk);
         }
+        let _ = self.shared.cancel.send(true);
         self.shared.writer.notify_one();
         self.shared.reader.notify_one();
     }
@@ -283,6 +288,7 @@ impl Drop for PipeEnd {
 
 /// 工作线程：把写队列里的块依次写到出站流（队列空时 flush）。
 async fn writer_task<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut remote: W) {
+    let mut cancel = shared.cancel.subscribe();
     // 卸载前事件循环线程可能已经写进出站流内部缓冲但没 flush，先刷出去
     let mut need_flush = true;
     loop {
@@ -315,36 +321,62 @@ async fn writer_task<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut remote: W) 
             }
         };
         if let Some(chunk) = chunk {
-            if let Err(e) = remote.write_all(&chunk).await {
-                give_chunk(chunk);
+            let res = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&c| c) => {
+                    give_chunk(chunk);
+                    return;
+                }
+                res = remote.write_all(&chunk) => res,
+            };
+            give_chunk(chunk);
+            if let Err(e) = res {
                 shared.fail(&e);
                 return;
             }
-            give_chunk(chunk);
             need_flush = true;
         } else if closing {
             if need_flush {
-                if let Err(e) = remote.flush().await {
+                let res = tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|&c| c) => return,
+                    res = remote.flush() => res,
+                };
+                if let Err(e) = res {
                     shared.fail(&e);
                     return;
                 }
             }
-            let _ = remote.shutdown().await;
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&c| c) => {}
+                _ = remote.shutdown() => {}
+            }
             return;
         } else if do_flush {
-            if let Err(e) = remote.flush().await {
+            let res = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&c| c) => return,
+                res = remote.flush() => res,
+            };
+            if let Err(e) = res {
                 shared.fail(&e);
                 return;
             }
             need_flush = false;
         } else {
-            notified.await;
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&c| c) => return,
+                _ = notified => {}
+            }
         }
     }
 }
 
 /// 工作线程：从出站流读块放进读队列。
 async fn reader_task<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut remote: R) {
+    let mut cancel = shared.cancel.subscribe();
     loop {
         // 等队列有空位
         loop {
@@ -370,10 +402,21 @@ async fn reader_task<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut remote: R) {
             if has_room {
                 break;
             }
-            notified.await;
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&c| c) => return,
+                _ = notified => {}
+            }
         }
         let mut chunk = take_chunk();
-        let result = remote.read_buf(&mut chunk).await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|&c| c) => {
+                give_chunk(chunk);
+                return;
+            }
+            res = remote.read_buf(&mut chunk) => res,
+        };
         match result {
             Ok(0) => {
                 let mut state = shared.state.lock().unwrap();
@@ -411,10 +454,12 @@ async fn reader_task<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut remote: R) {
 }
 
 fn spawn_pipe(remote: BoxStream) -> PipeEnd {
+    let (cancel, _) = watch::channel(false);
     let shared = Arc::new(Shared {
         state: Mutex::new(State::default()),
         writer: Notify::new(),
         reader: Notify::new(),
+        cancel,
     });
     let (read_half, write_half) = tokio::io::split(remote);
     let rt = workers();
@@ -498,7 +543,11 @@ impl OffloadInner {
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.mode {
-            Mode::Direct(Some(stream)) => Pin::new(stream.as_mut()).poll_flush(cx),
+            Mode::Direct(Some(stream)) => {
+                let result = Pin::new(stream.as_mut()).poll_flush(cx);
+                self.write_waker = result.is_pending().then(|| cx.waker().clone());
+                result
+            }
             Mode::Direct(None) => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
             // 工作线程在队列排空时自己 flush
             Mode::Pipe(_) => Poll::Ready(Ok(())),
@@ -507,7 +556,11 @@ impl OffloadInner {
 
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.mode {
-            Mode::Direct(Some(stream)) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            Mode::Direct(Some(stream)) => {
+                let result = Pin::new(stream.as_mut()).poll_shutdown(cx);
+                self.write_waker = result.is_pending().then(|| cx.waker().clone());
+                result
+            }
             Mode::Direct(None) => Poll::Ready(Ok(())),
             Mode::Pipe(pipe) => {
                 pipe.shutdown_inner();
@@ -528,10 +581,7 @@ pub struct Offload {
 pub struct OffloadReadHalf {
     inner: Rc<RefCell<OffloadInner>>,
     active_pipe: Option<(Vec<u8>, usize)>,
-    direct_buf: Vec<u8>,
-    direct_pos: usize,
-    direct_len: usize,
-    grow_direct: bool,
+    direct: AdaptiveReadBuf,
 }
 
 /// 单线程事件循环专用的只写半端（无 `BiLock`）。
@@ -564,10 +614,7 @@ impl Offload {
             OffloadReadHalf {
                 inner: inner.clone(),
                 active_pipe: None,
-                direct_buf: Vec::new(),
-                direct_pos: 0,
-                direct_len: 0,
-                grow_direct: false,
+                direct: AdaptiveReadBuf::new(),
             },
             OffloadWriteHalf { inner },
         )
@@ -630,24 +677,20 @@ impl AsyncBufRead for OffloadReadHalf {
         if let Some((chunk, _)) = this.active_pipe.take() {
             give_chunk(chunk);
         }
-        if this.direct_pos < this.direct_len {
-            return Poll::Ready(Ok(&this.direct_buf[this.direct_pos..this.direct_len]));
+        if this.direct.has_buffered() {
+            return Poll::Ready(Ok(this.direct.buffered()));
         }
-        this.direct_pos = 0;
-        this.direct_len = 0;
 
         enum Filled {
             Pipe,
-            Direct(usize),
+            Direct,
             Eof,
         }
         let filled = {
             let mut inner = this.inner.borrow_mut();
             match &mut inner.mode {
                 Mode::Pipe(pipe) => {
-                    if this.direct_buf.capacity() > 0 {
-                        this.direct_buf = Vec::new();
-                    }
+                    this.direct.release();
                     match pipe.poll_take_chunk(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -659,14 +702,7 @@ impl AsyncBufRead for OffloadReadHalf {
                     }
                 }
                 Mode::Direct(Some(stream)) => {
-                    if this.direct_buf.is_empty() {
-                        this.direct_buf = vec![0u8; DIRECT_BUF_INIT];
-                    } else if this.grow_direct {
-                        this.grow_direct = false;
-                        let next = (this.direct_buf.len() * 2).min(DIRECT_BUF_MAX);
-                        this.direct_buf.resize(next, 0);
-                    }
-                    let mut rb = ReadBuf::new(&mut this.direct_buf);
+                    let mut rb = ReadBuf::new(this.direct.prepare_fill());
                     match Pin::new(stream.as_mut()).poll_read(cx, &mut rb) {
                         Poll::Pending => {
                             inner.read_waker = Some(cx.waker().clone());
@@ -683,11 +719,9 @@ impl AsyncBufRead for OffloadReadHalf {
                                 Filled::Eof
                             } else {
                                 inner.moved += n as u64;
-                                if n == this.direct_buf.len() && this.direct_buf.len() < DIRECT_BUF_MAX {
-                                    this.grow_direct = true;
-                                }
+                                this.direct.finish_fill(n);
                                 inner.maybe_promote();
-                                Filled::Direct(n)
+                                Filled::Direct
                             }
                         }
                     }
@@ -699,10 +733,7 @@ impl AsyncBufRead for OffloadReadHalf {
         };
         match filled {
             Filled::Eof => Poll::Ready(Ok(&[])),
-            Filled::Direct(n) => {
-                this.direct_len = n;
-                Poll::Ready(Ok(&this.direct_buf[..n]))
-            }
+            Filled::Direct => Poll::Ready(Ok(this.direct.buffered())),
             Filled::Pipe => {
                 let (chunk, off) = this.active_pipe.as_ref().unwrap();
                 Poll::Ready(Ok(&chunk[*off..]))
@@ -720,11 +751,7 @@ impl AsyncBufRead for OffloadReadHalf {
                 }
             }
         } else {
-            this.direct_pos = (this.direct_pos + amt).min(this.direct_len);
-            if this.direct_pos >= this.direct_len {
-                this.direct_pos = 0;
-                this.direct_len = 0;
-            }
+            this.direct.consume(amt);
         }
     }
 }
@@ -847,7 +874,7 @@ mod tests {
         assert_eq!(peer_got.len(), up_len);
         assert!(peer_got == pattern(up_len, 3), "split upload corrupted");
         assert!(matches!(r.inner.borrow().mode, Mode::Pipe(_)));
-        assert_eq!(r.direct_buf.capacity(), 0, "direct_buf should be freed after promotion");
+        assert_eq!(r.direct.capacity(), 0, "direct_buf should be freed after promotion");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -891,5 +918,28 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(closed, "remote should be closed after the pipe is dropped");
+    }
+
+    /// 回归测试：对端保持静默（未发 EOF）时丢弃已卸载的 PipeEnd，必须立刻取消工作线程并关闭出站流，不泄漏任务与缓冲块。
+    #[tokio::test(flavor = "current_thread")]
+    async fn drop_cancels_blocked_reader_and_closes_remote() {
+        let (near, mut far) = tokio::io::duplex(1024);
+        let mut offload = Offload::with_threshold(Box::new(near), 1);
+        far.write_all(&[9u8; 16]).await.unwrap();
+        let mut got = [0u8; 16];
+        offload.read_exact(&mut got).await.unwrap();
+        assert!(matches!(offload.inner.mode, Mode::Pipe(_)));
+        // 让 reader_task 进入阻塞的 remote.read_buf().await，然后直接丢弃 offload。
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(offload);
+        let mut closed = false;
+        for _ in 0..100 {
+            if far.write_all(&[0u8; 64]).await.is_err() {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(closed, "blocked reader_task must exit immediately on PipeEnd drop");
     }
 }

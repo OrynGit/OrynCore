@@ -12,7 +12,7 @@ pub use brutal::BrutalFactory;
 pub use session::{
     zero_rtt_accepted, Congestion, Handshake, Hop, QuicClient, QuicParams, Rendezvous,
 };
-pub use socket::{Obfs, Salamander};
+pub use socket::Obfs;
 
 /// 发送窗口（已发出未确认的字节上限）。吞吐 ≤ 窗口 ÷ 往返时延：256 KiB 在 100 ms 往返下只有约 20 Mbit/s。
 pub const SEND_WINDOW: u64 = 1024 * 1024;

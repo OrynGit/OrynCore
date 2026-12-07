@@ -46,8 +46,8 @@ const RECV_BATCH: usize = 32;
 /// 接收一轮（一个缓冲容量的数据）在这个时间内完成且本端读得快时扩接收缓冲。
 const GROW_ROUND: Duration = Duration::from_millis(250);
 const UDP_PACKETS: usize = 8;
-/// 交给用户 / 从用户取的单块上限与块数：每方向在 smoltcp 之外最多再缓冲 8 KiB。
-const CHUNK: usize = 4 * 1024;
+/// 交给用户 / 从用户取的单块上限与块数：按需分配（小包只分配实际字节），大块流减少唤醒与分配开销。
+const CHUNK: usize = 16 * 1024;
 const USER_QUEUE: usize = 2;
 /// 对端还没有会话时，发往它的包最多暂存的个数；再多的丢弃，由隧道内 TCP 重传。
 const PEER_QUEUE: usize = 16;
@@ -101,18 +101,26 @@ struct ControlState {
 
 impl ControlState {
     fn apply(&self, engine: &mut Engine) {
+        if self.apply_pre_bind(engine) {
+            engine.command(Command::Wake);
+        }
+    }
+
+    /// 在重建外层通道前应用网络变更、端点刷新与休眠；若待执行 Wake 则返回 true，待建好通道后再探测。
+    fn apply_pre_bind(&self, engine: &mut Engine) -> bool {
         let mut pending = self.pending.lock().unwrap();
         if std::mem::take(&mut pending.network) {
             engine.command(Command::NetworkChanged);
         }
         engine.use_endpoints(&pending.endpoints);
         pending.endpoints.fill(None);
-        if let Some(asleep) = pending.asleep.take() {
-            engine.command(if asleep {
-                Command::Sleep
-            } else {
-                Command::Wake
-            });
+        match pending.asleep.take() {
+            Some(true) => {
+                engine.command(Command::Sleep);
+                false
+            }
+            Some(false) => true,
+            None => false,
         }
     }
 }
@@ -576,9 +584,9 @@ impl Wires {
         // 外层是 UDP：发送缓冲满时丢弃，由隧道内 TCP 重传
         match amnezia {
             Some(amnezia) => {
-                for datagram in amnezia.outgoing(packet) {
-                    let _ = channel.try_send_to(&datagram, endpoint);
-                }
+                amnezia.send_in_place(packet, |datagram| {
+                    let _ = channel.try_send_to(datagram, endpoint);
+                });
             }
             None => {
                 if packet.len() >= 4 && reserved != [0, 0, 0] {
@@ -611,8 +619,12 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(spec: &WireGuardPeerSpec, private_key: [u8; 32], keepalive_secs: u16) -> Self {
-        let index = (dns::random_u64() as u32) >> 8;
+    fn new(
+        spec: &WireGuardPeerSpec,
+        private_key: [u8; 32],
+        keepalive_secs: u16,
+        index: u32,
+    ) -> Self {
         let keepalive_secs = spec.keepalive_secs.unwrap_or(keepalive_secs);
         Self {
             public_key: spec.public_key,
@@ -874,10 +886,20 @@ impl Engine {
         }
         let span = u32::from(u16::MAX - PORT_FIRST) + 1;
         let next_port = PORT_FIRST + (dns::random_u64() % u64::from(span)) as u16;
+        let mut used_indices = Vec::with_capacity(spec.peers.len());
         let peers = spec
             .peers
             .iter()
-            .map(|peer| Peer::new(peer, spec.private_key, spec.keepalive_secs))
+            .map(|peer| {
+                let index = loop {
+                    let candidate = (dns::random_u64() as u32) >> 8;
+                    if !used_indices.contains(&candidate) {
+                        used_indices.push(candidate);
+                        break candidate;
+                    }
+                };
+                Peer::new(peer, spec.private_key, spec.keepalive_secs, index)
+            })
             .collect();
         Self {
             peers,
@@ -1197,17 +1219,10 @@ impl Engine {
 
     /// 处理一个外层数据报。
     fn incoming(&mut self, data: &mut [u8], from: SocketAddr) {
-        if !self.peers.iter().any(|p| p.endpoint == Some(from)) {
-            return;
-        }
-        // AmneziaWG：先还原成标准 WireGuard 消息；垃圾包与无法识别的数据报丢弃
-        let mut restored;
+        // AmneziaWG：先原地还原成标准 WireGuard 消息；垃圾包与无法识别的数据报丢弃
         let data: &mut [u8] = match &self.amnezia {
-            Some(amnezia) => match amnezia.incoming(data) {
-                Some(message) => {
-                    restored = message;
-                    &mut restored
-                }
+            Some(amnezia) => match amnezia.incoming_in_place(data) {
+                Some(message) => message,
                 None => return,
             },
             None => {
@@ -1219,7 +1234,8 @@ impl Engine {
             }
         };
         // 同一端点可能配了多个对端（同一服务器、不同公钥）：按消息里的接收方索引选对端。
-        // boringtun 的本地会话索引是 `对端索引 << 8 | 会话号`；握手发起（类型 1）没有接收方索引，取第一个。
+        // boringtun 的本地会话索引是 `对端索引 << 8 | 会话号`；若对端 NAT 漫游改了源地址，
+        // 按接收方索引匹配，只有经过加密认证（decapsulate 成功）才更新对端端点。
         let receiver = match data.first() {
             Some(2) if data.len() >= 12 => {
                 Some(u32::from_le_bytes(data[8..12].try_into().unwrap()))
@@ -1229,13 +1245,21 @@ impl Engine {
             }
             _ => None,
         };
-        let by_index = receiver.and_then(|r| {
-            self.peers
-                .iter()
-                .position(|p| p.endpoint == Some(from) && p.index == r >> 8)
-        });
-        let Some(i) = by_index.or_else(|| self.peers.iter().position(|p| p.endpoint == Some(from)))
-        else {
+        let i = receiver
+            .and_then(|r| {
+                self.peers
+                    .iter()
+                    .position(|p| p.endpoint == Some(from) && p.index == r >> 8)
+            })
+            .or_else(|| self.peers.iter().position(|p| p.endpoint == Some(from)))
+            .or_else(|| {
+                receiver.and_then(|r| {
+                    self.peers
+                        .iter()
+                        .position(|p| p.endpoint.is_some() && p.index == r >> 8)
+                })
+            });
+        let Some(i) = i else {
             return;
         };
         // 握手响应（类型 2）被 boringtun 接受就是握手完成。不能用 `time_since_last_handshake` 与开始时间比较：
@@ -1244,19 +1268,23 @@ impl Engine {
         let is_response = data.first() == Some(&2);
         let mut rejected = false;
         let amnezia = self.amnezia.as_ref();
-        let endpoint = self.peers[i].endpoint;
+        let reply_endpoint = if receiver.is_some() {
+            Some(from)
+        } else {
+            self.peers[i].endpoint
+        };
         let reserved = self.peers[i].reserved;
         match self.peers[i]
             .tunn
             .decapsulate(Some(from.ip()), data, &mut self.scratch)
         {
             TunnResult::WriteToNetwork(out) => {
-                self.wires.send(amnezia, endpoint, reserved, out);
+                self.wires.send(amnezia, reply_endpoint, reserved, out);
                 // boringtun 要求重复调用，直到把它内部排队的包发完
                 while let TunnResult::WriteToNetwork(out) =
                     self.peers[i].tunn.decapsulate(None, &[], &mut self.scratch)
                 {
-                    self.wires.send(amnezia, endpoint, reserved, out);
+                    self.wires.send(amnezia, reply_endpoint, reserved, out);
                 }
             }
             TunnResult::WriteToTunnelV4(packet, src) => {
@@ -1279,11 +1307,16 @@ impl Engine {
             }
             TunnResult::Done => {}
         }
-        if is_response && !rejected {
-            self.peers[i].handshake = None;
-            // 会话建立：发出握手期间暂存的包
-            while let Some(packet) = self.peers[i].queued.pop_front() {
-                self.encapsulate(i, &packet);
+        if !rejected {
+            if receiver.is_some() && self.peers[i].endpoint != Some(from) {
+                self.peers[i].endpoint = Some(from);
+            }
+            if is_response {
+                self.peers[i].handshake = None;
+                // 会话建立：发出握手期间暂存的包
+                while let Some(packet) = self.peers[i].queued.pop_front() {
+                    self.encapsulate(i, &packet);
+                }
             }
         }
     }
@@ -1507,6 +1540,7 @@ impl Engine {
         }
         let sockets = &mut self.sockets;
         let device = &mut self.device;
+        let peers = &mut self.peers;
         let spec = &self.spec;
         let next_ident = &mut self.next_ident;
         let mtu = usize::from(spec.mtu);
@@ -1515,6 +1549,9 @@ impl Engine {
             loop {
                 match flow.from_user.try_recv() {
                     Ok((data, dest)) => {
+                        if let Some(peer) = peer_for_ip(peers, dest.ip()) {
+                            peers[peer].dormant = false;
+                        }
                         let local = match dest.ip() {
                             IpAddr::V4(_) => spec.address_v4.map(|(ip, _)| (IpAddr::V4(ip), 28)),
                             IpAddr::V6(_) => spec.address_v6.map(|(ip, _)| (IpAddr::V6(ip), 48)),
@@ -1829,8 +1866,13 @@ async fn run(
     let mut buf4 = vec![0u8; WIRE_BUF];
     let mut buf6 = vec![0u8; WIRE_BUF];
     loop {
-        control.apply(&mut engine);
-        engine.ensure_wires().await;
+        let wake = control.apply_pre_bind(&mut engine);
+        if !engine.asleep || wake {
+            engine.ensure_wires().await;
+        }
+        if wake {
+            engine.command(Command::Wake);
+        }
         control.apply(&mut engine);
         engine.pump();
         let wait = engine.next_wait();

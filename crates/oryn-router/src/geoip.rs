@@ -59,7 +59,7 @@ impl<S: AsRef<[u8]> + Send + Sync> GeoLookup for Mmdb<S> {
         let result = self.reader.lookup(ip).ok()?;
         for key in ["country", "registered_country"] {
             if let Ok(Some(code)) =
-                result.decode_path::<String>(&[PathElement::Key(key), PathElement::Key("iso_code")])
+                result.decode_path::<&str>(&[PathElement::Key(key), PathElement::Key("iso_code")])
             {
                 return Some(code.to_ascii_uppercase());
             }

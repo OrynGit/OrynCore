@@ -3,10 +3,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Oryn 为 Extension 使用固定大小网格位集合；每字节保留至多 8 个合法谜面，不复制大哈希表。
 use super::{bad, go_rng::GoRand};
+use rand::{rngs::SmallRng, RngCore, SeedableRng};
 use std::{
+    cell::RefCell,
     io,
     sync::{Arc, OnceLock},
 };
+
+thread_local! {
+    static SUDOKU_RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+}
+
+const PERMS: [[usize; 4]; 24] = [
+    [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
+    [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+    [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
+    [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
+];
 type Grid = [u8; 16];
 struct Grids {
     grids: Vec<Grid>,
@@ -89,13 +102,16 @@ impl Mapping {
         }
         Arc::new(Self { puzzles, inverse })
     }
-    pub fn decode(&self, hints: &[u8; 4]) -> io::Result<u8> {
-        let index = unique(hints).ok_or_else(|| bad("invalid Sudoku puzzle"))?;
+    pub fn decode_with_masks(&self, hints: &[u8; 4], masks: &[[u64; 5]; 64]) -> io::Result<u8> {
+        let index = unique_with_masks(hints, masks).ok_or_else(|| bad("invalid Sudoku puzzle"))?;
         u8::try_from(self.inverse[index]).map_err(|_| bad("unmapped Sudoku puzzle"))
     }
 }
 fn unique(hints: &[u8; 4]) -> Option<usize> {
-    let masks = &grids().masks;
+    unique_with_masks(hints, &grids().masks)
+}
+#[inline]
+fn unique_with_masks(hints: &[u8; 4], masks: &[[u64; 5]; 64]) -> Option<usize> {
     // 四个提示的位集合求交：解码每 4 个线上字节调用一次，是 Sudoku 下行的热点。
     // 固定 5 个字（288 个网格），去掉迭代器与提前返回分支，让编译器展开。
     let [a, b, c, d] = hints.map(|h| &masks[usize::from(h & 63)]);
@@ -213,30 +229,55 @@ impl Table {
         }
     }
     pub fn encode(&self, input: &[u8], padding: u8) -> io::Result<Vec<u8>> {
-        use rand::{Rng, SeedableRng};
         let mut out = Vec::with_capacity(input.len() * 6 + 1);
         // 填充长度、谜面选择和提示顺序只是线上形态的随机化，不是密钥材料（mihomo 用的也是 math/rand）：
-        // 每次调用从线程本地 CSPRNG 取一个种子，再用 xoshiro 取数。每个明文字节要取 6 次以上随机数，
-        // 逐次从 ChaCha 取在主机剖析里比编码本身还重。
-        let mut rng = rand::rngs::SmallRng::from_rng(&mut rand::rng());
-        let padded = padding > 0;
-        let rate = u32::from(padding);
-        for byte in input {
-            if padded && rng.random_range(0..100u32) < rate {
-                out.push(self.up.pads[rng.random_range(0..self.up.pads.len())]);
-            }
-            let choices = &self.map.puzzles[usize::from(*byte)];
-            let mut puzzle = choices[rng.random_range(0..choices.len())];
-            for i in (1..4).rev() {
-                puzzle.swap(i, rng.random_range(0..=i));
-            }
-            for hint in puzzle {
-                if padded && rng.random_range(0..100u32) < rate {
-                    out.push(self.up.pads[rng.random_range(0..self.up.pads.len())]);
+        // 使用线程本地 SmallRng + 预计算 24 种全排列 + Lemire 乘移，避免每字节 9–14 次拒绝采样。
+        SUDOKU_RNG.with(|cell| {
+            let mut rng = cell.borrow_mut();
+            let encode = &self.up.encode;
+            let puzzles = &self.map.puzzles;
+            if padding == 0 {
+                for &byte in input {
+                    let choices = &puzzles[usize::from(byte)];
+                    let r = rng.next_u64();
+                    let ci = (((r & 0xffff) * choices.len() as u64) >> 16) as usize;
+                    let pi = ((((r >> 16) & 0xffff) * 24) >> 16) as usize;
+                    let puzzle = choices[ci];
+                    let perm = PERMS[pi];
+                    out.extend_from_slice(&[
+                        encode[usize::from(puzzle[perm[0]])],
+                        encode[usize::from(puzzle[perm[1]])],
+                        encode[usize::from(puzzle[perm[2]])],
+                        encode[usize::from(puzzle[perm[3]])],
+                    ]);
                 }
-                out.push(self.up.encode[usize::from(hint)]);
+            } else {
+                let pads = self.up.pads.as_slice();
+                let pads_len = pads.len() as u64;
+                let thresh = (u64::from(padding.min(100)) * 4096) / 100;
+                for &byte in input {
+                    let choices = &puzzles[usize::from(byte)];
+                    let r = rng.next_u64();
+                    let ci = (((r & 0xffff) * choices.len() as u64) >> 16) as usize;
+                    let pi = ((((r >> 16) & 0xffff) * 24) >> 16) as usize;
+                    let puzzle = choices[ci];
+                    let perm = PERMS[pi];
+                    // 一次取 64 位随机值切出 5 个 12 位窗口用于 5 次填充判定，仅在命中时再取填充字节。
+                    let rolls = rng.next_u64();
+                    if (rolls & 0xfff) < thresh {
+                        let idx = ((u64::from(rng.next_u32()) * pads_len) >> 32) as usize;
+                        out.push(pads[idx]);
+                    }
+                    for k in 0..4 {
+                        if ((rolls >> ((k + 1) * 12)) & 0xfff) < thresh {
+                            let idx = ((u64::from(rng.next_u32()) * pads_len) >> 32) as usize;
+                            out.push(pads[idx]);
+                        }
+                        out.push(encode[usize::from(puzzle[perm[k]])]);
+                    }
+                }
             }
-        }
+        });
         Ok(out)
     }
 }
@@ -260,15 +301,18 @@ impl Decoder {
         }
     }
     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        for wire in input {
-            let Some(group) = self.table.down.decode[usize::from(*wire)] else {
-                if self.packed && *wire == self.table.down.marker {
-                    self.bits = 0;
-                    self.count = 0;
-                }
-                continue;
-            };
-            if self.packed {
+        let decode = &self.table.down.decode;
+        if self.packed {
+            out.reserve((input.len() * 3) / 4);
+            let marker = self.table.down.marker;
+            for &wire in input {
+                let Some(group) = decode[usize::from(wire)] else {
+                    if wire == marker {
+                        self.bits = 0;
+                        self.count = 0;
+                    }
+                    continue;
+                };
                 self.bits = (self.bits << 6) | u32::from(group);
                 self.count += 6;
                 if self.count >= 8 {
@@ -276,11 +320,19 @@ impl Decoder {
                     out.push((self.bits >> self.count) as u8);
                     self.bits &= (1 << self.count) - 1;
                 }
-            } else {
+            }
+        } else {
+            out.reserve(input.len() / 4);
+            let masks = &grids().masks;
+            let map = &self.table.map;
+            for &wire in input {
+                let Some(group) = decode[usize::from(wire)] else {
+                    continue;
+                };
                 self.hints[self.used] = group;
                 self.used += 1;
                 if self.used == 4 {
-                    out.push(self.table.map.decode(&self.hints)?);
+                    out.push(map.decode_with_masks(&self.hints, masks)?);
                     self.used = 0;
                 }
             }

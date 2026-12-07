@@ -303,24 +303,26 @@ fn checksum(data: &[u8], initial: u32) -> u16 {
 }
 
 fn pseudo_sum(src: IpAddr, dst: IpAddr, len: usize) -> u32 {
-    let mut pseudo = Vec::with_capacity(40);
-    match (src, dst) {
+    let mut pseudo = [0u8; 40];
+    let n = match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
-            pseudo.extend_from_slice(&s.octets());
-            pseudo.extend_from_slice(&d.octets());
-            pseudo.extend_from_slice(&[0, UDP]);
-            pseudo.extend_from_slice(&(len as u16).to_be_bytes());
+            pseudo[0..4].copy_from_slice(&s.octets());
+            pseudo[4..8].copy_from_slice(&d.octets());
+            pseudo[8..10].copy_from_slice(&[0, UDP]);
+            pseudo[10..12].copy_from_slice(&(len as u16).to_be_bytes());
+            12
         }
         (IpAddr::V6(s), IpAddr::V6(d)) => {
-            pseudo.extend_from_slice(&s.octets());
-            pseudo.extend_from_slice(&d.octets());
-            pseudo.extend_from_slice(&(len as u32).to_be_bytes());
-            pseudo.extend_from_slice(&[0, 0, 0, UDP]);
+            pseudo[0..16].copy_from_slice(&s.octets());
+            pseudo[16..32].copy_from_slice(&d.octets());
+            pseudo[32..36].copy_from_slice(&(len as u32).to_be_bytes());
+            pseudo[36..40].copy_from_slice(&[0, 0, 0, UDP]);
+            40
         }
         _ => unreachable!("address families checked by the caller"),
-    }
+    };
     let mut sum = 0u32;
-    for c in pseudo.chunks_exact(2) {
+    for c in pseudo[..n].chunks_exact(2) {
         sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
     }
     sum

@@ -67,7 +67,7 @@ pub fn since(start: Instant) -> u64 {
     start.elapsed().as_nanos() as u64
 }
 
-fn thread_cpu_ns() -> u64 {
+pub(crate) fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: 传入有效的 timespec 指针。
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
@@ -167,13 +167,12 @@ pub fn utun_mtu(_fd: std::os::fd::RawFd) -> serde_json::Value {
 // 挂起期间不分配内存、不加锁（否则被挂起的线程若持有 malloc 锁会死锁）。
 // `stats.loop_perf.profile` 返回 [pc, 次数] 列表与主镜像基址，离线用 `nm` 符号化。
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 mod sampler {
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicBool};
 
     const SLOTS: usize = 8192;
-    const NAME_SLOTS_OR_SLOTS: usize = SLOTS;
     static NAME_KEYS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
     static NAME_COUNTS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
     static MAIN_BASE: AtomicU64 = AtomicU64::new(0);
@@ -242,7 +241,7 @@ mod sampler {
         });
     }
 
-    fn record_in(keys: &[AtomicU64; NAME_SLOTS_OR_SLOTS], counts: &[AtomicU64; NAME_SLOTS_OR_SLOTS], pc: u64) {
+    fn record_in(keys: &[AtomicU64; SLOTS], counts: &[AtomicU64; SLOTS], pc: u64) {
         let mut i = (pc.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize % SLOTS;
         for _ in 0..64 {
             let key = keys[i].load(Relaxed);
@@ -303,17 +302,17 @@ mod sampler {
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub fn mark_loop_thread() {
     sampler::mark_loop_thread();
 }
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
 pub fn profile() -> serde_json::Value {
     sampler::profile()
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 pub fn mark_loop_thread() {}
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 pub fn profile() -> serde_json::Value {
     serde_json::Value::Null
 }

@@ -75,15 +75,18 @@ impl Resolver for ResolverStub {
         unreachable!()
     }
 }
-fn receiver(id: u64) -> (Arc<Receiver>, mpsc::Receiver<(Vec<u8>, TargetAddr)>) {
-    let (tx, rx) = mpsc::channel(8);
+fn receiver(id: u64) -> (Arc<Receiver>, RecvInbox) {
+    let inbox = Arc::new(Inbox::with_bytes(
+        inbox::SESSION_PACKETS,
+        inbox::SESSION_BYTES,
+    ));
     (
         Arc::new(Receiver {
             id,
-            tx,
+            inbox: inbox.clone(),
             stop: CancellationToken::new(),
         }),
-        rx,
+        inbox,
     )
 }
 fn target() -> TargetAddr {
@@ -101,7 +104,7 @@ async fn packet(stream: &mut quinn::SendStream, data: &[u8]) {
 async fn cancelled_uos_releases_all_children_and_quic_credit() {
     let pair = Pair::new(32, 4096).await;
     let hub = Hub::new(pair.client.clone());
-    let (old, mut rx) = receiver(1);
+    let (old, rx) = receiver(1);
     hub.register(7, &old, target()).unwrap();
     let mut streams = Vec::new();
     for _ in 0..32 {
@@ -120,9 +123,9 @@ async fn cancelled_uos_releases_all_children_and_quic_credit() {
     let association = Packet {
         hub: hub.clone(),
         receiver: old,
-        read: AsyncMutex::new(rx),
         write: AsyncMutex::new(Writer {
             control,
+            resolved: HashMap::new(),
             ids: HashMap::new(),
             streams: HashMap::new(),
         }),
@@ -134,7 +137,7 @@ async fn cancelled_uos_releases_all_children_and_quic_credit() {
         _keep: None,
     };
     drop(association);
-    let (new, mut new_rx) = receiver(2);
+    let (new, new_rx) = receiver(2);
     hub.register(7, &new, target()).unwrap();
     for stream in &mut streams {
         assert!(
@@ -171,7 +174,7 @@ async fn unknown_uos_id_can_arrive_before_control_registration() {
     stream.write_all(&9u16.to_be_bytes()).await.unwrap();
     packet(&mut stream, b"early").await;
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let (recv, mut rx) = receiver(1);
+    let (recv, rx) = receiver(1);
     hub.register(9, &recv, target()).unwrap();
     let (data, _) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await

@@ -15,7 +15,6 @@ mod http;
 mod hysteria;
 #[cfg(feature = "hysteria2")]
 mod hysteria2;
-#[cfg(any(feature = "hysteria2", feature = "tuic"))]
 mod inbox;
 mod mieru;
 mod smart;
@@ -287,7 +286,10 @@ pub(crate) fn build_leaf(
         ) {
             Ok(o) => Arc::new(o),
             // 配置阶段已校验；这里失败只可能是实现不支持的组合，按拒绝处理
-            Err(_) => Arc::new(RejectOutbound::new(name)),
+            Err(e) => {
+                log::warn!("outbound {name}: invalid SSR configuration ({e}); using REJECT");
+                Arc::new(RejectOutbound::new(name))
+            }
         },
         OutboundKind::Sudoku(spec) => sudoku::SudokuOutbound::new(
             name,
@@ -304,7 +306,12 @@ pub(crate) fn build_leaf(
             datagrams.clone(),
         ) {
             Ok(outbound) => outbound,
-            Err(_) => Arc::new(RejectOutbound::new(name)),
+            Err(e) => {
+                log::warn!(
+                    "outbound {name}: invalid ShadowQUIC configuration ({e}); using REJECT"
+                );
+                Arc::new(RejectOutbound::new(name))
+            }
         },
         #[cfg(not(feature = "quic"))]
         OutboundKind::ShadowQuic(_) => Arc::new(RejectOutbound::new(name)),
@@ -388,22 +395,15 @@ pub(crate) fn build_leaf(
         #[cfg(not(feature = "wireguard"))]
         OutboundKind::WireGuard(_) => Arc::new(RejectOutbound::new(name)),
     };
-    let mux_spec = match &spec.kind {
+    let (mux_spec, udp) = match &spec.kind {
         OutboundKind::Trojan { stream, .. }
         | OutboundKind::Vless { stream, .. }
-        | OutboundKind::Vmess { stream, .. } => stream.mux.as_ref(),
-        OutboundKind::Shadowsocks { mux, .. } => mux.as_ref(),
-        _ => None,
+        | OutboundKind::Vmess { stream, .. } => (stream.mux.as_ref(), stream.udp),
+        OutboundKind::Shadowsocks { mux, udp, .. } => (mux.as_ref(), *udp),
+        _ => (None, false),
     };
     let o: Arc<dyn Outbound> = if let Some(mux) = mux_spec {
         let mut outbound = mux::MuxOutbound::new(o, mux.clone());
-        let udp = match &spec.kind {
-            OutboundKind::Shadowsocks { udp, .. } => *udp,
-            OutboundKind::Trojan { stream, .. }
-            | OutboundKind::Vless { stream, .. }
-            | OutboundKind::Vmess { stream, .. } => stream.udp,
-            _ => false,
-        };
         outbound.set_udp(udp);
         Arc::new(outbound)
     } else {
@@ -684,6 +684,17 @@ pub fn build_outbounds_reusing(
     }
 }
 
+/// 取代理服务器的 TLS 主机名：显式 SNI 优先，否则域名或 IP 字符串。
+pub(crate) fn server_host(server: &TargetAddr, sni: Option<&str>) -> String {
+    if let Some(sni) = sni {
+        return sni.to_string();
+    }
+    match server {
+        TargetAddr::Domain(d, _) => d.clone(),
+        TargetAddr::Ip(a) => a.ip().to_string(),
+    }
+}
+
 /// 代理自身的 TLS（HTTPS 代理、SOCKS5 over TLS）。
 pub(crate) async fn wrap_tls(
     stream: BoxStream,
@@ -691,13 +702,95 @@ pub(crate) async fn wrap_tls(
     server: &TargetAddr,
 ) -> io::Result<BoxStream> {
     let Some(tls) = tls else { return Ok(stream) };
-    let host = match (&tls.sni, server) {
-        (Some(sni), _) => sni.clone(),
-        (None, TargetAddr::Domain(d, _)) => d.clone(),
-        (None, TargetAddr::Ip(a)) => a.ip().to_string(),
-    };
+    let host = server_host(server, tls.sni.as_deref());
     let s = oryn_tls::connect_proxy(stream, &host, tls).await?;
     Ok(Box::new(s))
+}
+
+#[cfg(feature = "quic")]
+pub(crate) const QUIC_UDP_MAX_SESSIONS: usize = 32;
+#[cfg(feature = "quic")]
+pub(crate) const QUIC_REASSEMBLY_BUDGET: usize = 128 * 1024;
+#[cfg(feature = "quic")]
+pub(crate) const QUIC_MAX_FRAGMENTS: u8 = 16;
+#[cfg(feature = "quic")]
+pub(crate) const QUIC_FRAG_WAIT: Duration = Duration::from_secs(3);
+#[cfg(feature = "quic")]
+pub(crate) const QUIC_PENDING_PER_SESSION: usize = 4;
+
+/// 复用已有 QUIC 连接；仅需新拨号时才解析代理服务器域名。
+#[cfg(feature = "quic")]
+pub(crate) async fn quic_connection(
+    quic: &oryn_quic::QuicClient,
+    resolver: &dyn Resolver,
+    server: &TargetAddr,
+    sni: Option<&str>,
+    err_msg: &str,
+) -> io::Result<quinn::Connection> {
+    quic.connection_with(|| async {
+        let addrs = resolve_target(resolver, server).await?;
+        let addr = *addrs
+            .first()
+            .ok_or_else(|| io::Error::other(err_msg.to_string()))?;
+        Ok((addr.ip(), server_host(server, sni), addr.port()))
+    })
+    .await
+}
+
+/// 认证单飞锁持有者使用的守卫：任一 await 失败或被取消时关闭本次 QUIC 连接并中止关联驱动任务。
+#[cfg(feature = "quic")]
+pub(crate) struct QuicAuthGuard {
+    conn: Option<quinn::Connection>,
+    code: u32,
+    reason: &'static [u8],
+    driver: Option<tokio::task::AbortHandle>,
+}
+
+#[cfg(feature = "quic")]
+impl QuicAuthGuard {
+    pub(crate) fn new(conn: quinn::Connection, code: u32, reason: &'static [u8]) -> Self {
+        Self {
+            conn: Some(conn),
+            code,
+            reason,
+            driver: None,
+        }
+    }
+
+    #[cfg(feature = "hysteria2")]
+    pub(crate) fn set_driver(&mut self, handle: tokio::task::AbortHandle) {
+        self.driver = Some(handle);
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.conn = None;
+        self.driver = None;
+    }
+}
+
+#[cfg(feature = "quic")]
+impl Drop for QuicAuthGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if conn.close_reason().is_none() {
+                conn.close(self.code.into(), self.reason);
+            }
+            if let Some(driver) = self.driver.take() {
+                driver.abort();
+            }
+        }
+    }
+}
+
+/// 返回下一个非 0 的 u16 分片包 ID（Hysteria v1 / v2 中 0 保留给未分片包）。
+#[cfg(feature = "hysteria2")]
+pub(crate) fn next_nonzero_u16(counter: &std::sync::atomic::AtomicU16) -> u16 {
+    loop {
+        let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 /// 取出（或创建）一条 QUIC 连接上共享的 UDP 分发器。
@@ -706,6 +799,7 @@ pub(crate) async fn wrap_tls(
 /// 就会在同一条连接上出现多个分发器，它们抢着读数据报，回包被投递到没有该会话的分发器而丢失，
 /// 会话 ID 也会重复（TUIC 的关联 ID 都从 1 开始），服务端把它们并成同一个关联，造成回包串会话。
 /// `create` 在持锁期间调用，只能做同步工作（构造并 `tokio::spawn` 读取任务）。
+#[cfg(any(test, feature = "hysteria2", feature = "tuic"))]
 pub(crate) fn shared_hub<T>(
     slot: &std::sync::Mutex<Option<Arc<T>>>,
     is_current: impl FnOnce(&T) -> bool,
@@ -744,7 +838,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> FrameWriter<W> {
         }
     }
 
-    async fn drain(&mut self) -> io::Result<()> {
+    pub(crate) async fn drain(&mut self) -> io::Result<()> {
         use tokio::io::AsyncWriteExt;
         // 无旧帧时不能在保存新帧前 await flush：UoT / XUDP 已更新首次请求状态。
         if !self.active {
@@ -857,6 +951,71 @@ pub(crate) fn is_transient_udp_send_error(err: &io::Error) -> bool {
         err.raw_os_error(),
         Some(libc::ENOBUFS | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN)
     )
+}
+
+/// 流上数据报帧的取消安全读取：使用 `BytesMut` 避免零填充与 `Vec::drain` 搬移，
+/// 且出错/EOF 后锁存失败状态，防止损坏的帧边界被后续调用误解析。
+pub(crate) struct FrameReader<R> {
+    io: R,
+    buf: bytes::BytesMut,
+    failed: bool,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    pub(crate) fn new(io: R) -> Self {
+        Self {
+            io,
+            buf: bytes::BytesMut::new(),
+            failed: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub(crate) async fn read_frame<T>(
+        &mut self,
+        eof_err: &'static str,
+        mut parse: impl FnMut(&mut bytes::BytesMut) -> io::Result<Option<T>>,
+    ) -> io::Result<T> {
+        use tokio::io::AsyncReadExt;
+        if self.failed {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, eof_err));
+        }
+        loop {
+            match parse(&mut self.buf) {
+                Ok(Some(item)) => {
+                    if self.buf.is_empty() && self.buf.capacity() > 64 * 1024 {
+                        self.buf = bytes::BytesMut::new();
+                    }
+                    return Ok(item);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.failed = true;
+                    return Err(err);
+                }
+            }
+            self.buf.reserve(16 * 1024);
+            match self.io.read_buf(&mut self.buf).await {
+                Ok(0) => {
+                    self.failed = true;
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_err));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.failed = true;
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
 pub(crate) fn unsupported(msg: &str) -> io::Error {

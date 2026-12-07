@@ -75,20 +75,23 @@ impl Session {
         });
         let (mut reader, mut writer) = tokio::io::split(stream);
         let cancelled = stop.clone();
+        let write_weak = Arc::downgrade(&session);
         let write = tokio::spawn(async move {
             let work = async {
                 let mut ticker = tokio::time::interval(Duration::from_secs(15));
                 ticker.tick().await;
+                let mut wire = Vec::with_capacity(4096);
                 loop {
                     let command = tokio::select! {command=rx.recv()=>match command{Some(c)=>c,None=>break},_=ticker.tick()=>Command::Frame(Frame{kind:2,id:0,data:vec![]})};
                     match command {
                         Command::Frame(f) => {
-                            let mut head = [0; 9];
-                            head[0] = f.kind;
-                            head[1..5].copy_from_slice(&f.id.to_be_bytes());
-                            head[5..].copy_from_slice(&(f.data.len() as u32).to_be_bytes());
-                            writer.write_all(&head).await?;
-                            writer.write_all(&f.data).await?;
+                            // 9 字节头与载荷合并为一次写出，配合 4087 字节分块恰好落进单条 Sudoku AEAD 记录。
+                            wire.clear();
+                            wire.push(f.kind);
+                            wire.extend_from_slice(&f.id.to_be_bytes());
+                            wire.extend_from_slice(&(f.data.len() as u32).to_be_bytes());
+                            wire.extend_from_slice(&f.data);
+                            writer.write_all(&wire).await?;
                             writer.flush().await?;
                         }
                         Command::Flush(reply) => {
@@ -101,6 +104,9 @@ impl Session {
             };
             tokio::select! {_=cancelled.cancelled()=>{},_=work=>{}};
             cancelled.cancel();
+            if let Some(s) = write_weak.upgrade() {
+                s.streams.lock().unwrap().clear();
+            }
         });
         let weak = Arc::downgrade(&session);
         let read = tokio::spawn(async move {
@@ -151,6 +157,9 @@ impl Session {
             };
             tokio::select! {_=stop.cancelled()=>{},_=work=>{}};
             stop.cancel();
+            if let Some(s) = weak.upgrade() {
+                s.streams.lock().unwrap().clear();
+            }
         });
         session.tasks.lock().unwrap().extend([read, write]);
         session
@@ -159,11 +168,15 @@ impl Session {
         if self.stop.is_cancelled() {
             return Err(bad("Sudoku mux closed"));
         }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        if id == 0 {
-            self.stop.cancel();
-            return Err(bad("Sudoku mux IDs exhausted"));
-        }
+        let id = self
+            .next
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| {
+                (id < u32::MAX).then_some(id + 1)
+            })
+            .map_err(|_| {
+                self.stop.cancel();
+                bad("Sudoku mux IDs exhausted")
+            })?;
         // Drop 不等待、不生成任务，也不因取消队列满而关闭共享会话。
         // permit.send 仍按实际发送时刻进入同一 FIFO，不能越过本流 OPEN/DATA。
         let close_permit = tokio::select! {
@@ -202,8 +215,10 @@ impl Session {
             flush: None,
             opened: false,
             shutdown_complete: false,
-            reset: Box::pin(reset.cancelled_owned()),
-            cancelled: Box::pin(self.stop.as_ref().clone().cancelled_owned()),
+            read_reset: Box::pin(reset.clone().cancelled_owned()),
+            write_reset: Box::pin(reset.cancelled_owned()),
+            read_cancelled: Box::pin(self.stop.as_ref().clone().cancelled_owned()),
+            write_cancelled: Box::pin(self.stop.as_ref().clone().cancelled_owned()),
         };
         let mut data = vec![];
         oryn_protocol::socks5::encode_addr(target, &mut data)?;
@@ -226,8 +241,10 @@ struct Stream {
     flush: Option<oneshot::Receiver<()>>,
     opened: bool,
     shutdown_complete: bool,
-    reset: Pin<Box<dyn Future<Output = ()> + Send>>,
-    cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
+    read_reset: Pin<Box<dyn Future<Output = ()> + Send>>,
+    write_reset: Pin<Box<dyn Future<Output = ()> + Send>>,
+    read_cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
+    write_cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 impl Drop for Stream {
     fn drop(&mut self) {
@@ -246,10 +263,19 @@ impl Drop for Stream {
     }
 }
 impl Stream {
-    fn active(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.reset.as_mut().poll(cx).is_ready() {
+    fn check_read(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.read_reset.as_mut().poll(cx).is_ready() {
             Err(bad("Sudoku mux stream reset"))
-        } else if self.cancelled.as_mut().poll(cx).is_ready() {
+        } else if self.read_cancelled.as_mut().poll(cx).is_ready() {
+            Err(bad("Sudoku mux closed"))
+        } else {
+            Ok(())
+        }
+    }
+    fn check_write(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.write_reset.as_mut().poll(cx).is_ready() {
+            Err(bad("Sudoku mux stream reset"))
+        } else if self.write_cancelled.as_mut().poll(cx).is_ready() {
             Err(bad("Sudoku mux closed"))
         } else {
             Ok(())
@@ -274,7 +300,7 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.active(cx)?;
+        self.check_read(cx)?;
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -307,11 +333,16 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.active(cx)?;
+        self.check_write(cx)?;
         if self.write_closed {
             return Poll::Ready(Err(bad("Sudoku mux write closed")));
         }
-        let n = buf.len().min(4096);
+        // 取消过的 flush 必须先完成，避免后续 flush 误用旧屏障。
+        if self.flush.is_some() {
+            std::task::ready!(self.as_mut().poll_flush(cx))?;
+        }
+        // 4096 - 9 字节头 = 4087：合并写出后恰好落进单条 4096B Sudoku AEAD 记录，避免尾帧翻倍。
+        let n = buf.len().min(4096 - 9);
         if n == 0 {
             return Poll::Ready(Ok(0));
         }
@@ -319,7 +350,7 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.active(cx)?;
+        self.check_write(cx)?;
         if self.flush.is_none() {
             std::task::ready!(self.send.poll_reserve(cx))
                 .map_err(|_| bad("Sudoku mux writer closed"))?;
@@ -335,8 +366,11 @@ impl AsyncWrite for Stream {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.active(cx)?;
+        self.check_write(cx)?;
         if !self.write_closed {
+            if self.flush.is_some() {
+                std::task::ready!(self.as_mut().poll_flush(cx))?;
+            }
             std::task::ready!(self.frame(cx, 3, vec![]))?;
             self.write_closed = true;
         }

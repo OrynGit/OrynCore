@@ -47,12 +47,7 @@ pub(super) fn parse(
                 )));
             }
             let ty = str_of(g, "type").unwrap_or_default().to_ascii_lowercase();
-            let health = HealthSpec {
-                url: str_of(g, "url").unwrap_or_else(|| DEFAULT_TEST_URL.to_string()),
-                interval_secs: int_of(g, "interval").filter(|v| *v > 0).unwrap_or(300) as u64,
-                timeout_ms: int_of(g, "timeout").filter(|v| *v > 0).unwrap_or(5000) as u64,
-                lazy: bool_of(g, "lazy").unwrap_or(true),
-            };
+            let health = super::parse_health_spec(g);
             let kind = match ty.as_str() {
                 "smart" => GroupKind::Smart,
                 "select" => GroupKind::Select,
@@ -85,7 +80,7 @@ pub(super) fn parse(
             };
             let regex = |key: &str, b: &mut Builder| -> Option<regex::Regex> {
                 let pat = str_of(g, key)?;
-                match regex::Regex::new(&pat) {
+                match super::bounded_regex(&pat) {
                     Ok(r) => Some(r),
                     Err(_) => {
                         b.warn(format!("group `{name}`: invalid `{key}` regex"));
@@ -149,13 +144,16 @@ pub(super) fn parse(
     let direct = b.push_outbound(TAG_DIRECT.into(), OutboundKind::Direct);
     let reject = b.push_outbound(TAG_REJECT.into(), OutboundKind::Reject);
 
-    // 第二遍：解析成员
+    // 第二遍：解析成员（O(N) 去重）
+    let n_outbounds = b.outbounds.len();
     for p in &pending {
         let mut members = Vec::new();
+        let mut in_members = vec![false; n_outbounds];
         for m in &p.members {
             match b.policy(m) {
                 PolicyRef::Found(Policy::Outbound(i)) => {
-                    if !members.contains(&i) {
+                    if !in_members[i] {
+                        in_members[i] = true;
                         members.push(i);
                     }
                 }
@@ -191,10 +189,14 @@ pub(super) fn parse(
             }
         }
         for i in candidates {
+            if in_members[i] {
+                continue;
+            }
             let name = &b.outbounds[i].name;
             let keep = p.filter.as_ref().is_none_or(|r| r.is_match(name))
                 && !p.exclude.as_ref().is_some_and(|r| r.is_match(name));
-            if keep && !members.contains(&i) {
+            if keep {
+                in_members[i] = true;
                 members.push(i);
             }
         }
@@ -283,39 +285,57 @@ fn flatten(b: &mut Builder, pending: &[Pending]) {
             _ => None,
         }
     }
-    fn leaves(b: &Builder, i: usize, seen: &mut Vec<usize>, out: &mut Vec<usize>) {
-        if seen.contains(&i) {
+    fn leaves(
+        b: &Builder,
+        i: usize,
+        visited: &mut [bool],
+        in_found: &mut [bool],
+        out: &mut Vec<usize>,
+    ) {
+        if visited[i] {
             return;
         }
-        seen.push(i);
+        visited[i] = true;
         let Some(list) = members(b, i) else { return };
         for &m in list {
             match &b.outbounds[m].kind {
-                OutboundKind::Group(_) => leaves(b, m, seen, out),
+                OutboundKind::Group(_) => leaves(b, m, visited, in_found, out),
                 OutboundKind::Direct | OutboundKind::Reject => {}
                 _ => {
-                    if !out.contains(&m) {
+                    if !in_found[m] {
+                        in_found[m] = true;
                         out.push(m);
                     }
                 }
             }
         }
     }
+    let n = b.outbounds.len();
     let mut results: Vec<(usize, Vec<usize>)> = Vec::new();
     for p in pending.iter().filter(|p| p.flatten) {
         let Some(original) = members(b, p.index) else {
             continue;
         };
+        let mut in_original = vec![false; n];
+        for &m in original {
+            in_original[m] = true;
+        }
+        let mut in_out = vec![false; n];
         let mut out: Vec<usize> = Vec::new();
         for &m in original {
-            if !out.contains(&m) {
+            if !in_out[m] {
+                in_out[m] = true;
                 out.push(m);
             }
             if members(b, m).is_some() {
+                let mut visited = vec![false; n];
+                visited[p.index] = true;
+                let mut in_found = vec![false; n];
                 let mut found = Vec::new();
-                leaves(b, m, &mut vec![p.index], &mut found);
+                leaves(b, m, &mut visited, &mut in_found, &mut found);
                 for leaf in found {
-                    if !out.contains(&leaf) && !original.contains(&leaf) {
+                    if !in_out[leaf] && !in_original[leaf] {
+                        in_out[leaf] = true;
                         out.push(leaf);
                     }
                 }

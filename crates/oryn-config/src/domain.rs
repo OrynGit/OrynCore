@@ -72,9 +72,11 @@ impl DomainPattern {
             DomainPattern::Suffix(d) => suffix_match(domain, d),
             DomainPattern::Subdomains(d) => domain.len() > d.len() && suffix_match(domain, d),
             DomainPattern::Wildcard(labels) => {
-                let parts: Vec<&str> = domain.split('.').collect();
-                parts.len() == labels.len()
-                    && parts.iter().zip(labels).all(|(p, l)| l == "*" || p == l)
+                let mut parts = domain.split('.');
+                labels
+                    .iter()
+                    .all(|l| parts.next().is_some_and(|p| l == "*" || p == l))
+                    && parts.next().is_none()
             }
         }
     }
@@ -82,6 +84,35 @@ impl DomainPattern {
 
 /// glob 通配：`*` 匹配任意长度字符（含 `.`），`?` 匹配单个字符，不区分大小写。
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        let p = pattern.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star: Option<usize> = None;
+        let mut mark = 0usize;
+        while ti < t.len() {
+            if pi < p.len()
+                && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti]))
+            {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star = Some(pi);
+                mark = ti;
+                pi += 1;
+            } else if let Some(s) = star {
+                pi = s + 1;
+                mark += 1;
+                ti = mark;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        return pi == p.len();
+    }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -124,11 +155,7 @@ fn is_ip_literal(host: &str) -> bool {
         .is_ok()
 }
 
-/// Surge 主机名：整段 `*` 匹配任意主机；`<ip-address>` 匹配 IP 字面量；`<simple-hostname>` 匹配无点主机名；
-/// `*` / `?` 出现在标签内部时只通配这一级，不跨过点。其余写法交给 [`DomainPattern`]（`*.a.com` 仍只匹配一级）。
-pub fn hostname_matches(pattern: &str, host: &str) -> bool {
-    let pattern = normalize_domain(pattern);
-    let host = normalize_domain(host);
+fn hostname_matches_normalized(pattern: &str, host: &str) -> bool {
     if pattern.is_empty() || host.is_empty() {
         return false;
     }
@@ -136,36 +163,50 @@ pub fn hostname_matches(pattern: &str, host: &str) -> bool {
         return true;
     }
     if pattern == "<ip-address>" {
-        return is_ip_literal(&host);
+        return is_ip_literal(host);
     }
     if pattern == "<simple-hostname>" {
-        return !host.contains('.') && !is_ip_literal(&host);
+        return !host.contains('.') && !is_ip_literal(host);
     }
-    let infix = pattern
-        .split('.')
-        .any(|label| label != "*" && (label.contains('*') || label.contains('?')));
-    if !infix {
-        return DomainPattern::parse(&pattern).is_some_and(|p| p.matches(&host));
+    if let Some(rest) = pattern.strip_prefix("+.") {
+        let rest = rest.trim();
+        return !rest.is_empty() && suffix_match(host, rest);
     }
-    let labels: Vec<&str> = pattern.split('.').collect();
-    let parts: Vec<&str> = host.split('.').collect();
-    parts.len() == labels.len()
-        && parts.iter().zip(&labels).all(|(part, label)| {
-            if label.contains('*') || label.contains('?') {
+    if let Some(rest) = pattern.strip_prefix('.') {
+        let rest = rest.trim();
+        return !rest.is_empty() && host.len() > rest.len() && suffix_match(host, rest);
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return host == pattern;
+    }
+    let mut parts = host.split('.');
+    pattern.split('.').all(|label| {
+        parts.next().is_some_and(|part| {
+            if label == "*" {
+                true
+            } else if label.contains('*') || label.contains('?') {
                 glob_match(label, part)
             } else {
-                *part == *label
+                part == label
             }
         })
+    }) && parts.next().is_none()
 }
 
-/// `host`、`host:port`、`host:0`（任意端口）、`*`、`*:port`、`<ip-address>`、`<simple-hostname>` 是否盖住这次连接。
-/// 模式为 `*` 或 `<ip-address>` 时，没有域名的连接（按 IP 直连）也命中。
-pub fn listed_host_matches(
+/// Surge 主机名：整段 `*` 匹配任意主机；`<ip-address>` 匹配 IP 字面量；`<simple-hostname>` 匹配无点主机名；
+/// `*` / `?` 出现在标签内部时只通配这一级，不跨过点。其余写法交给 [`DomainPattern`]（`*.a.com` 仍只匹配一级）。
+pub fn hostname_matches(pattern: &str, host: &str) -> bool {
+    let pattern = normalize_domain(pattern);
+    let host = normalize_domain(host);
+    hostname_matches_normalized(&pattern, &host)
+}
+
+fn listed_host_matches_with(
     item: &str,
     domain: Option<&str>,
     port: u16,
     missing: ListedPort,
+    mitm: bool,
 ) -> bool {
     let item = item.trim();
     if item.is_empty() {
@@ -175,15 +216,8 @@ pub fn listed_host_matches(
         ListedPort::Connection => port,
         ListedPort::Fixed(fixed) => fixed,
     };
-    let (pattern, wanted) = match item.rsplit_once(':').and_then(|(host, raw)| {
-        raw.parse::<u16>()
-            .ok()
-            .filter(|_| !host.is_empty())
-            .map(|parsed| (host, parsed))
-    }) {
-        Some(split) => split,
-        None => (item, fallback),
-    };
+    let (pattern, wanted) =
+        crate::addr::split_host_port_allow_zero(item).unwrap_or((item, fallback));
     // Surge 官方 Host List 语法：`:0` 表示匹配任意端口。
     if wanted != 0 && port != wanted {
         return false;
@@ -194,7 +228,24 @@ pub fn listed_host_matches(
     if pattern.eq_ignore_ascii_case("<ip-address>") {
         return domain.is_none_or(is_ip_literal);
     }
-    domain.is_some_and(|host| hostname_matches(pattern, host))
+    domain.is_some_and(|host| {
+        if mitm {
+            mitm_hostname_matches(pattern, host)
+        } else {
+            hostname_matches(pattern, host)
+        }
+    })
+}
+
+/// `host`、`host:port`、`host:0`（任意端口）、`*`、`*:port`、`<ip-address>`、`<simple-hostname>` 是否盖住这次连接。
+/// 模式为 `*` 或 `<ip-address>` 时，没有域名的连接（按 IP 直连）也命中。
+pub fn listed_host_matches(
+    item: &str,
+    domain: Option<&str>,
+    port: u16,
+    missing: ListedPort,
+) -> bool {
+    listed_host_matches_with(item, domain, port, missing, false)
 }
 
 /// MITM 主机名匹配（Surge / Loon / Egern 语义）：与 [`hostname_matches`] 相同，
@@ -206,25 +257,32 @@ pub fn mitm_hostname_matches(pattern: &str, host: &str) -> bool {
     if pattern.is_empty() || host.is_empty() {
         return false;
     }
-    if let Some(rest) = pattern.strip_prefix("*.") {
-        if !rest.is_empty() {
-            for (idx, b) in host.bytes().enumerate() {
-                if b == b'.' && mitm_hostname_matches(rest, &host[idx + 1..]) {
+    let mut rest = pattern.as_str();
+    let mut min_dots = 0usize;
+    while let Some(after) = rest.strip_prefix("*.") {
+        if after.is_empty() {
+            break;
+        }
+        rest = after;
+        min_dots += 1;
+    }
+    if min_dots > 0 {
+        let mut dots = 0usize;
+        for (idx, b) in host.bytes().enumerate() {
+            if b == b'.' {
+                dots += 1;
+                if dots >= min_dots && hostname_matches_normalized(rest, &host[idx + 1..]) {
                     return true;
                 }
             }
-            return false;
         }
+        return false;
     }
-    hostname_matches(&pattern, &host)
+    hostname_matches_normalized(rest, &host)
 }
 
-/// MITM 列表项匹配（默认端口 443，`:0` 表示任意端口，支持多级 `*.` 通配）。
-pub fn mitm_listed_host_matches(item: &str, domain: Option<&str>, port: u16) -> bool {
-    mitm_listed_host_matches_with_force_http(item, domain, port, false)
-}
-
-/// 同 [`mitm_listed_host_matches`]；当连接命中 `force-http-engine-hosts`（`force_http = true`）时，
+/// MITM 列表项匹配（默认端口 443，`:0` 表示任意端口，支持多级 `*.` 通配）；
+/// 当连接命中 `force-http-engine-hosts`（`force_http = true`）时，
 /// 未显式声明端口的 MITM 主机项（如 `*.mcdn.bilivideo.cn`）同样覆盖该非 443 端口（如 `:8082`、`:4483`）。
 pub fn mitm_listed_host_matches_with_force_http(
     item: &str,
@@ -232,29 +290,12 @@ pub fn mitm_listed_host_matches_with_force_http(
     port: u16,
     force_http: bool,
 ) -> bool {
-    let item = item.trim();
-    if item.is_empty() {
-        return false;
-    }
-    let (pattern, wanted) = match item.rsplit_once(':').and_then(|(host, raw)| {
-        raw.parse::<u16>()
-            .ok()
-            .filter(|_| !host.is_empty())
-            .map(|parsed| (host, parsed))
-    }) {
-        Some(split) => split,
-        None => (item, if force_http { port } else { 443 }),
+    let missing = if force_http {
+        ListedPort::Connection
+    } else {
+        ListedPort::Fixed(443)
     };
-    if wanted != 0 && port != wanted {
-        return false;
-    }
-    if pattern == "*" {
-        return true;
-    }
-    if pattern.eq_ignore_ascii_case("<ip-address>") {
-        return domain.is_none_or(is_ip_literal);
-    }
-    domain.is_some_and(|host| mitm_hostname_matches(pattern, host))
+    listed_host_matches_with(item, domain, port, missing, true)
 }
 
 #[cfg(test)]

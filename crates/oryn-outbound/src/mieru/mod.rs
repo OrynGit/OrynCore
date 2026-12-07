@@ -5,14 +5,15 @@
 mod carrier;
 #[cfg(test)]
 mod key_lifecycle_tests;
-mod pattern;
+pub(crate) mod pattern;
 mod session;
 #[cfg(test)]
 #[path = "session_budget_tests.rs"]
 mod session_budget_tests;
-mod wire;
-use crate::{BoxStream, Dialer, Outbound, PacketConn, Resolver, SessionControl};
+pub(crate) mod wire;
+use crate::{BoxStream, Dialer, FrameReader, FrameWriter, Outbound, PacketConn, Resolver, SessionControl};
 use async_trait::async_trait;
+use bytes::Buf;
 use carrier::Carrier;
 use oryn_config::{MieruSpec, TargetAddr};
 use oryn_protocol::socks5;
@@ -20,15 +21,16 @@ use oryn_udp::DatagramFactory;
 use std::time::Duration;
 use std::{
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Mutex,
     },
     task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf},
     sync::{Mutex as AsyncMutex, Semaphore},
 };
 
@@ -36,16 +38,16 @@ use tokio::{
 const SESSION_QUEUE: Duration = Duration::from_secs(2);
 
 struct State {
-    carriers: Mutex<Vec<Weak<Carrier>>>,
+    pool: Mutex<Vec<PooledCarrier>>,
     generation: AtomicU64,
     sleeping: AtomicBool,
 }
 impl State {
     fn reset(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let mut carriers = self.carriers.lock().unwrap();
-        for c in carriers.drain(..).filter_map(|c| c.upgrade()) {
-            c.stop.cancel();
+        let mut pool = self.pool.lock().unwrap();
+        for c in pool.drain(..) {
+            c.carrier.stop.cancel();
         }
     }
 }
@@ -68,7 +70,6 @@ pub struct MieruOutbound {
     resolver: Arc<dyn Resolver>,
     target_resolver: Arc<dyn Resolver>,
     datagrams: Arc<dyn DatagramFactory>,
-    pool: AsyncMutex<Vec<PooledCarrier>>,
     /// 正在建立、尚未进池的载体数。
     connecting: AtomicUsize,
     state: Arc<State>,
@@ -130,10 +131,9 @@ impl MieruOutbound {
             resolver,
             target_resolver,
             datagrams,
-            pool: AsyncMutex::new(Vec::new()),
             connecting: AtomicUsize::new(0),
             state: Arc::new(State {
-                carriers: Mutex::new(Vec::new()),
+                pool: Mutex::new(Vec::new()),
                 generation: AtomicU64::new(0),
                 sleeping: AtomicBool::new(false),
             }),
@@ -162,61 +162,65 @@ impl MieruOutbound {
                     };
                 let mut request = vec![5, if udp { 3 } else { 1 }, 0];
                 socks5::encode_addr(target, &mut request)?;
-                let mut pool = self.pool.lock().await;
-                if self.state.sleeping.load(Ordering::SeqCst) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "Mieru is sleeping",
-                    ));
-                }
-                let now = wire::now();
-                pool.retain(|c| c.retain(now));
-                let carrier = if let Some(c) = pool.iter().find(|c| {
-                    c.accepts_open(now)
-                        && c.carrier.sessions.lock().unwrap().len() < self.spec.multiplexing
-                }) {
-                    c.carrier.clone()
-                } else {
-                    if pool.len() + self.connecting.load(Ordering::Acquire) >= self.carrier_limit {
+                let existing = {
+                    let mut pool = self.state.pool.lock().unwrap();
+                    if self.state.sleeping.load(Ordering::SeqCst) {
                         return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "Mieru carrier limit reached",
+                            io::ErrorKind::NotConnected,
+                            "Mieru is sleeping",
                         ));
                     }
-                    let generation = self.state.generation.load(Ordering::SeqCst);
-                    // 建连（DNS + TCP/TLS 或 UDP）期间不持有池锁，否则并发首连全部串行、集体超时；
-                    // 正在建立的载体计入上限，取消（超时）时由守卫归还
-                    let connecting = ConnectingGuard::new(&self.connecting);
-                    drop(pool);
-                    let (c, key_time) = Carrier::connect(
-                        &self.spec,
-                        self.dialer.as_ref(),
-                        self.resolver.as_ref(),
-                        self.datagrams.as_ref(),
-                    )
-                    .await?;
+                    let now = wire::now();
+                    pool.retain(|c| c.retain(now));
+                    if let Some(c) = pool.iter().find(|c| {
+                        c.accepts_open(now)
+                            && c.carrier.sessions.lock().unwrap().len() < self.spec.multiplexing
+                    }) {
+                        Ok(Some(c.carrier.clone()))
+                    } else if pool.len() + self.connecting.load(Ordering::Acquire)
+                        >= self.carrier_limit
                     {
-                        let mut registered = self.state.carriers.lock().unwrap();
-                        if generation != self.state.generation.load(Ordering::SeqCst)
-                            || self.state.sleeping.load(Ordering::SeqCst)
-                        {
-                            c.stop.cancel();
-                            return Err(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "Mieru network changed during connect",
-                            ));
-                        }
-                        // 已取消载体即使还被收尾任务短暂持有，也不占用注册表。
-                        registered.retain(|c| c.upgrade().is_some_and(|c| !c.stop.is_cancelled()));
-                        registered.push(Arc::downgrade(&c));
+                        Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Mieru carrier limit reached",
+                        ))
+                    } else {
+                        Ok(None)
                     }
-                    pool = self.pool.lock().await;
-                    pool.push(PooledCarrier {
-                        carrier: c.clone(),
-                        key_time,
-                    });
-                    drop(connecting);
-                    c
+                }?;
+                let carrier = match existing {
+                    Some(c) => c,
+                    None => {
+                        let generation = self.state.generation.load(Ordering::SeqCst);
+                        // 建连（DNS + TCP/TLS 或 UDP）期间不持有池锁，否则并发首连全部串行、集体超时；
+                        // 正在建立的载体计入上限，取消（超时）时由守卫归还
+                        let connecting = ConnectingGuard::new(&self.connecting);
+                        let (c, key_time) = Carrier::connect(
+                            &self.spec,
+                            self.dialer.as_ref(),
+                            self.resolver.as_ref(),
+                            self.datagrams.as_ref(),
+                        )
+                        .await?;
+                        {
+                            let mut pool = self.state.pool.lock().unwrap();
+                            if generation != self.state.generation.load(Ordering::SeqCst)
+                                || self.state.sleeping.load(Ordering::SeqCst)
+                            {
+                                c.stop.cancel();
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "Mieru network changed during connect",
+                                ));
+                            }
+                            pool.push(PooledCarrier {
+                                carrier: c.clone(),
+                                key_time,
+                            });
+                        }
+                        drop(connecting);
+                        c
+                    }
                 };
                 let id = loop {
                     let id = u32::from_be_bytes(wire::random()?);
@@ -232,10 +236,9 @@ impl MieruOutbound {
                     self.slots.clone(),
                     self.carrier_limit,
                 );
-                drop(pool);
                 let mut reply = ReplyStream {
                     inner: stream,
-                    header: Vec::with_capacity(262),
+                    header: Vec::with_capacity(22),
                     done: false,
                     failed: false,
                     deadline: None,
@@ -271,18 +274,15 @@ impl Outbound for MieruOutbound {
         let addresses = crate::resolve_target(self.target_resolver.as_ref(), target).await?;
         let stream = self.connect(&TargetAddr::Ip(addresses[0]), true).await?;
         let (reader, writer) = tokio::io::split(stream);
+        let initial_cache = match target {
+            TargetAddr::Domain(host, port) => Some((host.clone(), *port, addresses[0])),
+            TargetAddr::Ip(_) => None,
+        };
         Ok(Box::new(Packets {
             resolver: self.target_resolver.clone(),
-            reader: AsyncMutex::new(PacketReader {
-                inner: reader,
-                pending: Vec::new(),
-                failed: false,
-            }),
-            writer: AsyncMutex::new(PacketWriter {
-                inner: writer,
-                pending: vec![],
-                offset: 0,
-            }),
+            resolved_cache: Mutex::new(initial_cache),
+            reader: AsyncMutex::new(FrameReader::new(reader)),
+            writer: AsyncMutex::new(FrameWriter::new(writer)),
         }))
     }
 }
@@ -321,8 +321,20 @@ impl ReplyStream {
     }
     fn poll_handshake_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.done {
-            let mut byte = [0];
-            let mut buf = ReadBuf::new(&mut byte);
+            let target_len = if self.header.len() < 4 {
+                4
+            } else {
+                match self.header[3] {
+                    1 => 10,
+                    4 => 22,
+                    3 if self.header.len() < 5 => 5,
+                    3 => 7 + usize::from(self.header[4]),
+                    _ => return Poll::Ready(Err(wire::bad("Mieru invalid reply address"))),
+                }
+            };
+            let need = target_len - self.header.len();
+            let mut tmp = [0u8; 262];
+            let mut buf = ReadBuf::new(&mut tmp[..need]);
             match Pin::new(&mut self.inner).poll_read(cx, &mut buf) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -332,11 +344,10 @@ impl ReplyStream {
                         "Mieru handshake closed",
                     )))
                 }
-                _ => {}
+                Poll::Ready(Ok(())) => self.header.extend_from_slice(buf.filled()),
             }
-            self.header.push(byte[0]);
             let h = &self.header;
-            if h.len() == 3 && h[..3] != [5, 0, 0] {
+            if h.len() >= 3 && h[..3] != [5, 0, 0] {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionRefused,
                     "Mieru SOCKS request rejected",
@@ -344,15 +355,15 @@ impl ReplyStream {
             }
             if h.len() >= 4 {
                 let expected = match h[3] {
-                    1 => 10,
-                    4 => 22,
-                    3 if h.len() >= 5 => 7 + usize::from(h[4]),
-                    3 => continue,
+                    1 => Some(10),
+                    4 => Some(22),
+                    3 if h.len() >= 5 => Some(7 + usize::from(h[4])),
+                    3 => None,
                     _ => return Poll::Ready(Err(wire::bad("Mieru invalid reply address"))),
                 };
-                if h.len() == expected {
+                if expected == Some(h.len()) {
                     self.done = true;
-                    self.header.clear();
+                    self.header = Vec::new();
                 }
             }
         }
@@ -389,20 +400,11 @@ impl AsyncWrite for ReplyStream {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
-struct PacketReader {
-    inner: ReadHalf<BoxStream>,
-    pending: Vec<u8>,
-    failed: bool,
-}
-struct PacketWriter {
-    inner: WriteHalf<BoxStream>,
-    pending: Vec<u8>,
-    offset: usize,
-}
 struct Packets {
     resolver: Arc<dyn Resolver>,
-    reader: AsyncMutex<PacketReader>,
-    writer: AsyncMutex<PacketWriter>,
+    resolved_cache: Mutex<Option<(String, u16, SocketAddr)>>,
+    reader: AsyncMutex<FrameReader<ReadHalf<BoxStream>>>,
+    writer: AsyncMutex<FrameWriter<WriteHalf<BoxStream>>>,
 }
 #[async_trait]
 impl PacketConn for Packets {
@@ -413,71 +415,62 @@ impl PacketConn for Packets {
                 "Mieru UDP payload exceeds 8192 bytes",
             ));
         }
-        let resolved = crate::resolve_target(self.resolver.as_ref(), target).await?;
-        let target = TargetAddr::Ip(resolved[0]);
-        let packet = socks5::encode_udp(&target, data)?;
-        let mut writer = self.writer.lock().await;
-        // 部分写入被取消时，下次调用先发完旧帧，避免破坏数据报边界。
-        writer.flush_pending().await?;
-        writer.pending.push(0);
-        writer
-            .pending
-            .extend_from_slice(&(packet.len() as u16).to_be_bytes());
-        writer.pending.extend_from_slice(&packet);
-        writer.pending.push(255);
-        writer.flush_pending().await
+        let dest = match target {
+            TargetAddr::Ip(addr) => TargetAddr::Ip(*addr),
+            TargetAddr::Domain(host, port) => {
+                let cached = self
+                    .resolved_cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|(h, p, _)| h == host && *p == *port)
+                    .map(|(_, _, addr)| *addr);
+                let addr = match cached {
+                    Some(addr) => addr,
+                    None => {
+                        let resolved =
+                            crate::resolve_target(self.resolver.as_ref(), target).await?;
+                        let addr = resolved[0];
+                        *self.resolved_cache.lock().unwrap() = Some((host.clone(), *port, addr));
+                        addr
+                    }
+                };
+                TargetAddr::Ip(addr)
+            }
+        };
+        let packet = socks5::encode_udp(&dest, data)?;
+        let mut frame = Vec::with_capacity(packet.len() + 4);
+        frame.push(0);
+        frame.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&packet);
+        frame.push(255);
+        self.writer.lock().await.send(frame).await
     }
     async fn recv_from(&self, out: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        let mut r = self.reader.lock().await;
-        if r.failed {
-            return Err(wire::bad("Mieru UDP reader closed"));
-        }
-        loop {
-            if r.pending.len() >= 3 {
-                let n = usize::from(u16::from_be_bytes([r.pending[1], r.pending[2]]));
-                if r.pending[0] != 0 || !(7..=8192 + 262).contains(&n) {
-                    r.failed = true;
+        self.reader
+            .lock()
+            .await
+            .read_frame("Mieru UDP stream closed", |pending| {
+                if pending.len() < 3 {
+                    return Ok(None);
+                }
+                let n = usize::from(u16::from_be_bytes([pending[1], pending[2]]));
+                if pending[0] != 0 || !(7..=8192 + 262).contains(&n) {
                     return Err(wire::bad("Mieru invalid UDP frame"));
                 }
-                if r.pending.len() >= n + 4 {
-                    if r.pending[n + 3] != 255 || r.pending[3..6] != [0, 0, 0] {
-                        r.failed = true;
-                        return Err(wire::bad("Mieru invalid UDP delimiter"));
-                    }
-                    let (from, data) = socks5::decode_udp(&r.pending[3..n + 3])
-                        .ok_or_else(|| wire::bad("Mieru invalid UDP address"))?;
-                    let size = crate::copy_datagram(data, out, "Mieru");
-                    r.pending.drain(..n + 4);
-                    return Ok((size, from));
+                if pending.len() < n + 4 {
+                    return Ok(None);
                 }
-            }
-            let mut scratch = [0; 2048];
-            let n = r.inner.read(&mut scratch).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Mieru UDP stream closed",
-                ));
-            }
-            r.pending.extend_from_slice(&scratch[..n]);
-        }
-    }
-}
-impl PacketWriter {
-    async fn flush_pending(&mut self) -> io::Result<()> {
-        while self.offset < self.pending.len() {
-            let n = self.inner.write(&self.pending[self.offset..]).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "Mieru UDP writer closed",
-                ));
-            }
-            self.offset += n;
-        }
-        self.pending.clear();
-        self.offset = 0;
-        Ok(())
+                if pending[n + 3] != 255 || pending[3..6] != [0, 0, 0] {
+                    return Err(wire::bad("Mieru invalid UDP delimiter"));
+                }
+                let (from, data) = socks5::decode_udp(&pending[3..n + 3])
+                    .ok_or_else(|| wire::bad("Mieru invalid UDP address"))?;
+                let size = crate::copy_datagram(data, out, "Mieru");
+                pending.advance(n + 4);
+                Ok(Some((size, from)))
+            })
+            .await
     }
 }
 

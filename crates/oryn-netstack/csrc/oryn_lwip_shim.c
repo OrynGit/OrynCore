@@ -193,15 +193,14 @@ static struct OrynSlab *oryn_new_slab(int cls)
   s->cap = (uint16_t)count;
 
   void *head = NULL;
-  uint8_t *cursor = base + ORYN_SLAB_HDR_SIZE + (count - 1) * stride;
-  for (size_t i = 0; i < count; i++) {
+  for (size_t i = count; i-- > 0;) {
+    uint8_t *cursor = base + ORYN_SLAB_HDR_SIZE + i * stride;
     struct OrynSlotHdr *hdr = (struct OrynSlotHdr *)(void *)cursor;
     hdr->slab = s;
     hdr->large_len = 0;
     void *payload = (void *)(hdr + 1);
     *(void **)payload = head;
     head = payload;
-    cursor -= stride;
   }
   s->free_head = head;
   return s;
@@ -832,6 +831,24 @@ void oryn_tcp_flush(struct tcp_pcb *pcb)
 }
 
 /*
+ * 关闭 TCP 连接：Oryn 为新连接设置了小于 TCP_WND_MAX 的初始接收窗口以节省内存，
+ * 若连接未消费完足够流量就关闭，lwIP 的 tcp_close() 会因 `rcv_wnd != TCP_WND_MAX`
+ * 误判存在未读应用数据而直接发 RST 并清空待发响应。当 Rust 侧接收缓冲确实已读空且
+ * lwIP 无 refused_data 时先恢复 rcv_wnd，使 tcp_close() 走正常 FIN 流程刷完响应。
+ */
+int8_t oryn_tcp_close(struct tcp_pcb *pcb, int has_unconsumed_rx)
+{
+  if (pcb == NULL) {
+    return ERR_OK;
+  }
+  if (pcb->state != LISTEN && !has_unconsumed_rx && pcb->refused_data == NULL &&
+      pcb->rcv_wnd < TCP_WND_MAX(pcb)) {
+    pcb->rcv_wnd = TCP_WND_MAX(pcb);
+  }
+  return (int8_t)tcp_close(pcb);
+}
+
+/*
  * 取出连接的四元组。addr 输出为 16 字节，IPv4 时只用前 4 字节。
  * 返回 4 或 6。
  */
@@ -875,6 +892,8 @@ void oryn_lwip_pcb_counts(uint32_t *out)
 
 void oryn_lwip_reset(void)
 {
+  g_output = NULL;
+  g_output_ctx = NULL;
   while (tcp_active_pcbs != NULL) {
     tcp_abort(tcp_active_pcbs);
   }
@@ -889,7 +908,10 @@ void oryn_lwip_reset(void)
   while (tcp_bound_pcbs != NULL) {
     tcp_abort(tcp_bound_pcbs);
   }
-  g_output = NULL;
-  g_output_ctx = NULL;
+#ifdef ORYN_ACK_STRETCH
+  oryn_ack_dirty = 0;
+#endif
   oryn_lwip_mem_trim(0);
+  g_mem_peak_used = g_mem_used;
+  g_mem_peak_mapped = g_mem_mapped;
 }

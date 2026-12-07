@@ -13,6 +13,7 @@
 //! 所以外层 TLS 下面垫一层 [`RecordReader`]：填充阶段每次只交给 rustls 一条记录的字节，
 //! 切换时套接字里剩下的就是原始字节，不需要修改 rustls。
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::io::{self, Read};
 use std::pin::Pin;
@@ -20,10 +21,11 @@ use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use oryn_tls::TlsStream;
-use ring::rand::{SecureRandom, SystemRandom};
+use rand::rngs::SmallRng;
+use rand::{RngCore, SeedableRng};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::BoxStream;
+use crate::{invalid, BoxStream};
 
 const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
 const TLS_CLIENT_HANDSHAKE_START: [u8; 2] = [0x16, 0x03];
@@ -40,21 +42,16 @@ const READ_CHUNK: usize = 16 * 1024;
 /// sing-vmess 在切换直写时为剩余缓冲等待 5 ms（原注释「wtf」）；保持相同行为。
 const DIRECT_WRITE_DELAY: Duration = Duration::from_millis(5);
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
-}
-
 /// 内层 TLS 1.3 的密码套件中，除 TLS_AES_128_CCM_8_SHA256 外都允许直写。
 fn xtls_cipher(cipher: u16) -> bool {
     matches!(cipher, 0x1301..=0x1304)
 }
 
 fn random_below(bound: u32) -> usize {
-    let mut b = [0u8; 4];
-    SystemRandom::new()
-        .fill(&mut b)
-        .expect("system random source failed");
-    (u32::from_le_bytes(b) % bound) as usize
+    thread_local! {
+        static RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+    }
+    (RNG.with(|rng| rng.borrow_mut().next_u32()) % bound) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -479,16 +476,17 @@ impl VisionStream {
         let mut tls_part = self.request.take().unwrap_or_default();
         let mut raw_part = Vec::new();
         // 与 sing-vmess 的 reshapeBuffer 相同：超过 8192 − 21 时在最后一个内层应用数据记录处切开
-        let pieces: Vec<&[u8]> = if data.len() < CHUNK - 21 {
-            vec![data]
+        let (pieces_buf, piece_count): ([&[u8]; 2], usize) = if data.len() < CHUNK - 21 {
+            ([data, &[]], 1)
         } else {
             let index = data
                 .windows(3)
                 .rposition(|w| w == TLS_APPLICATION_DATA_START)
                 .filter(|&i| i > 0)
                 .unwrap_or(CHUNK / 2);
-            vec![&data[..index], &data[index..]]
+            ([&data[..index], &data[index..]], 2)
         };
+        let pieces = &pieces_buf[..piece_count];
         let mut finished_at = None;
         for (i, piece) in pieces.iter().enumerate() {
             if self.filter.is_tls && piece.len() > 6 && piece[..3] == TLS_APPLICATION_DATA_START {
@@ -545,7 +543,12 @@ impl VisionStream {
         if self.tls_needs_flush {
             ready!(Pin::new(&mut self.tls).poll_flush(cx))?;
             self.tls_needs_flush = false;
-            self.out_tls.clear();
+            if self.is_padding {
+                self.out_tls.clear();
+            } else {
+                // 填充结束后立即归还写缓冲容量，避免直通连接长期占用堆内存
+                self.out_tls = Vec::new();
+            }
             self.out_tls_pos = 0;
         }
         if let Some(delay) = &mut self.delay {
@@ -563,7 +566,11 @@ impl VisionStream {
             }
             self.out_raw_pos += n;
         }
-        self.out_raw.clear();
+        if self.is_padding {
+            self.out_raw.clear();
+        } else {
+            self.out_raw = Vec::new();
+        }
         self.out_raw_pos = 0;
         Poll::Ready(Ok(()))
     }
@@ -684,11 +691,14 @@ impl VisionStream {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        // 服务端先说话的协议：还没写过请求时先把请求和一个空填充块发出去，否则服务端不会回应
+        // 服务端先说话的协议：还没写过请求时先把请求和一个空填充块发出去，否则服务端不会回应。
+        // 顺带非阻塞推进待写缓冲：写背压时绝不阻塞读方向，避免全双工死锁。
         if this.request.is_some() && this.out_tls.is_empty() {
             this.write_nil();
         }
-        ready!(this.poll_drain(cx))?;
+        if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
+            return Poll::Ready(Err(e));
+        }
         loop {
             if this.pending_pos < this.pending.len() {
                 let n = (this.pending.len() - this.pending_pos).min(out.remaining());
@@ -704,9 +714,18 @@ impl VisionStream {
                 return Poll::Ready(Ok(()));
             }
             if this.direct_read {
+                // 切入直读后立即释放填充阶段约 32 KiB 临时读缓冲
+                if !this.chunk.is_empty() || this.pending.capacity() > 0 {
+                    this.chunk = Vec::new();
+                    this.pending = Vec::new();
+                }
                 return Pin::new(this.raw()).poll_read(cx, out);
             }
             if !this.within_padding && this.filter.packets_to_filter <= 0 && this.response_done {
+                if !this.chunk.is_empty() || this.pending.capacity() > 0 {
+                    this.chunk = Vec::new();
+                    this.pending = Vec::new();
+                }
                 return Pin::new(&mut this.tls).poll_read(cx, out);
             }
             if !ready!(this.poll_fill(cx))? {

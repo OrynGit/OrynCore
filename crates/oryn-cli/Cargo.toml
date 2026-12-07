@@ -14,7 +14,6 @@ path = "src/main.rs"
 oryn-core.workspace = true
 oryn-config.workspace = true
 oryn-host.workspace = true
-oryn-udp.workspace = true
 libc.workspace = true
 log.workspace = true
 serde_json.workspace = true

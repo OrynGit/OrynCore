@@ -11,7 +11,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use log::{info, warn};
@@ -19,13 +18,14 @@ use oryn_config::desktop::TunSettings;
 use oryn_config::IpCidr;
 
 use crate::nlmsg::*;
+use crate::posix::{apply_default, if_index, list, InterfaceMonitor};
 
 const DEFAULT_DEVICE: &str = "oryn0";
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 /// 每个优先级最多删多少条同号规则（防止异常状态下无限循环）。
-const MAX_RULE_DELETES: usize = 256;
+const MAX_RULE_DELETES: usize = 512;
 /// 一次 dump 最多接收的消息数。
 const MAX_DUMP_MESSAGES: usize = 65_536;
 const RECV_BUF: usize = 64 * 1024;
@@ -182,6 +182,12 @@ fn addr_bytes(ip: IpAddr) -> Vec<u8> {
 
 /// 创建 TUN 设备（`IFF_TUN | IFF_NO_PI`），返回描述符与内核分配的实际名字。
 fn create_tun(name: &str) -> io::Result<(OwnedFd, String)> {
+    if name.is_empty() || name.len() >= 16 || name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid TUN device name `{name}` (must be 1..=15 bytes without NUL)"),
+        ));
+    }
     let path = CString::new("/dev/net/tun").unwrap();
     // SAFETY: path 是有效 C 字符串。
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
@@ -207,15 +213,6 @@ fn create_tun(name: &str) -> io::Result<(OwnedFd, String)> {
     }
     let end = ifr[..16].iter().position(|b| *b == 0).unwrap_or(16);
     Ok((fd, String::from_utf8_lossy(&ifr[..end]).into_owned()))
-}
-
-fn if_index(name: &str) -> io::Result<u32> {
-    let c = CString::new(name).map_err(|_| io::Error::other("invalid interface name"))?;
-    // SAFETY: c 是有效 C 字符串。
-    match unsafe { libc::if_nametoindex(c.as_ptr()) } {
-        0 => Err(io::Error::last_os_error()),
-        i => Ok(i),
-    }
 }
 
 /// 删除 `P..=P+2` 的规则（两个地址族）。返回删除条数。
@@ -259,10 +256,8 @@ fn flush_table(nl: &mut Netlink, table: u32) -> usize {
             if info.table != table {
                 continue;
             }
-            let mut msg = Msg::new(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, &payload[..12]);
-            for (ty, data) in attrs(&payload[12..]) {
-                msg = msg.attr(ty, data);
-            }
+            let msg = Msg::new(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, &payload[..12])
+                .raw_attrs(&payload[12..]);
             match nl.request(msg) {
                 Ok(()) => deleted += 1,
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
@@ -359,13 +354,18 @@ impl Tunnel {
                 continue;
             }
             let net = exclude.network();
-            nl.request(
-                Msg::new(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE, &fib_rule_hdr(family, net.prefix(), FR_ACT_TO_TBL, 0))
-                    .attr_u32(FRA_PRIORITY, base)
-                    .attr_u32(FRA_TABLE, RT_TABLE_MAIN)
-                    .attr(FRA_DST, &addr_bytes(net.addr())),
+            let mut msg = Msg::new(
+                RTM_NEWRULE,
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+                &fib_rule_hdr(family, net.prefix(), FR_ACT_TO_TBL, 0),
             )
-            .map_err(ctx(format!("add ip rule to {net} lookup main")))?;
+            .attr_u32(FRA_PRIORITY, base)
+            .attr_u32(FRA_TABLE, RT_TABLE_MAIN);
+            if net.prefix() > 0 {
+                msg = msg.attr(FRA_DST, &addr_bytes(net.addr()));
+            }
+            nl.request(msg)
+                .map_err(ctx(format!("add ip rule to {net} lookup main")))?;
         }
         for &family in families {
             nl.request(
@@ -406,10 +406,6 @@ impl Tunnel {
     }
 }
 
-fn list<'a>(items: impl Iterator<Item = &'a IpCidr>) -> String {
-    items.map(ToString::to_string).collect::<Vec<_>>().join(", ")
-}
-
 impl Drop for Tunnel {
     fn drop(&mut self) {
         if let Some((table, base)) = self.routing {
@@ -442,26 +438,10 @@ pub fn default_interface(exclude: Option<u32>) -> io::Result<Option<u32>> {
     Ok(None)
 }
 
-fn if_name(index: u32) -> String {
-    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: 缓冲区长度为 IF_NAMESIZE。
-    if unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) }.is_null() {
-        return format!("#{index}");
-    }
-    // SAFETY: 成功时写入以 NUL 结尾的名字。
-    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
-}
-
-/// 监测默认路由接口并把直连套接字绑到它（`auto-detect-interface`）。Drop 时停止。
-pub struct InterfaceMonitor {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
 impl InterfaceMonitor {
     pub fn start(exclude: Option<u32>) -> io::Result<InterfaceMonitor> {
         let mut events = Netlink::open(RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE)?;
-        let mut current = apply_default(exclude, 0);
+        let mut current = apply_default(exclude, 0, default_interface);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::Builder::new()
@@ -486,41 +466,9 @@ impl InterfaceMonitor {
                     }
                     // 路由变化常成批出现，稍等再检测
                     std::thread::sleep(Duration::from_millis(200));
-                    current = apply_default(exclude, current);
+                    current = apply_default(exclude, current, default_interface);
                 }
             })?;
         Ok(InterfaceMonitor { stop, thread: Some(thread) })
-    }
-}
-
-fn apply_default(exclude: Option<u32>, current: u32) -> u32 {
-    match default_interface(exclude) {
-        Ok(Some(index)) if index != current => {
-            oryn_udp::iface::set_bound_interface_index(index);
-            info!("default interface: {} (index {index}); direct sockets are bound to it", if_name(index));
-            index
-        }
-        Ok(Some(_)) => current,
-        Ok(None) => {
-            if current != 0 {
-                warn!("no default route found; keeping outbound sockets bound to {}", if_name(current));
-            } else {
-                warn!("no default route found; outbound sockets are not bound");
-            }
-            current
-        }
-        Err(e) => {
-            warn!("failed to read the routing table: {e}");
-            current
-        }
-    }
-}
-
-impl Drop for InterfaceMonitor {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
     }
 }

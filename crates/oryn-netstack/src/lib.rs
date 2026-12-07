@@ -9,7 +9,6 @@ mod lwip;
 pub mod packet;
 mod packet_io;
 mod stack;
-pub mod system_nat;
 mod tcp;
 pub mod utun;
 

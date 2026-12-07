@@ -19,6 +19,7 @@ pub fn lookup(network: Network, source: SocketAddr, destination: SocketAddr) -> 
 #[cfg(target_os = "android")]
 fn native(network: Network, source: SocketAddr, destination: SocketAddr) -> Option<String> {
     use std::ffi::{CStr, CString};
+    use std::io::Write;
     use std::sync::OnceLock;
 
     type Lookup = unsafe extern "C" fn(i32, *const i8, i32, *const i8, i32, *mut u8, usize) -> i32;
@@ -36,15 +37,24 @@ fn native(network: Network, source: SocketAddr, destination: SocketAddr) -> Opti
         Network::Tcp => 6,
         Network::Udp => 17,
     };
-    let source_ip = CString::new(source.ip().to_string()).ok()?;
-    let destination_ip = CString::new(destination.ip().to_string()).ok()?;
+    let format_ip = |ip: std::net::IpAddr, buf: &mut [u8; 48]| -> Option<*const i8> {
+        let mut cursor = std::io::Cursor::new(&mut buf[..47]);
+        write!(cursor, "{ip}").ok()?;
+        let pos = cursor.position() as usize;
+        buf[pos] = 0;
+        Some(buf.as_ptr() as *const i8)
+    };
+    let mut src_buf = [0u8; 48];
+    let mut dst_buf = [0u8; 48];
+    let src_ptr = format_ip(source.ip(), &mut src_buf)?;
+    let dst_ptr = format_ip(destination.ip(), &mut dst_buf)?;
     let mut buffer = [0u8; 256];
     let found = unsafe {
         function(
             protocol,
-            source_ip.as_ptr() as *const i8,
+            src_ptr,
             source.port() as i32,
-            destination_ip.as_ptr() as *const i8,
+            dst_ptr,
             destination.port() as i32,
             buffer.as_mut_ptr(),
             buffer.len(),

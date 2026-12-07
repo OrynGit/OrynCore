@@ -32,15 +32,21 @@ const SALT_DRAFT_29: [u8; 20] = [
 /// CRYPTO 流重组的上限。
 const MAX_CRYPTO: usize = 64 * 1024;
 
-fn is_supported_ietf_version(version: u32) -> bool {
-    matches!(version, V1 | V2 | DRAFT_29..=DRAFT_32 | DRAFT_33..=DRAFT_34)
+/// 返回支持的 IETF QUIC 版本对应的 `(初始盐, 标签前缀, Initial 包类型)`。
+fn version_params(version: u32) -> Option<(&'static [u8; 20], &'static [u8], u8)> {
+    match version {
+        V1 | DRAFT_33..=DRAFT_34 => Some((&SALT_V1, b"quic ", 0)),
+        V2 => Some((&SALT_V2, b"quicv2 ", 1)),
+        DRAFT_29..=DRAFT_32 => Some((&SALT_DRAFT_29, b"quic ", 0)),
+        _ => None,
+    }
 }
 
 /// 判断 UDP 数据报是否为 QUIC 握手首包（IETF QUIC v1 / v2 / draft-29..34 或常见 gQUIC）。
 pub fn is_quic_initial(d: &[u8]) -> bool {
     if d.len() >= 5 && d[0] & 0xc0 == 0xc0 {
         let version = u32::from_be_bytes([d[1], d[2], d[3], d[4]]);
-        if is_supported_ietf_version(version) {
+        if version_params(version).is_some() {
             return true;
         }
     }
@@ -69,35 +75,35 @@ impl hkdf::KeyType for Len {
     }
 }
 
-fn expand_label(prk: &hkdf::Prk, label: &[u8], len: usize) -> Vec<u8> {
-    let full = [b"tls13 ".as_slice(), label].concat();
-    let len_bytes = (len as u16).to_be_bytes();
-    let label_len = [full.len() as u8];
-    let info: [&[u8]; 4] = [&len_bytes, &label_len, &full, &[0u8]];
-    let mut out = vec![0u8; len];
-    prk.expand(&info, Len(len))
+/// 零堆分配 HKDF-Expand-Label：标签总长不超过 32 字节。
+fn expand_label_array<const N: usize>(prk: &hkdf::Prk, prefix: &[u8], label: &[u8]) -> [u8; N] {
+    let mut full = [0u8; 32];
+    let tls_prefix = b"tls13 ";
+    let full_len = tls_prefix.len() + prefix.len() + label.len();
+    full[..tls_prefix.len()].copy_from_slice(tls_prefix);
+    full[tls_prefix.len()..tls_prefix.len() + prefix.len()].copy_from_slice(prefix);
+    full[tls_prefix.len() + prefix.len()..full_len].copy_from_slice(label);
+    let len_bytes = (N as u16).to_be_bytes();
+    let label_len = [full_len as u8];
+    let info: [&[u8]; 4] = [&len_bytes, &label_len, &full[..full_len], &[0u8]];
+    let mut out = [0u8; N];
+    prk.expand(&info, Len(N))
         .and_then(|okm| okm.fill(&mut out))
         .expect("HKDF 长度合法");
     out
 }
 
 fn initial_keys(version: u32, dcid: &[u8]) -> Option<Keys> {
-    let (salt, prefix): (&[u8], &[u8]) = match version {
-        V1 | DRAFT_33..=DRAFT_34 => (&SALT_V1, b"quic "),
-        V2 => (&SALT_V2, b"quicv2 "),
-        DRAFT_29..=DRAFT_32 => (&SALT_DRAFT_29, b"quic "),
-        _ => return None,
-    };
+    let (salt, prefix, _) = version_params(version)?;
     let initial = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(dcid);
-    let client = expand_label(&initial, b"client in", 32);
+    let client = expand_label_array::<32>(&initial, b"", b"client in");
     let client = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, &client);
-    let label = |s: &[u8]| [prefix, s].concat();
-    let key = expand_label(&client, &label(b"key"), 16);
-    let iv = expand_label(&client, &label(b"iv"), 12);
-    let hp = expand_label(&client, &label(b"hp"), 16);
+    let key = expand_label_array::<16>(&client, prefix, b"key");
+    let iv = expand_label_array::<12>(&client, prefix, b"iv");
+    let hp = expand_label_array::<16>(&client, prefix, b"hp");
     Some(Keys {
         key: LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &key).ok()?),
-        iv: iv.try_into().ok()?,
+        iv,
         hp: HeaderProtectionKey::new(&AES_128, &hp).ok()?,
     })
 }
@@ -105,12 +111,13 @@ fn initial_keys(version: u32, dcid: &[u8]) -> Option<Keys> {
 fn varint(b: &[u8], pos: &mut usize) -> Option<u64> {
     let first = *b.get(*pos)?;
     let len = 1usize << (first >> 6);
-    let bytes = b.get(*pos..*pos + len)?;
+    let end = pos.checked_add(len)?;
+    let bytes = b.get(*pos..end)?;
     let mut v = (first & 0x3f) as u64;
     for &x in &bytes[1..] {
         v = (v << 8) | x as u64;
     }
-    *pos += len;
+    *pos = end;
     Some(v)
 }
 
@@ -119,8 +126,8 @@ fn varint(b: &[u8], pos: &mut usize) -> Option<u64> {
 pub struct QuicSniffer {
     crypto: BTreeMap<u64, Vec<u8>>,
     total: usize,
-    /// 第一个 Initial 包的目的连接 ID 与版本，后续 Initial 包必须一致。
-    dcid: Option<(u32, Vec<u8>)>,
+    /// 第一个成功解密的 Initial 包的版本、DCID 与派生密钥，多包握手复用。
+    session: Option<(u32, Vec<u8>, Keys)>,
 }
 
 impl QuicSniffer {
@@ -141,43 +148,81 @@ impl QuicSniffer {
         let mut any = false;
         while offset < d.len() {
             let pkt = &d[offset..];
-            let b0 = *pkt.first()?;
+            let Some(&b0) = pkt.first() else { break };
             if b0 & 0x80 == 0 {
                 break; // 短包头
             }
-            let version = u32::from_be_bytes(pkt.get(1..5)?.try_into().ok()?);
+            let Some(ver_bytes) = pkt.get(1..5) else {
+                break;
+            };
+            let version = u32::from_be_bytes(ver_bytes.try_into().unwrap());
+            let Some((_, _, initial_ty)) = version_params(version) else {
+                break;
+            };
             let ty = (b0 >> 4) & 0x03;
-            let is_initial = (version == V2 && ty == 1)
-                || (matches!(version, V1 | DRAFT_29..=DRAFT_34) && ty == 0);
+            let is_initial = ty == initial_ty;
             let mut pos = 5;
-            let dcid_len = *pkt.get(pos)? as usize;
+            let Some(&dcid_len) = pkt.get(pos) else { break };
+            let dcid_len = dcid_len as usize;
             if dcid_len > 20 {
-                return None;
+                break;
             }
-            let dcid = pkt.get(pos + 1..pos + 1 + dcid_len)?.to_vec();
-            pos += 1 + dcid_len;
-            let scid_len = *pkt.get(pos)? as usize;
-            pos += 1 + scid_len;
+            let Some(dcid_end) = pos.checked_add(1 + dcid_len) else {
+                break;
+            };
+            let Some(dcid) = pkt.get(pos + 1..dcid_end) else {
+                break;
+            };
+            pos = dcid_end;
+            let Some(&scid_len) = pkt.get(pos) else { break };
+            let Some(next_pos) = pos.checked_add(1 + scid_len as usize) else {
+                break;
+            };
+            pos = next_pos;
             if is_initial {
-                let token = varint(pkt, &mut pos)? as usize;
-                pos += token;
-            } else if !is_supported_ietf_version(version) {
-                return if any { Some(()) } else { None };
+                let Some(token) = varint(pkt, &mut pos).and_then(|v| usize::try_from(v).ok())
+                else {
+                    break;
+                };
+                let Some(next_pos) = pos.checked_add(token) else {
+                    break;
+                };
+                pos = next_pos;
             }
-            let length = varint(pkt, &mut pos)? as usize;
-            let end = pos.checked_add(length)?;
+            let Some(length) = varint(pkt, &mut pos).and_then(|v| usize::try_from(v).ok()) else {
+                break;
+            };
+            let Some(end) = pos.checked_add(length) else {
+                break;
+            };
             if end > pkt.len() {
-                return None;
+                break;
             }
             if is_initial {
-                match &self.dcid {
-                    Some((v, id)) if *v != version || *id != dcid => {}
-                    _ => {
-                        self.dcid = Some((version, dcid.clone()));
-                        let keys = initial_keys(version, &dcid)?;
-                        let plain = decrypt(&pkt[..end], pos, &keys)?;
-                        self.frames(&plain)?;
+                let plain = match &self.session {
+                    Some((v, id, keys)) if *v == version && id.as_slice() == dcid => {
+                        decrypt(&pkt[..end], pos, keys)
+                    }
+                    Some(_) => None,
+                    None => {
+                        let Some(keys) = initial_keys(version, dcid) else {
+                            break;
+                        };
+                        match decrypt(&pkt[..end], pos, &keys) {
+                            Some(plain) => {
+                                // 仅在解密与认证通过后记录会话，避免伪包或损坏包污染 DCID
+                                self.session = Some((version, dcid.to_vec(), keys));
+                                Some(plain)
+                            }
+                            None => None,
+                        }
+                    }
+                };
+                if let Some(plain) = plain {
+                    if self.frames(&plain).is_some() {
                         any = true;
+                    } else if !any {
+                        return None;
                     }
                 }
             }
@@ -209,14 +254,30 @@ impl QuicSniffer {
                 }
                 0x06 => {
                     let off = varint(p, &mut pos)?;
-                    let len = varint(p, &mut pos)? as usize;
-                    let data = p.get(pos..pos + len)?;
-                    pos += len;
-                    if self.total + len > MAX_CRYPTO {
-                        return None;
+                    let len = usize::try_from(varint(p, &mut pos)?).ok()?;
+                    let end = pos.checked_add(len)?;
+                    let data = p.get(pos..end)?;
+                    pos = end;
+                    match self.crypto.entry(off) {
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            // 保留同偏移更长的片段，并只按净增字节计入 total，防止重传误触上限
+                            if data.len() > e.get().len() {
+                                let diff = data.len() - e.get().len();
+                                if self.total.checked_add(diff).is_none_or(|t| t > MAX_CRYPTO) {
+                                    return None;
+                                }
+                                self.total += diff;
+                                *e.get_mut() = data.to_vec();
+                            }
+                        }
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            if self.total.checked_add(len).is_none_or(|t| t > MAX_CRYPTO) {
+                                return None;
+                            }
+                            self.total += len;
+                            e.insert(data.to_vec());
+                        }
                     }
-                    self.total += len;
-                    self.crypto.insert(off, data.to_vec());
                 }
                 0x1c | 0x1d => return Some(()), // CONNECTION_CLOSE
                 _ => return Some(()),           // Initial 中不应出现的帧：停止解析该包
@@ -229,11 +290,15 @@ impl QuicSniffer {
         // 从偏移 0 开始拼出连续的数据
         let mut stream: Vec<u8> = Vec::new();
         for (&off, data) in &self.crypto {
-            let off = off as usize;
+            let Ok(off) = usize::try_from(off) else {
+                break;
+            };
             if off > stream.len() {
                 break;
             }
-            let end = off + data.len();
+            let Some(end) = off.checked_add(data.len()) else {
+                break;
+            };
             if end > stream.len() {
                 stream.extend_from_slice(&data[stream.len() - off..]);
             }
@@ -247,12 +312,23 @@ impl QuicSniffer {
 
 /// 去除包头保护并解密，返回明文负载。`pn_offset` 为包号的起始位置。
 fn decrypt(pkt: &[u8], pn_offset: usize, keys: &Keys) -> Option<Vec<u8>> {
-    let sample = pkt.get(pn_offset + 4..pn_offset + 20)?;
+    let sample_start = pn_offset.checked_add(4)?;
+    let sample_end = pn_offset.checked_add(20)?;
+    let sample = pkt.get(sample_start..sample_end)?;
     let mask = keys.hp.new_mask(sample).ok()?;
-    let mut header = pkt.get(..pn_offset + 4)?.to_vec();
+    let mut stack_hdr = [0u8; 128];
+    let mut heap_hdr = Vec::new();
+    let hdr_slice = pkt.get(..sample_start)?;
+    let header: &mut [u8] = if hdr_slice.len() <= stack_hdr.len() {
+        stack_hdr[..hdr_slice.len()].copy_from_slice(hdr_slice);
+        &mut stack_hdr[..hdr_slice.len()]
+    } else {
+        heap_hdr.extend_from_slice(hdr_slice);
+        &mut heap_hdr
+    };
     header[0] ^= mask[0] & 0x0f;
     let pn_len = (header[0] & 0x03) as usize + 1;
-    header.truncate(pn_offset + pn_len);
+    let header = &mut header[..pn_offset + pn_len];
     let mut pn: u64 = 0;
     for i in 0..pn_len {
         header[pn_offset + i] ^= mask[1 + i];
@@ -263,15 +339,17 @@ fn decrypt(pkt: &[u8], pn_offset: usize, keys: &Keys) -> Option<Vec<u8>> {
         nonce[4 + i] ^= b;
     }
     let mut payload = pkt.get(pn_offset + pn_len..)?.to_vec();
-    let plain = keys
+    let plain_len = keys
         .key
         .open_in_place(
             Nonce::assume_unique_for_key(nonce),
-            Aad::from(&header),
+            Aad::from(&*header),
             &mut payload,
         )
-        .ok()?;
-    Some(plain.to_vec())
+        .ok()?
+        .len();
+    payload.truncate(plain_len);
+    Some(payload)
 }
 
 #[cfg(test)]
@@ -346,19 +424,21 @@ mod tests {
         // RFC 9001 附录 A.1 的测试向量
         let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
         let initial = hkdf::Salt::new(hkdf::HKDF_SHA256, &SALT_V1).extract(&dcid);
-        let client =
-            hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, &expand_label(&initial, b"client in", 32));
-        assert_eq!(
-            expand_label(&client, b"quic key", 16),
-            hex("1f369613dd76d5467730efcbe3b1a22d")
+        let client = hkdf::Prk::new_less_safe(
+            hkdf::HKDF_SHA256,
+            &expand_label_array::<32>(&initial, b"", b"client in"),
         );
         assert_eq!(
-            expand_label(&client, b"quic iv", 12),
-            hex("fa044b2f42a3fd3b46fb255c")
+            expand_label_array::<16>(&client, b"quic ", b"key").as_slice(),
+            hex("1f369613dd76d5467730efcbe3b1a22d").as_slice()
         );
         assert_eq!(
-            expand_label(&client, b"quic hp", 16),
-            hex("9f50449e04a0e810283a1e9933adedd2")
+            expand_label_array::<12>(&client, b"quic ", b"iv").as_slice(),
+            hex("fa044b2f42a3fd3b46fb255c").as_slice()
+        );
+        assert_eq!(
+            expand_label_array::<16>(&client, b"quic ", b"hp").as_slice(),
+            hex("9f50449e04a0e810283a1e9933adedd2").as_slice()
         );
     }
 

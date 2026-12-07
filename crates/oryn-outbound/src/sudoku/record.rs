@@ -151,17 +151,20 @@ impl Security {
             .checked_add(1)
             .ok_or_else(|| bad("Sudoku sequence exhausted"))?;
         let cipher = self.tx.cipher(&self.method, self.tx.epoch)?;
-        let mut encrypted = plaintext.to_vec();
-        cipher
-            .seal_in_place_append_tag(
+        let record_len = plaintext.len() + 16 + 12;
+        let mut frame = Vec::with_capacity(2 + record_len);
+        frame.extend_from_slice(&(record_len as u16).to_be_bytes());
+        frame.extend_from_slice(&header);
+        let pay_start = frame.len();
+        frame.extend_from_slice(plaintext);
+        let tag = cipher
+            .seal_in_place_separate_tag(
                 aead::Nonce::assume_unique_for_key(header),
                 aead::Aad::from(header),
-                &mut encrypted,
+                &mut frame[pay_start..],
             )
             .map_err(|_| bad("Sudoku encryption failed"))?;
-        let mut frame = ((encrypted.len() + 12) as u16).to_be_bytes().to_vec();
-        frame.extend_from_slice(&header);
-        frame.extend_from_slice(&encrypted);
+        frame.extend_from_slice(tag.as_ref());
         self.tx.bytes += plaintext.len() as u64;
         if self.tx.bytes >= 32 * 1024 * 1024 {
             self.tx.epoch = self
@@ -260,10 +263,17 @@ impl SecureStream {
     }
     fn flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.offset < self.pending.len() {
-            let n = std::task::ready!(
+            let n = match std::task::ready!(
                 Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.offset..])
-            )?;
+            ) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(e));
+                }
+            };
             if n == 0 {
+                self.failed = true;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "Sudoku write closed",
@@ -343,16 +353,36 @@ impl AsyncWrite for SecureStream {
         if n == 0 {
             return Poll::Ready(Ok(0));
         }
-        self.pending = self.security.encode(&buf[..n])?;
+        self.pending = match self.security.encode(&buf[..n]) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                self.failed = true;
+                return Poll::Ready(Err(e));
+            }
+        };
         Poll::Ready(Ok(n))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.failed {
+            return Poll::Ready(Err(bad("Sudoku stream failed")));
+        }
         std::task::ready!(self.flush_pending(cx))?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let r = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(r, Poll::Ready(Err(_))) {
+            self.failed = true;
+        }
+        r
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.failed {
+            return Poll::Ready(Err(bad("Sudoku stream failed")));
+        }
         std::task::ready!(self.flush_pending(cx))?;
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let r = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if matches!(r, Poll::Ready(Err(_))) {
+            self.failed = true;
+        }
+        r
     }
 }
 

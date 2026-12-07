@@ -54,7 +54,7 @@ struct PeerClosed {
     closed: AtomicBool,
     writer: futures_util::task::AtomicWaker,
 }
-pub(super) struct Session {
+pub(crate) struct Session {
     /// AnyTLS 会话：流的 FIN 是整条流的关闭，不是半关闭。
     any: bool,
     tx: mpsc::Sender<Command>,
@@ -67,7 +67,7 @@ pub(super) struct Session {
     write_driver: Driver,
 }
 impl Session {
-    pub(super) fn new(carrier: BoxStream) -> Self {
+    pub(crate) fn new(carrier: BoxStream) -> Self {
         Self::new_mode(carrier, false)
     }
     pub(super) fn new_any(carrier: BoxStream) -> Self {
@@ -75,7 +75,7 @@ impl Session {
     }
     fn new_mode(carrier: BoxStream, any: bool) -> Self {
         let (mut read, mut write) = tokio::io::split(carrier);
-        let (tx, mut rx) = mpsc::channel::<Command>(8);
+        let (tx, mut rx) = mpsc::channel::<Command>(32);
         let streams = Arc::new(StdMutex::new(HashMap::<u32, Reader>::new()));
         let output = streams.clone();
         let padding = Arc::new(StdMutex::new(
@@ -84,9 +84,12 @@ impl Session {
         let read_padding = padding.clone();
         let failure = Arc::new(tokio::sync::Notify::new());
         let read_failure = failure.clone();
+        let read_done = tokio_util::sync::CancellationToken::new();
+        let write_stop = read_done.clone();
         let write_driver = tokio::spawn(async move {
             let mut writes = 1;
             let mut next: Option<Command> = None;
+            let mut wire = Vec::with_capacity(BATCH);
             // 帧编码：AnyTLS 与 smux 的头不同
             let encode = |kind: u8, id: u32, data: &[u8], out: &mut Vec<u8>| {
                 if any {
@@ -109,26 +112,27 @@ impl Session {
             loop {
                 let cmd = match next.take() {
                     Some(cmd) => cmd,
-                    None => match rx.recv().await {
-                        Some(cmd) => cmd,
-                        None => break,
+                    None => tokio::select! {
+                        biased;
+                        _ = write_stop.cancelled() => break,
+                        cmd = rx.recv() => match cmd {
+                            Some(cmd) => cmd,
+                            None => break,
+                        },
                     },
                 };
                 let result = match cmd {
                     Command::Frame(kind, id, data) => {
-                        let mut wire = Vec::with_capacity(data.len() + 8);
+                        wire.clear();
                         encode(kind, id, &data, &mut wire);
                         let first_writes = writes;
                         writes += 1;
                         // 队列里已经有后续帧时合并成一次写入（上限 BATCH 字节）：多条流同时上传时帧可能很小，
                         // 每帧一次 TLS 记录加一次系统调用很浪费。AnyTLS 的填充方案只作用在前几次写入，
                         // 填充期间保持逐帧处理。
+                        let pad_stopped = !any || padding.lock().unwrap().stopped(first_writes);
                         let mut batched = false;
-                        while wire.len() < BATCH
-                            // 按当前这一帧的写入序号判断：`writes` 已为它加过 1，用它会让第 stop−1 次写入
-                            // 在队列恰有后续帧时跳过填充，是否填充取决于调度
-                            && (!any || padding.lock().unwrap().stopped(first_writes))
-                        {
+                        while wire.len() < BATCH && pad_stopped {
                             match rx.try_recv() {
                                 Ok(Command::Frame(kind, id, data)) => {
                                     encode(kind, id, &data, &mut wire);
@@ -142,26 +146,32 @@ impl Session {
                                 Err(_) => break,
                             }
                         }
-                        let records = if any && !batched {
-                            padding.lock().unwrap().encode(first_writes, wire)
-                        } else {
-                            Ok(vec![wire])
-                        };
-                        match records {
-                            Err(e) => Err(e),
-                            Ok(records) => {
-                                async {
-                                    for record in records {
-                                        write.write_all(&record).await?;
-                                    }
-                                    write.flush().await
+                        let send = async {
+                            if any && !batched && !pad_stopped {
+                                let records = padding.lock().unwrap().encode(first_writes, &wire);
+                                for record in records {
+                                    write.write_all(&record).await?;
                                 }
-                                .await
+                            } else {
+                                write.write_all(&wire).await?;
                             }
+                            write.flush().await
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = write_stop.cancelled() => break,
+                            r = send => r,
                         }
                     }
                     Command::Flush(reply) => {
-                        let r = write.flush().await;
+                        let r = tokio::select! {
+                            biased;
+                            _ = write_stop.cancelled() => {
+                                let _ = reply.send(Err(err("smux session closed")));
+                                break;
+                            }
+                            r = write.flush() => r,
+                        };
                         let failed = r.is_err();
                         let _ = reply.send(r);
                         if failed {
@@ -198,7 +208,11 @@ impl Session {
                     // 注意帧类型 1 在内部表示 FIN（线上命令 3）；线上命令 1（SYN）和 4（设置）只有服务端会收到，
                     // 这里按原始命令字判断，不能把它们当成 FIN。
                     let raw = h[0];
-                    if any && !matches!(raw, 0 | 2) && (len > 4096 || !matches!(raw, 3 | 5..=10)) {
+                    // waste 帧（raw == 0）和超长 / 未知控制帧都直接在栈缓冲丢弃，不分配最高 65 KiB 堆内存。
+                    if any
+                        && (raw == 0
+                            || (raw != 2 && (len > 4096 || !matches!(raw, 3 | 5..=10))))
+                    {
                         let mut left = len;
                         let mut sink = [0u8; 1024];
                         while left > 0 {
@@ -223,7 +237,15 @@ impl Session {
                             continue;
                         }
                         if matches!(kind,0|9|10)||kind==7&&data.is_empty(){continue;}
-                        if kind==7 {if let Some(r)=output.lock().unwrap().remove(&id){r.failed.store(true,Ordering::Release);}continue;}
+                        if kind==7 {
+                            if let Some(r) = output.lock().unwrap().remove(&id) {
+                                r.failed.store(true, Ordering::Release);
+                                r.budget.close();
+                                r.peer_closed.closed.store(true, Ordering::Release);
+                                r.peer_closed.writer.wake();
+                            }
+                            continue;
+                        }
                     }
                     if kind == 1 {
                         let reader = output.lock().unwrap().remove(&id);
@@ -265,9 +287,13 @@ impl Session {
             }
             .await;
             let _ = result;
+            read_done.cancel();
             let mut streams = output.lock().unwrap();
             for (_, r) in streams.drain() {
                 r.failed.store(true, Ordering::Release);
+                r.budget.close();
+                r.peer_closed.closed.store(true, Ordering::Release);
+                r.peer_closed.writer.wake();
             }
         });
         if any {
@@ -292,14 +318,14 @@ impl Session {
     pub(super) fn closed(&self) -> bool {
         self.read_driver.0.is_finished() || self.write_driver.0.is_finished()
     }
-    pub(super) async fn open(&self) -> io::Result<BoxStream> {
+    pub(crate) async fn open(&self) -> io::Result<BoxStream> {
         if self.closed() {
             return Err(err("smux session closed"));
         }
         // 先检查再推进：fetch_add 之后再判断会回绕，新流 ID 可能与存活流冲突、覆盖其 Reader
         let id = self
             .next
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| {
                 (id <= u32::MAX - 2).then_some(id + 2)
             })
             .map_err(|_| err("smux stream ID exhausted"))?;
@@ -307,6 +333,18 @@ impl Session {
         let budget = Arc::new(Semaphore::new(STREAM_BUDGET));
         let failed = Arc::new(AtomicBool::new(false));
         let peer_closed = Arc::new(PeerClosed::default());
+        struct OpenGuard<'a> {
+            streams: &'a StdMutex<HashMap<u32, Reader>>,
+            id: u32,
+            armed: bool,
+        }
+        impl Drop for OpenGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.streams.lock().unwrap().remove(&self.id);
+                }
+            }
+        }
         self.streams.lock().unwrap().insert(
             id,
             Reader {
@@ -316,6 +354,17 @@ impl Session {
                 peer_closed: peer_closed.clone(),
             },
         );
+        // SYN 未入队前被取消：只需移除本地注册表，不应对服务端发送虚假 FIN 或占用 fin_keepers 名额。
+        let mut guard = OpenGuard {
+            streams: &self.streams,
+            id,
+            armed: true,
+        };
+        self.tx
+            .send(Command::Frame(0, id, Bytes::new()))
+            .await
+            .map_err(|_| err("smux session closed"))?;
+        guard.armed = false;
         let stream = SmuxStream {
             id,
             tx: PollSender::new(self.tx.clone()),
@@ -334,10 +383,6 @@ impl Session {
             eof: false,
             any: self.any,
         };
-        self.tx
-            .send(Command::Frame(0, id, Bytes::new()))
-            .await
-            .map_err(|_| err("smux session closed"))?;
         Ok(Box::new(stream))
     }
 }

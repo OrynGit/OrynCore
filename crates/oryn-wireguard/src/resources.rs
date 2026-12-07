@@ -143,7 +143,7 @@ fn take(bytes: usize) -> bool {
     let budget = global().budget.load(Ordering::Relaxed);
     global()
         .used
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|&n| n <= budget)
         })
         .is_ok()

@@ -43,24 +43,7 @@ fn is_rule_option(field: &str) -> bool {
 ///
 /// 值中允许出现逗号（如 `DOMAIN-REGEX` 的 `{1,3}`）：策略总是去掉末尾选项后的最后一段。
 pub fn split_rule_line(line: &str) -> Option<(String, String, String)> {
-    let mut fields: Vec<&str> = line.split(',').map(str::trim).collect();
-    let ty = fields.first()?.to_ascii_uppercase();
-    if ty == "MATCH" || ty == "FINAL" {
-        let policy = fields.get(1).filter(|p| !p.is_empty())?;
-        return Some((ty, String::new(), policy.to_string()));
-    }
-    while fields.len() > 3 && OPTIONS.contains(&fields.last()?.to_ascii_lowercase().as_str()) {
-        fields.pop();
-    }
-    if fields.len() < 3 {
-        return None;
-    }
-    let policy = fields.pop()?.to_string();
-    let value = fields[1..].join(",");
-    if value.is_empty() || policy.is_empty() {
-        return None;
-    }
-    Some((ty, value, policy))
+    split_rule_line_with(line, None, false)
 }
 
 /// 拆分模块中的一行规则为（类型，值，策略）。
@@ -69,6 +52,14 @@ pub fn split_rule_line(line: &str) -> Option<(String, String, String)> {
 pub(super) fn split_module_rule_line(
     line: &str,
     default_policy: Option<&str>,
+) -> Option<(String, String, String)> {
+    split_rule_line_with(line, default_policy, true)
+}
+
+fn split_rule_line_with(
+    line: &str,
+    default_policy: Option<&str>,
+    allow_pre_option: bool,
 ) -> Option<(String, String, String)> {
     let mut fields: Vec<&str> = line.split(',').map(str::trim).collect();
     let ty = fields.first()?.to_ascii_uppercase();
@@ -83,17 +74,15 @@ pub(super) fn split_module_rule_line(
     if fields.len() == 2 {
         let policy = default_policy?;
         let value = fields[1];
-        if value.is_empty() {
-            return None;
-        }
-        return Some((ty, value.to_string(), policy.to_string()));
+        return (!value.is_empty()).then(|| (ty, value.to_string(), policy.to_string()));
     }
     if fields.len() < 3 {
         return None;
     }
     let policy = fields.pop()?.to_string();
     // 兼容把 `no-resolve` 写在策略前的写法：`IP-CIDR,1.2.3.4/32,no-resolve,REJECT`
-    if fields.len() >= 3
+    if allow_pre_option
+        && fields.len() >= 3
         && matches!(ty.as_str(), "IP-CIDR" | "IP-CIDR6" | "IP-ASN" | "GEOIP")
         && is_rule_option(fields.last()?)
     {
@@ -343,7 +332,7 @@ fn parse_body(
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(value);
-            regex::Regex::new(raw).map_err(|_| format!("invalid regex `{value}`"))?;
+            super::bounded_regex(raw).map_err(|_| format!("invalid regex `{value}`"))?;
             RuleKind::DomainRegex(raw.to_string())
         }
         "IP-CIDR" | "IP-CIDR6" => RuleKind::IpCidr(
@@ -381,7 +370,7 @@ fn parse_body(
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(value);
-            regex::Regex::new(raw).map_err(|_| format!("invalid regex `{value}`"))?;
+            super::bounded_regex(raw).map_err(|_| format!("invalid regex `{value}`"))?;
             RuleKind::UrlRegex(raw.to_string())
         }
         // 只在 Android 上编译进规则表。其它平台在 `parse` 里记一条说明后跳过。
@@ -401,11 +390,19 @@ fn parse_body(
 }
 
 pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<Vec<RuleSpec>, ConfigError> {
-    let mut rules = Vec::new();
     let lines: Vec<String> = match get(root, "rules") {
         Some(Yaml::Array(a)) => a.iter().filter_map(scalar).collect(),
         _ => Vec::new(),
     };
+    parse_lines(lines, b, true)
+}
+
+pub(super) fn parse_lines(
+    lines: impl IntoIterator<Item = String>,
+    b: &mut Builder,
+    append_final: bool,
+) -> Result<Vec<RuleSpec>, ConfigError> {
+    let mut rules = Vec::new();
     let mut unsupported: std::collections::BTreeMap<String, usize> = Default::default();
     let mut android_packages = 0usize;
     for line in lines {
@@ -489,7 +486,7 @@ pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<Vec<RuleSpec>, Confi
     }
     if android_packages > 0 {
         b.warn(format!(
-            "ignored {android_packages} PROCESS-NAME rules: Android package routing is not supported on iOS"
+            "ignored {android_packages} PROCESS-NAME rules: Android package routing is not supported on this platform"
         ));
     }
     if !unsupported.is_empty() {
@@ -502,7 +499,7 @@ pub(super) fn parse(root: &Yaml, b: &mut Builder) -> Result<Vec<RuleSpec>, Confi
             detail.join(", ")
         ));
     }
-    if !matches!(rules.last().map(|r| &r.kind), Some(RuleKind::Final)) {
+    if append_final && !matches!(rules.last().map(|r| &r.kind), Some(RuleKind::Final)) {
         let direct = b.names[TAG_DIRECT];
         rules.push(RuleSpec {
             kind: RuleKind::Final,

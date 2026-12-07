@@ -5,8 +5,12 @@
 //! Copyright (C) 2021–2026 MetaCubeX contributors，SPDX-License-Identifier: GPL-3.0-or-later
 //! XorShift 的初始化按 shadowsocksr（Python）实现：不修改调用方的摘要，不足 16 字节补零。
 
+use std::cell::RefCell;
+
 use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
+use rand::rngs::SmallRng;
+use rand::{RngCore, SeedableRng};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha1::Sha1;
 
@@ -63,6 +67,7 @@ pub(crate) fn kdf(password: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
+/// 密码学随机字节（用于 IV 与 client_id）。
 pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     let mut b = vec![0u8; len];
     SystemRandom::new()
@@ -71,9 +76,28 @@ pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     b
 }
 
+/// 填充用随机字节：走线程本地 SmallRng，避免每帧触发 getentropy 系统调用与临时 Vec 分配。
+pub(crate) fn append_padding(out: &mut Vec<u8>, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = out.len();
+    out.resize(start + len, 0);
+    fill_padding(&mut out[start..]);
+}
+
+pub(crate) fn fill_padding(dst: &mut [u8]) {
+    thread_local! {
+        static RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+    }
+    RNG.with(|rng| rng.borrow_mut().fill_bytes(dst));
+}
+
 pub(crate) fn random_u32() -> u32 {
-    let b = random_bytes(4);
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    thread_local! {
+        static RNG: RefCell<SmallRng> = RefCell::new(SmallRng::from_os_rng());
+    }
+    RNG.with(|rng| rng.borrow_mut().next_u32())
 }
 
 /// 0..n 的随机数；n 为 0 时返回 0。

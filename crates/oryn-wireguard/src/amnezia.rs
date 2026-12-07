@@ -28,13 +28,16 @@ pub struct Amnezia {
     spec: AmneziaSpec,
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len + 8);
-    while out.len() < len {
-        out.extend_from_slice(&random_u64().to_le_bytes());
+fn fill_random(buf: &mut [u8]) {
+    let mut chunks = buf.chunks_exact_mut(8);
+    for c in &mut chunks {
+        c.copy_from_slice(&random_u64().to_le_bytes());
     }
-    out.truncate(len);
-    out
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        let tail = random_u64().to_le_bytes();
+        rem.copy_from_slice(&tail[..rem.len()]);
+    }
 }
 
 impl Amnezia {
@@ -46,17 +49,26 @@ impl Amnezia {
         self.spec.h[(kind - 1) as usize]
     }
 
-    /// 发送：返回要依次发出的数据报（握手发起前先有垃圾包）。无法识别的消息原样返回。
-    pub fn outgoing(&self, message: &[u8]) -> Vec<Vec<u8>> {
+    /// 原地变形并逐个发送：数据消息（无填充）零分配、零拷贝；握手发起前附带垃圾包。
+    pub fn send_in_place(&self, message: &mut [u8], mut send: impl FnMut(&[u8])) {
         let Some(kind) = standard_kind(message) else {
-            return vec![message.to_vec()];
+            send(message);
+            return;
         };
-        let mut out = Vec::new();
-        if kind == INIT {
+        if kind == INIT && self.spec.jc > 0 {
             let span = usize::from(self.spec.jmax.saturating_sub(self.spec.jmin)) + 1;
+            let mut stack = [0u8; 1500];
+            let mut heap = Vec::new();
             for _ in 0..self.spec.jc {
                 let len = usize::from(self.spec.jmin) + (random_u64() as usize) % span;
-                out.push(random_bytes(len));
+                if len <= stack.len() {
+                    fill_random(&mut stack[..len]);
+                    send(&stack[..len]);
+                } else {
+                    heap.resize(len, 0);
+                    fill_random(&mut heap);
+                    send(&heap);
+                }
             }
         }
         let padding = match kind {
@@ -64,16 +76,28 @@ impl Amnezia {
             RESPONSE => usize::from(self.spec.s2),
             _ => 0,
         };
-        let mut wire = random_bytes(padding);
-        let start = wire.len();
-        wire.extend_from_slice(message);
-        wire[start..start + 4].copy_from_slice(&self.header(kind).to_le_bytes());
-        out.push(wire);
+        let header = self.header(kind).to_le_bytes();
+        if padding == 0 {
+            message[0..4].copy_from_slice(&header);
+            send(message);
+            return;
+        }
+        let mut wire = vec![0u8; padding + message.len()];
+        fill_random(&mut wire[..padding]);
+        wire[padding..].copy_from_slice(message);
+        wire[padding..padding + 4].copy_from_slice(&header);
+        send(&wire);
+    }
+
+    #[cfg(test)]
+    pub fn outgoing(&self, message: &[u8]) -> Vec<Vec<u8>> {
+        let mut copy = message.to_vec();
+        let mut out = Vec::new();
+        self.send_in_place(&mut copy, |wire| out.push(wire.to_vec()));
         out
     }
 
-    /// 接收：还原成标准 WireGuard 消息。垃圾包与无法识别的数据报返回 None。
-    pub fn incoming(&self, datagram: &[u8]) -> Option<Vec<u8>> {
+    fn classify(&self, datagram: &[u8]) -> Option<(usize, u32)> {
         let s1 = usize::from(self.spec.s1);
         let s2 = usize::from(self.spec.s2);
         // 带填充的握手消息按长度识别，再核对填充之后的类型值
@@ -82,7 +106,7 @@ impl Amnezia {
                 && datagram.len() == padding + len
                 && self.type_at(datagram, padding) == Some(self.header(kind))
             {
-                return Some(restore(&datagram[padding..], kind));
+                return Some((padding, kind));
             }
         }
         let value = self.type_at(datagram, 0)?;
@@ -97,19 +121,27 @@ impl Amnezia {
         } else {
             return None;
         };
-        ok.then(|| restore(datagram, kind))
+        ok.then_some((0, kind))
+    }
+
+    /// 原地还原为标准 WireGuard 消息，零分配、零拷贝；垃圾包与无法识别的数据报返回 None。
+    pub fn incoming_in_place<'a>(&self, datagram: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        let (offset, kind) = self.classify(datagram)?;
+        let out = &mut datagram[offset..];
+        out[0..4].copy_from_slice(&kind.to_le_bytes());
+        Some(out)
+    }
+
+    #[cfg(test)]
+    pub fn incoming(&self, datagram: &[u8]) -> Option<Vec<u8>> {
+        let mut copy = datagram.to_vec();
+        self.incoming_in_place(&mut copy).map(|s| s.to_vec())
     }
 
     fn type_at(&self, datagram: &[u8], at: usize) -> Option<u32> {
         let bytes = datagram.get(at..at + 4)?;
         Some(u32::from_le_bytes(bytes.try_into().ok()?))
     }
-}
-
-fn restore(message: &[u8], kind: u32) -> Vec<u8> {
-    let mut out = message.to_vec();
-    out[0..4].copy_from_slice(&kind.to_le_bytes());
-    out
 }
 
 /// boringtun 产出的标准消息类型。

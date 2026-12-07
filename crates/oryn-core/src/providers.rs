@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -17,7 +18,6 @@ use crate::download::get_via;
 
 /// 未设置 `size-limit` 时的下载上限，防止异常文件耗尽内存。
 const DEFAULT_MAX_BODY: usize = 32 * 1024 * 1024;
-const MAX_PROVIDER_BODY: usize = DEFAULT_MAX_BODY;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// 从未成功下载时的重试间隔。
 const RETRY: Duration = Duration::from_secs(60);
@@ -75,7 +75,7 @@ fn load_slot_local(slot: &RuleSetSlot, spec: &ProviderSpec, data_dir: Option<&Pa
             let Some(path) = cache_file(data_dir, spec) else {
                 return false;
             };
-            match std::fs::read(&path) {
+            match read_bounded(&path, DEFAULT_MAX_BODY) {
                 Ok(bytes) => {
                     let updated = std::fs::metadata(&path)
                         .and_then(|m| m.modified())
@@ -184,18 +184,6 @@ pub(crate) fn build_store(
     }
 }
 
-/// 同步加载本地已有的内容。返回是否有规则集需要 GEOIP。
-#[allow(dead_code)]
-pub fn load_local(config: &RuntimeConfig, store: &RuleSetStore, data_dir: Option<&Path>) -> bool {
-    let mut uses_geoip = false;
-    for (i, spec) in config.providers.iter().enumerate() {
-        if let Some(slot) = store.slot(i) {
-            uses_geoip |= load_slot_local(slot, spec, data_dir, true);
-        }
-    }
-    uses_geoip
-}
-
 /// 为每个 `http` 规则集启动下载 / 更新任务；`force_indices` 中的规则集立即触发一次更新。
 pub fn spawn_updates_with_changed(
     ctx: &Rc<EngineCtx>,
@@ -228,11 +216,6 @@ pub fn spawn_updates_with_changed(
     }
 }
 
-#[allow(dead_code)]
-pub fn spawn_updates(ctx: &Rc<EngineCtx>, state: &Rc<RuntimeState>) {
-    spawn_updates_with_changed(ctx, state, &[]);
-}
-
 async fn update_loop(
     ctx: Rc<EngineCtx>,
     state: Weak<RuntimeState>,
@@ -255,13 +238,14 @@ async fn update_loop(
     }
 }
 
-fn commit_slot_update(
-    ctx: &EngineCtx,
+fn finalize_slot_update(
+    ctx: &Rc<EngineCtx>,
+    state: &Rc<RuntimeState>,
     slot: &Arc<RuleSetSlot>,
     set: RuleSet,
     count: usize,
     name: &str,
-) {
+) -> usize {
     let uses_geoip = set.uses_geoip();
     slot.set(set, SystemTime::now());
     ctx.resource_revision
@@ -280,9 +264,20 @@ fn commit_slot_update(
     info!("rule provider `{name}` updated: {count} rules");
     crate::events::push("resource", "Rule set updated", format!("{name}: {count} rules"));
     if uses_geoip {
-        // 调用方按需触发 geo::ensure
-        let _ = uses_geoip;
+        crate::geo::ensure(ctx, state);
     }
+    count
+}
+
+fn begin_slot_update(
+    state: &RuntimeState,
+    i: usize,
+) -> Result<(&ProviderSpec, Arc<RuleSetSlot>, SlotUpdateGuard), String> {
+    let spec = state.config.providers.get(i).ok_or("no such provider")?;
+    let slot = state.rule_sets.slot(i).cloned().ok_or("no such provider")?;
+    let guard = SlotUpdateGuard::try_begin(&slot)
+        .ok_or_else(|| "rule provider update already in progress".to_string())?;
+    Ok((spec, slot, guard))
 }
 
 /// 立即重新读取本地 `file` 规则集并原子替换槽位内容。
@@ -296,10 +291,8 @@ pub fn reload_file(
         return Err("not a file provider".into());
     }
     let path = cache_file(ctx.data_dir(), spec).ok_or("no data directory for file rule provider")?;
-    let slot = state.rule_sets.slot(i).cloned().ok_or("no such provider")?;
-    let _updating = SlotUpdateGuard::try_begin(&slot)
-        .ok_or_else(|| "rule provider update already in progress".to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| {
+    let (spec, slot, _updating) = begin_slot_update(state, i)?;
+    let bytes = read_bounded(&path, DEFAULT_MAX_BODY).map_err(|e| {
         let msg = format!("cannot read {}: {e}", path.display());
         slot.set_error(msg.clone());
         msg
@@ -311,12 +304,7 @@ pub fn reload_file(
         slot.set_error(msg.clone());
         return Err(msg);
     }
-    let uses_geoip = set.uses_geoip();
-    commit_slot_update(ctx, &slot, set, stats.loaded, &spec.name);
-    if uses_geoip {
-        crate::geo::ensure(ctx, state);
-    }
-    Ok(stats.loaded)
+    Ok(finalize_slot_update(ctx, state, &slot, set, stats.loaded, &spec.name))
 }
 
 /// 直接推送规则集全文内容以热更新对应槽位（无需重启或重载整份配置）。
@@ -327,10 +315,7 @@ pub fn apply_content(
     content: &str,
     persist: bool,
 ) -> Result<usize, String> {
-    let spec = state.config.providers.get(i).ok_or("no such provider")?;
-    let slot = state.rule_sets.slot(i).cloned().ok_or("no such provider")?;
-    let _updating = SlotUpdateGuard::try_begin(&slot)
-        .ok_or_else(|| "rule provider update already in progress".to_string())?;
+    let (spec, slot, _updating) = begin_slot_update(state, i)?;
     let (set, stats) = parse_rule_set(content, spec.behavior, spec.format, spec.domain_style);
     if stats.loaded == 0 {
         return Err("no usable rules in pushed content".into());
@@ -341,12 +326,7 @@ pub fn apply_content(
                 .map_err(|e| format!("cannot persist rule provider `{}`: {e}", spec.name))?;
         }
     }
-    let uses_geoip = set.uses_geoip();
-    commit_slot_update(ctx, &slot, set, stats.loaded, &spec.name);
-    if uses_geoip {
-        crate::geo::ensure(ctx, state);
-    }
-    Ok(stats.loaded)
+    Ok(finalize_slot_update(ctx, state, &slot, set, stats.loaded, &spec.name))
 }
 
 /// 直接推送条目列表热更新规则集槽位。
@@ -357,10 +337,7 @@ pub fn apply_payload(
     payload: &[String],
     persist: bool,
 ) -> Result<usize, String> {
-    let spec = state.config.providers.get(i).ok_or("no such provider")?;
-    let slot = state.rule_sets.slot(i).cloned().ok_or("no such provider")?;
-    let _updating = SlotUpdateGuard::try_begin(&slot)
-        .ok_or_else(|| "rule provider update already in progress".to_string())?;
+    let (spec, slot, _updating) = begin_slot_update(state, i)?;
     let (set, stats) = build_inline(payload, spec.behavior);
     if stats.loaded == 0 {
         return Err("no usable rules in pushed payload".into());
@@ -378,7 +355,11 @@ pub fn apply_payload(
                 ProviderFormat::Yaml => {
                     let mut out = String::from("payload:\n");
                     for item in payload {
-                        out.push_str(&format!("  - '{}'\n", item.replace('\'', "''")));
+                        let quoted = serde_json::to_string(item)
+                            .map_err(|e| format!("cannot serialize rule item: {e}"))?;
+                        out.push_str("  - ");
+                        out.push_str(&quoted);
+                        out.push('\n');
                     }
                     out
                 }
@@ -387,12 +368,7 @@ pub fn apply_payload(
                 .map_err(|e| format!("cannot persist rule provider `{}`: {e}", spec.name))?;
         }
     }
-    let uses_geoip = set.uses_geoip();
-    commit_slot_update(ctx, &slot, set, stats.loaded, &spec.name);
-    if uses_geoip {
-        crate::geo::ensure(ctx, state);
-    }
-    Ok(stats.loaded)
+    Ok(finalize_slot_update(ctx, state, &slot, set, stats.loaded, &spec.name))
 }
 
 /// 下载并替换一个规则集，成功时写入缓存。
@@ -411,14 +387,11 @@ pub async fn download(
     else {
         return Err("not an http provider".into());
     };
-    let slot = state.rule_sets.slot(i).cloned().ok_or("no such provider")?;
-    let Some(_updating) = SlotUpdateGuard::try_begin(&slot) else {
-        return Err("rule provider update already in progress".into());
-    };
+    let (spec, slot, _updating) = begin_slot_update(state, i)?;
     let opts = Options {
         timeout: DOWNLOAD_TIMEOUT,
         max_body: if *size_limit > 0 {
-            (*size_limit).min(MAX_PROVIDER_BODY as u64) as usize
+            (*size_limit).min(DEFAULT_MAX_BODY as u64) as usize
         } else {
             DEFAULT_MAX_BODY
         },
@@ -429,9 +402,10 @@ pub async fn download(
             .acquire()
             .await
             .map_err(|_| "rule provider download limiter closed".to_string())?;
-        warn!("rule provider `{}` downloading", spec.name);
+        info!("rule provider `{}` downloading", spec.name);
         let resp = get_via(
             &state.routing,
+            Some(&ctx.dns),
             state.config.direct_index(),
             *via,
             url,
@@ -447,42 +421,74 @@ pub async fn download(
         if stats.loaded == 0 {
             return Err("no usable rules in the downloaded file".into());
         }
+        let current = ctx.state();
+        if !current.rule_sets.slots().iter().any(|s| Arc::ptr_eq(s, &slot)) {
+            return Err("rule provider configuration changed".into());
+        }
         if let Some(path) = cache_file(ctx.data_dir(), spec) {
             if let Err(e) = write_atomic(&path, &resp.body) {
                 warn!("rule provider `{}`: cannot write cache: {e}", spec.name);
             }
         }
-        let uses_geoip = set.uses_geoip();
-        commit_slot_update(ctx, &slot, set, stats.loaded, &spec.name);
-        Ok((stats.loaded, uses_geoip))
+        Ok(finalize_slot_update(ctx, &current, &slot, set, stats.loaded, &spec.name))
     }
     .await;
     match result {
-        Ok((n, uses_geoip)) => {
-            if uses_geoip {
-                crate::geo::ensure(ctx, &ctx.state());
-            }
-            Ok(n)
-        }
+        Ok(n) => Ok(n),
         Err(e) => {
-            warn!("rule provider `{}` update failed: {e}", spec.name);
-            crate::events::push(
-                "resource",
-                "Rule set update failed",
-                format!("{}: {e}", spec.name),
-            );
-            slot.set_error(e.clone());
+            if ctx
+                .state()
+                .rule_sets
+                .slots()
+                .iter()
+                .any(|s| Arc::ptr_eq(s, &slot))
+            {
+                warn!("rule provider `{}` update failed: {e}", spec.name);
+                crate::events::push(
+                    "resource",
+                    "Rule set update failed",
+                    format!("{}: {e}", spec.name),
+                );
+                slot.set_error(e.clone());
+            }
             Err(e)
         }
     }
 }
 
-/// 先写临时文件再改名，避免读到写了一半的文件。
+static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 有界读取文件，避免异常超大缓存耗尽扩展内存。
+pub(crate) fn read_bounded(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((max as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "resource exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// 先写唯一临时文件再改名，避免并发覆盖或读到写了一半的文件；失败时清理临时文件。
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    if let Err(e) = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }

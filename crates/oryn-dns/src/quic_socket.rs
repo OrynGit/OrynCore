@@ -100,8 +100,12 @@ impl AsyncUdpSocket for PacketConnSocket {
             .unwrap_or(transmit.contents.len())
             .max(1);
         for chunk in transmit.contents.chunks(segment) {
-            // 队列满时丢弃（UDP 语义），不返回 WouldBlock
-            let _ = self.tx.try_send((chunk.to_vec(), transmit.destination));
+            // 队列满时丢弃（UDP 语义），不返回 WouldBlock；但通道关闭时返回 BrokenPipe。
+            if let Err(mpsc::error::TrySendError::Closed(_)) =
+                self.tx.try_send((chunk.to_vec(), transmit.destination))
+            {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
         }
         Ok(())
     }

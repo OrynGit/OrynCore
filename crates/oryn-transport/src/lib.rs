@@ -68,6 +68,43 @@ pub struct WsStream<S> {
     flush_control: bool,
 }
 
+/// 校验 HTTP/1.1 请求行 / 首部中不允许出现 CR / LF / NUL，防止首部注入。
+pub(crate) fn check_header_token(value: &str) -> io::Result<()> {
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP transport header contains invalid control character",
+        ));
+    }
+    Ok(())
+}
+
+/// 逐字节有界读取 HTTP/1.1 响应首部至 `\r\n\r\n`（绝不多读后续协议载荷）。
+pub(crate) async fn read_http_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max: usize,
+    label: &str,
+) -> io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label} response too large"),
+            ));
+        }
+        if stream.read_exact(&mut byte).await.is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("{label} response truncated"),
+            ));
+        }
+        head.push(byte[0]);
+    }
+    Ok(head)
+}
+
 /// HTTP/1.1 Upgrade：有界读取握手首部，101 后返回裸字节流。
 pub async fn connect_http_upgrade<S>(
     mut stream: S,
@@ -78,19 +115,27 @@ pub async fn connect_http_upgrade<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let host = spec
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(authority);
+    check_header_token(&spec.path)?;
+    check_header_token(host)?;
     let mut request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
+        "GET {} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
         spec.path,
-        spec.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or(authority)
     );
     for (name, value) in &spec.headers {
-        if name.eq_ignore_ascii_case("host") {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("upgrade")
+        {
             continue;
         }
+        check_header_token(name)?;
+        check_header_token(value)?;
         request.push_str(name);
         request.push_str(": ");
         request.push_str(value);
@@ -99,23 +144,7 @@ where
     request.push_str("\r\n");
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
-    let mut response = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    while !response.windows(4).any(|w| w == b"\r\n\r\n") {
-        if response.len() >= 32 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "HTTPUpgrade response too large",
-            ));
-        }
-        if stream.read_exact(&mut byte).await.is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "HTTPUpgrade response truncated",
-            ));
-        }
-        response.push(byte[0]);
-    }
+    let response = read_http_head(&mut stream, 32 * 1024, "HTTPUpgrade").await?;
     let head = String::from_utf8_lossy(&response);
     let mut lines = head.split("\r\n");
     let status = lines.next().unwrap_or_default();

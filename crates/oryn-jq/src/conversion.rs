@@ -1,7 +1,7 @@
 //! 省去大正文的 Display -> String -> JSON 往返；特殊值保留原来的解析语义。
 use jaq_json::{Num, Val};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{self, Write};
 
 fn legacy(value: &Val) -> Result<Value, String> {
     serde_json::from_str(&value.to_string()).map_err(|e| format!("jq output: {e}"))
@@ -11,6 +11,56 @@ pub(super) fn to_json(value: &Val) -> Result<Value, String> {
     convert(value, 0)
 }
 
+/// 带硬上限的写入器：任意一次写入越界即在写入前中止，防止大字符串或对象超出 `max_output`。
+struct LimitedWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl LimitedWriter<'_> {
+    fn push_byte(&mut self, b: u8) -> Result<(), String> {
+        if self.buf.len() >= self.limit {
+            self.exceeded = true;
+            return Err("jq output exceeds limit".into());
+        }
+        self.buf.push(b);
+        Ok(())
+    }
+
+    fn push_bytes(&mut self, s: &[u8]) -> Result<(), String> {
+        if self.buf.len().saturating_add(s.len()) > self.limit {
+            self.exceeded = true;
+            return Err("jq output exceeds limit".into());
+        }
+        self.buf.extend_from_slice(s);
+        Ok(())
+    }
+
+    fn map_err(&self, e: impl std::fmt::Display) -> String {
+        if self.exceeded {
+            "jq output exceeds limit".into()
+        } else {
+            format!("jq output: {e}")
+        }
+    }
+}
+
+impl Write for LimitedWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::other("jq output exceeds limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// 直接把 `jaq_json::Val` 流式写为严格 JSON 字节，避免构造第二棵 `serde_json::Value` 树；
 /// 写出超过 `max_output` 时立即中止。
 pub(super) fn to_json_bytes(
@@ -18,100 +68,96 @@ pub(super) fn to_json_bytes(
     max_output: usize,
     initial_cap: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(initial_cap.min(max_output));
-    write_val(value, 0, &mut out, max_output)?;
-    if out.len() > max_output {
-        return Err("jq output exceeds limit".into());
-    }
+    let mut out = Vec::with_capacity(initial_cap.min(max_output).min(64 * 1024));
+    let mut writer = LimitedWriter {
+        buf: &mut out,
+        limit: max_output,
+        exceeded: false,
+    };
+    write_val(value, 0, &mut writer)?;
     if out.capacity() > out.len().saturating_add(64 * 1024) && out.capacity() > out.len() * 2 {
         out.shrink_to_fit();
     }
     Ok(out)
 }
 
-fn check_out_len(out: &[u8], max_output: usize) -> Result<(), String> {
-    if out.len() > max_output {
-        Err("jq output exceeds limit".into())
-    } else {
-        Ok(())
-    }
-}
-
-fn write_val(value: &Val, depth: usize, out: &mut Vec<u8>, max_output: usize) -> Result<(), String> {
+fn write_val(value: &Val, depth: usize, out: &mut LimitedWriter<'_>) -> Result<(), String> {
     match value {
-        Val::Null => out.extend_from_slice(b"null"),
-        Val::Bool(true) => out.extend_from_slice(b"true"),
-        Val::Bool(false) => out.extend_from_slice(b"false"),
+        Val::Null => out.push_bytes(b"null")?,
+        Val::Bool(true) => out.push_bytes(b"true")?,
+        Val::Bool(false) => out.push_bytes(b"false")?,
         Val::Num(Num::Int(i)) => {
-            write!(out, "{i}").map_err(|e| format!("jq output: {e}"))?;
+            write!(out, "{i}").map_err(|e| out.map_err(e))?;
         }
         Val::Num(Num::Float(f)) => {
             if !f.is_finite() {
                 return Err("jq output: non-finite number".into());
             }
-            serde_json::to_writer(&mut *out, f).map_err(|e| format!("jq output: {e}"))?;
+            serde_json::to_writer(&mut *out, f).map_err(|e| out.map_err(e))?;
         }
         Val::Num(Num::BigInt(_)) | Val::Num(Num::Dec(_)) => {
             let v = legacy(value)?;
-            serde_json::to_writer(&mut *out, &v).map_err(|e| format!("jq output: {e}"))?;
+            serde_json::to_writer(&mut *out, &v).map_err(|e| out.map_err(e))?;
         }
         Val::BStr(_) => return Err("jq output: byte string is not valid JSON".into()),
         Val::TStr(s) => match std::str::from_utf8(s) {
             Ok(text) => {
-                serde_json::to_writer(&mut *out, text).map_err(|e| format!("jq output: {e}"))?;
+                serde_json::to_writer(&mut *out, text).map_err(|e| out.map_err(e))?;
             }
             Err(_) => {
                 let v = legacy(value)?;
-                serde_json::to_writer(&mut *out, &v).map_err(|e| format!("jq output: {e}"))?;
+                serde_json::to_writer(&mut *out, &v).map_err(|e| out.map_err(e))?;
             }
         },
         Val::Arr(a) => {
             check_depth(depth)?;
-            out.push(b'[');
+            out.push_byte(b'[')?;
             for (idx, item) in a.iter().enumerate() {
                 if idx > 0 {
-                    out.push(b',');
+                    out.push_byte(b',')?;
                 }
-                write_val(item, depth + 1, out, max_output)?;
-                check_out_len(out, max_output)?;
+                write_val(item, depth + 1, out)?;
             }
-            out.push(b']');
+            out.push_byte(b']')?;
         }
         Val::Obj(o) => {
             check_depth(depth)?;
-            // 仅当存在非文本键或非法 UTF-8 键（可能碰撞为 U+FFFD）时回退到 Value 路径，保证去重与报错完全一致。
-            let fast_keys = o
-                .keys()
-                .all(|k| matches!(k, Val::TStr(s) if std::str::from_utf8(s).is_ok()));
-            if !fast_keys {
-                let v = convert(value, depth)?;
-                serde_json::to_writer(&mut *out, &v).map_err(|e| format!("jq output: {e}"))?;
-                return check_out_len(out, max_output);
-            }
-            out.push(b'{');
+            // 单遍写出；若遇到非法 UTF-8 键（可能碰撞为 U+FFFD），回滚并回退到去重路径。
+            let start = out.buf.len();
+            out.push_byte(b'{')?;
+            let mut need_fallback = false;
             for (idx, (key, val)) in o.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
                 let Val::TStr(bytes) = key else {
-                    unreachable!("checked all keys are valid UTF-8 TStr")
+                    return Err("jq output: object key must be a string".into());
                 };
-                let text = std::str::from_utf8(bytes).expect("checked valid UTF-8");
-                serde_json::to_writer(&mut *out, text).map_err(|e| format!("jq output: {e}"))?;
-                out.push(b':');
-                write_val(val, depth + 1, out, max_output)?;
-                check_out_len(out, max_output)?;
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    need_fallback = true;
+                    break;
+                };
+                if idx > 0 {
+                    out.push_byte(b',')?;
+                }
+                serde_json::to_writer(&mut *out, text).map_err(|e| out.map_err(e))?;
+                out.push_byte(b':')?;
+                write_val(val, depth + 1, out)?;
             }
-            out.push(b'}');
+            if need_fallback {
+                out.buf.truncate(start);
+                let v = convert(value, depth)?;
+                serde_json::to_writer(&mut *out, &v).map_err(|e| out.map_err(e))?;
+                return Ok(());
+            }
+            out.push_byte(b'}')?;
         }
     }
-    check_out_len(out, max_output)
+    Ok(())
 }
 
 fn convert(value: &Val, depth: usize) -> Result<Value, String> {
     match value {
         Val::Null => Ok(Value::Null),
         Val::Bool(b) => Ok(Value::Bool(*b)),
+        Val::Num(Num::Int(i)) => Ok(Value::Number((*i as i64).into())),
         // 浮点文本解析可能改变末位舍入/负零的表示；保留旧路径，不直接 from_f64。
         Val::Num(_) | Val::BStr(_) => legacy(value),
         Val::TStr(s) => match std::str::from_utf8(s) {
@@ -138,8 +184,8 @@ fn convert(value: &Val, depth: usize) -> Result<Value, String> {
                             _ => unreachable!("text string must decode to JSON string"),
                         },
                     },
-                    // 非字符串键原先产生非法 JSON，不能悄悄字符串化它。
-                    _ => return legacy(&Val::Obj(o.clone())),
+                    // 非字符串键产生非法 JSON，直接拒绝而不经 legacy 整棵树序列化。
+                    _ => return Err("jq output: object key must be a string".into()),
                 };
                 map.insert(key, convert(value, depth + 1)?);
             }

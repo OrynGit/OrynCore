@@ -11,28 +11,29 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use oryn_config::TargetAddr;
 use tokio::io::{AsyncReadExt, ReadHalf};
-use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     decode_udp_response, encode_udp_target, Config, Frame, PacketWriter, Rx, Tx, READ_CHUNK,
     UDP_FORWARD,
 };
-use crate::{BoxStream, PacketConn};
+use crate::{inbox::Inbox, BoxStream, PacketConn};
 
 /// 每个 Snell 出站最多的共用 UDP 连接数。
 pub(super) const MAX_SHARED_CONNECTIONS: usize = 4;
 /// 每条共用连接最多承载的会话数。
 pub(super) const MAX_ROUTES: usize = 128;
-/// 每个会话待取回包的上限（个），满则丢弃。
+/// 每个会话待取回包的上限（包数与字节数双重上限），满则丢弃。
 const ROUTE_QUEUE: usize = 64;
+const ROUTE_BYTES: usize = 256 * 1024;
 /// 最后一个会话结束后，连接保留多久再关闭。
 const SHARED_IDLE: Duration = Duration::from_secs(30);
 const IDLE_CHECK: Duration = Duration::from_secs(5);
 
-type Delivery = mpsc::Sender<(Vec<u8>, SocketAddr)>;
+type Delivery = Arc<Inbox<(Vec<u8>, SocketAddr)>>;
 
 static NEXT_ROUTE: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +94,7 @@ pub(super) struct SharedConn {
     write: tokio::sync::Mutex<PacketWriter>,
     routes: Mutex<Routes>,
     closed: AtomicBool,
+    close: CancellationToken,
 }
 
 #[derive(Default)]
@@ -109,16 +111,19 @@ impl SharedConn {
         tx: Tx,
         rx: Rx,
         inbuf: BytesMut,
-        queue: VecDeque<Vec<u8>>,
+        queue: VecDeque<Bytes>,
     ) -> Arc<Self> {
         let (read, write) = tokio::io::split(io);
+        let close = CancellationToken::new();
         let conn = Arc::new(Self {
             write: tokio::sync::Mutex::new(PacketWriter::new(write, tx)),
             routes: Mutex::new(Routes::default()),
             closed: AtomicBool::new(false),
+            close: close.clone(),
         });
         tokio::spawn(read_loop(
             Arc::downgrade(&conn),
+            close,
             cfg,
             read,
             rx,
@@ -140,22 +145,24 @@ impl SharedConn {
         if routes.map.len() >= MAX_ROUTES || routes.map.contains_key(&addr) {
             return None;
         }
-        let (tx, rx) = mpsc::channel(ROUTE_QUEUE);
+        let inbox = Arc::new(Inbox::with_bytes(ROUTE_QUEUE, ROUTE_BYTES));
         let id = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
-        routes.map.insert(addr, (id, tx));
+        routes.map.insert(addr, (id, inbox.clone()));
         routes.idle_since = None;
         Some(SharedPacket {
             conn: conn.clone(),
             id,
             addr,
-            rx: tokio::sync::Mutex::new(rx),
+            rx: inbox,
         })
     }
 
     fn unregister(&self, addr: SocketAddr, id: u64) {
         let mut routes = self.routes.lock().unwrap();
         if routes.map.get(&addr).is_some_and(|(owner, _)| *owner == id) {
-            routes.map.remove(&addr);
+            if let Some((_, inbox)) = routes.map.remove(&addr) {
+                inbox.close();
+            }
         }
         if routes.map.is_empty() {
             routes.idle_since = Some(Instant::now());
@@ -164,9 +171,9 @@ impl SharedConn {
 
     fn deliver(&self, from: SocketAddr, payload: &[u8]) {
         let routes = self.routes.lock().unwrap();
-        if let Some((_, tx)) = routes.map.get(&from) {
+        if let Some((_, inbox)) = routes.map.get(&from) {
             // 会话来不及取时丢弃（UDP 语义），不阻塞读任务
-            let _ = tx.try_send((payload.to_vec(), from));
+            let _ = inbox.try_send_sized((payload.to_vec(), from), payload.len());
         } else {
             log::debug!(
                 "snell: dropping a UDP reply from {from}, no session is registered for it ({} routes)",
@@ -183,20 +190,24 @@ impl SharedConn {
                 .is_some_and(|since| since.elapsed() >= SHARED_IDLE)
     }
 
-    /// 标记关闭并丢弃所有路由：会话的接收端随即返回错误。
+    /// 标记关闭、唤醒读循环并关闭所有路由：会话的接收端随即返回错误。
     fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
-        self.routes.lock().unwrap().map.clear();
+        self.close.cancel();
+        for (_, (_, inbox)) in self.routes.lock().unwrap().map.drain() {
+            inbox.close();
+        }
     }
 }
 
 async fn read_loop(
     conn: Weak<SharedConn>,
+    close: CancellationToken,
     cfg: Arc<Config>,
     mut read: ReadHalf<BoxStream>,
     mut rx: Rx,
     mut inbuf: BytesMut,
-    mut queue: VecDeque<Vec<u8>>,
+    mut queue: VecDeque<Bytes>,
 ) {
     let v4 = matches!(
         cfg.spec.version,
@@ -204,7 +215,6 @@ async fn read_loop(
     );
     let mut tick = tokio::time::interval(IDLE_CHECK);
     tick.tick().await;
-    let mut tmp = vec![0u8; READ_CHUNK];
     'outer: loop {
         while let Some(record) = queue.pop_front() {
             let Some(c) = conn.upgrade() else { return };
@@ -222,11 +232,14 @@ async fn read_loop(
             Ok(Some(Frame::Eof)) | Err(_) => break,
             Ok(None) => {}
         }
+        inbuf.reserve(READ_CHUNK);
         tokio::select! {
-            // read 可安全取消：未完成时不消费数据
-            n = read.read(&mut tmp) => match n {
+            biased;
+            _ = close.cancelled() => break,
+            // read_buf 可安全取消：未完成时不推进 len
+            n = read.read_buf(&mut inbuf) => match n {
                 Ok(0) | Err(_) => break,
-                Ok(n) => inbuf.extend_from_slice(&tmp[..n]),
+                Ok(_) => {}
             },
             _ = tick.tick() => {
                 let Some(c) = conn.upgrade() else { return };
@@ -250,7 +263,7 @@ pub(super) struct SharedPacket {
     conn: Arc<SharedConn>,
     id: u64,
     addr: SocketAddr,
-    rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    rx: Delivery,
 }
 
 #[async_trait]
@@ -262,10 +275,21 @@ impl PacketConn for SharedPacket {
                 "snell udp closed",
             ));
         }
-        // 会话目标在登记时已解析成 `addr`；域名目标一律按这个 IP 发出，回包才能路由回来
+        // 会话目标在登记时已解析成 `addr`；域名目标一律按这个 IP 发出，IP 目标必须与登记地址一致，
+        // 避免把发往其它目标的包送到共用连接后回包丢失或串会话。
         let dest = match target {
             TargetAddr::Domain(..) => TargetAddr::Ip(self.addr),
-            ip => ip.clone(),
+            TargetAddr::Ip(ip)
+                if SocketAddr::new(ip.ip().to_canonical(), ip.port()) == self.addr =>
+            {
+                TargetAddr::Ip(self.addr)
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snell shared udp target mismatch",
+                ));
+            }
         };
         let mut packet = Vec::with_capacity(buf.len() + 24);
         packet.push(UDP_FORWARD);
@@ -287,8 +311,7 @@ impl PacketConn for SharedPacket {
     }
 
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
-        let mut rx = self.rx.lock().await;
-        match rx.recv().await {
+        match self.rx.recv().await {
             Some((payload, from)) => {
                 let n = crate::copy_datagram(&payload, buf, "Snell");
                 Ok((n, TargetAddr::Ip(from)))
@@ -535,7 +558,7 @@ mod tests {
             let mut expected = vec![UDP_FORWARD];
             encode_udp_target(&TargetAddr::Ip(addr), &mut expected).unwrap();
             expected.extend_from_slice(payload);
-            assert_eq!(record, &expected);
+            assert_eq!(record.as_ref(), expected.as_slice());
         }
         conn.shutdown();
     }

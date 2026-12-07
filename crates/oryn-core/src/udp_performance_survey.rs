@@ -95,7 +95,7 @@ fn udp_queue_dequeue_cancel_and_unpolled_drop() {
             0,
             "unpolled and running task cancellation refund permits"
         );
-        let permits: Vec<_> = (0..MAX_SESSIONS)
+        let permits: Vec<_> = (0..manager.max_sessions())
             .map(|_| manager.acquire_task().unwrap())
             .collect();
         assert!(manager.acquire_task().is_none());

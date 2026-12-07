@@ -315,8 +315,8 @@ async fn run(
     // 上次因窗口外丢弃而补发确认的时刻；None 表示还没有过
     let mut last_drop_ack: Option<Instant> = None;
     let open = Frame::new(2, id, 0, request);
-    carrier.write(open.clone()).await?;
     if carrier.packet {
+        carrier.write(open.clone()).await?;
         pending.insert(
             0,
             Pending {
@@ -325,6 +325,8 @@ async fn run(
                 tries: 0,
             },
         );
+    } else {
+        carrier.write(open).await?;
     }
     let (mut app_read, mut app_write) = tokio::io::split(bridge);
     let mut buf = vec![0u8; carrier.chunk];
@@ -394,10 +396,13 @@ async fn run(
                 // 数据段顺带确认，攒着的确认随之清零
                 frame.ack = next_recv;
                 frame.window = receive_window(output.len(), reorder_bytes, recv_limit(slots, limit));
-                carrier.write(frame.clone()).await?;
-                unacked = 0;
                 if carrier.packet {
+                    carrier.write(frame.clone()).await?;
+                    unacked = 0;
                     pending.insert(frame.seq, Pending { frame, sent: Instant::now(), tries: 0 });
+                } else {
+                    carrier.write(frame).await?;
+                    unacked = 0;
                 }
             }
             frame = input.recv(), if can_receive => {

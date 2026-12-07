@@ -1,11 +1,12 @@
 //! 配置语义参考 mihomo adapter/outbound/{sudoku,shadowquic}.go @ 88dcbf7f1614a67c3b36b848ee3592dfa92ada36。
 use super::{
+    parse_bounded_int, parse_bps,
     proxies::{error, password_value, server, tls},
-    Builder,
+    warn_unknown_keys, Builder,
 };
 use crate::{
     model::*,
-    yaml::{bool_of, get, int_of, list_of, str_of},
+    yaml::{bool_of, get, list_of, str_of},
     ConfigError,
 };
 use yaml_rust2::Yaml;
@@ -23,12 +24,9 @@ fn bounded(
     min: i64,
     max: i64,
 ) -> Result<i64, ConfigError> {
-    match get(p, key) {
-        None => Ok(default),
-        Some(_) => int_of(p, key)
-            .filter(|v| (min..=max).contains(v))
-            .ok_or_else(|| error(name, &format!("invalid {key}"))),
-    }
+    parse_bounded_int(p, key, default, min, max, || {
+        error(name, &format!("invalid {key}"))
+    })
 }
 pub(super) fn sudoku(p: &Yaml, name: &str, b: &mut Builder) -> Result<OutboundKind, ConfigError> {
     for field in [
@@ -64,8 +62,9 @@ pub(super) fn sudoku(p: &Yaml, name: &str, b: &mut Builder) -> Result<OutboundKi
             return Err(error(name, "invalid custom-tables"));
         }
     }
-    for (field, _) in crate::yaml::entries(p) {
-        if ![
+    warn_unknown_keys(
+        p,
+        &[
             "name",
             "type",
             "server",
@@ -91,14 +90,13 @@ pub(super) fn sudoku(p: &Yaml, name: &str, b: &mut Builder) -> Result<OutboundKi
             "skip-cert-verify",
             "fingerprint",
             "alpn",
-        ]
-        .contains(&field.as_str())
-        {
+        ],
+        |field| {
             b.warn(format!(
                 "proxy {name}: ignored unsupported Sudoku option {field}"
-            ));
-        }
-    }
+            ))
+        },
+    );
     let key = text(p, "key");
     if key.is_empty() || key.len() > 1024 {
         return Err(error(name, "Sudoku key must be 1–1024 bytes"));
@@ -247,8 +245,9 @@ pub(super) fn shadowquic(
     name: &str,
     b: &mut Builder,
 ) -> Result<OutboundKind, ConfigError> {
-    for (field, _) in crate::yaml::entries(p) {
-        if ![
+    warn_unknown_keys(
+        p,
+        &[
             "name",
             "type",
             "server",
@@ -273,14 +272,13 @@ pub(super) fn shadowquic(
             "down",
             "udp",
             "dialer-proxy",
-        ]
-        .contains(&field.as_str())
-        {
+        ],
+        |field| {
             b.warn(format!(
                 "proxy {name}: ignored unsupported ShadowQUIC option {field}"
-            ));
-        }
-    }
+            ))
+        },
+    );
     for field in ["quic-versions", "alpn"] {
         if let Some(value) = get(p, field) {
             let values = value
@@ -393,25 +391,11 @@ pub(super) fn shadowquic(
         if value.is_empty() {
             return Ok(0);
         }
-        let value = value.to_ascii_lowercase().replace(' ', "");
-        let (num, mult) = if let Some(n) = value.strip_suffix("gbps") {
-            (n, 1e9)
-        } else if let Some(n) = value.strip_suffix("mbps") {
-            (n, 1e6)
-        } else if let Some(n) = value.strip_suffix("kbps") {
-            (n, 1e3)
-        } else if let Some(n) = value.strip_suffix("bps") {
-            (n, 1.0)
-        } else {
-            (value.as_str(), 1e6)
-        };
-        let n = num
-            .parse::<f64>()
-            .map_err(|_| error(name, "invalid ShadowQUIC bandwidth"))?;
-        if !n.is_finite() || n < 0.0 || n * mult > 1e11 {
-            return Err(error(name, "invalid ShadowQUIC bandwidth"));
-        }
-        Ok((n * mult / 8.0) as u64)
+        let bits = parse_bps(&value)
+            .ok()
+            .filter(|&b| b <= 100_000_000_000)
+            .ok_or_else(|| error(name, "invalid ShadowQUIC bandwidth"))?;
+        Ok(bits / 8)
     };
     Ok(OutboundKind::ShadowQuic(ShadowQuicSpec {
         server: server(p, name)?,

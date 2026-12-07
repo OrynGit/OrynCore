@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -24,6 +24,7 @@ struct Inner {
     /// `refresh-server-ip-interval`：解析结果的缓存（解析时刻，各对端端点）。
     resolved: Mutex<Option<(Instant, Endpoints)>>,
     resolve_generation: std::sync::atomic::AtomicU64,
+    runtime: OnceLock<tokio::runtime::Handle>,
 }
 
 impl WireGuardOutbound {
@@ -35,6 +36,10 @@ impl WireGuardOutbound {
         datagrams: Arc<dyn DatagramFactory>,
     ) -> Arc<Self> {
         let tunnel = Tunnel::with_factory(spec.clone(), datagrams);
+        let runtime = OnceLock::new();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = runtime.set(handle);
+        }
         Arc::new(Self {
             name,
             inner: Arc::new(Inner {
@@ -43,6 +48,7 @@ impl WireGuardOutbound {
                 tunnel,
                 resolved: Mutex::new(None),
                 resolve_generation: std::sync::atomic::AtomicU64::new(0),
+                runtime,
             }),
         })
     }
@@ -53,6 +59,11 @@ impl Inner {
     /// 没有配置刷新间隔时每次都解析（解析器自己有缓存）；配置了就按间隔复用结果。
     /// 个别对端解析失败时沿用它上一次的地址；全部失败才算失败。
     async fn endpoints(&self) -> io::Result<Endpoints> {
+        if self.runtime.get().is_none() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let _ = self.runtime.set(handle);
+            }
+        }
         let (previous, generation) = {
             let resolved = self.resolved.lock().unwrap();
             let generation = self
@@ -149,7 +160,10 @@ impl SessionControl for Control {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             resolved.take();
         }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if let Some(runtime) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.0.runtime.get().cloned())
+        {
             let inner = self.0.clone();
             runtime.spawn(async move {
                 let _ = inner.endpoints().await;
@@ -327,6 +341,7 @@ mod tests {
             tunnel: inner.tunnel.clone(),
             resolved: Mutex::new(inner.resolved.lock().unwrap().clone()),
             resolve_generation: std::sync::atomic::AtomicU64::new(0),
+            runtime: OnceLock::new(),
         };
         let second = flaky.endpoints().await.unwrap();
         assert_ne!(second[0], first[0]);

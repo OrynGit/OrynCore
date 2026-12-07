@@ -41,9 +41,29 @@ pub fn sniff_tls(buf: &[u8]) -> Sniff {
     if buf[0] != 0x16 {
         return Sniff::NotMatch;
     }
-    let mut handshake = Vec::new();
-    let mut pos = 0;
-    // 拼接连续的握手记录，直到 ClientHello 完整
+    if buf.len() < 5 {
+        return Sniff::NeedMore;
+    }
+    if buf[1] != 0x03 {
+        return Sniff::NotMatch;
+    }
+    let first_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if first_len == 0 || first_len > 16384 + 256 {
+        return Sniff::NotMatch;
+    }
+    // 绝大多数 ClientHello 落在单个 TLS 记录内：直接切片零分配解析
+    if buf.len() < 5 + first_len {
+        return client_hello_sni(&buf[5..]);
+    }
+    let first = &buf[5..5 + first_len];
+    let first_res = client_hello_sni(first);
+    let mut pos = 5 + first_len;
+    if first_res != Sniff::NeedMore || pos >= buf.len() {
+        return first_res;
+    }
+    // 跨多个 TLS 握手记录：拼接后继续解析
+    let mut handshake = Vec::with_capacity(buf.len());
+    handshake.extend_from_slice(first);
     loop {
         if buf.len() < pos + 5 {
             return Sniff::NeedMore;
@@ -56,12 +76,8 @@ pub fn sniff_tls(buf: &[u8]) -> Sniff {
             return Sniff::NotMatch;
         }
         if buf.len() < pos + 5 + len {
-            // 记录不完整：如果已有的部分足够解析也可以提前返回
             handshake.extend_from_slice(&buf[pos + 5..]);
-            return match client_hello_sni(&handshake) {
-                Sniff::NeedMore => Sniff::NeedMore,
-                other => other,
-            };
+            return client_hello_sni(&handshake);
         }
         handshake.extend_from_slice(&buf[pos + 5..pos + 5 + len]);
         pos += 5 + len;
@@ -88,7 +104,7 @@ pub fn client_hello_sni(h: &[u8]) -> Sniff {
         return Sniff::NeedMore;
     }
     match parse_sni(&h[4..4 + len]) {
-        Some(Some(name)) => valid_domain(&name).map_or(Sniff::NotMatch, Sniff::Found),
+        Some(Some(name)) => valid_domain(name).map_or(Sniff::NotMatch, Sniff::Found),
         _ => Sniff::NotMatch,
     }
 }
@@ -100,8 +116,9 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let s = self.b.get(self.pos..self.pos + n)?;
-        self.pos += n;
+        let end = self.pos.checked_add(n)?;
+        let s = self.b.get(self.pos..end)?;
+        self.pos = end;
         Some(s)
     }
 
@@ -115,7 +132,7 @@ impl<'a> Reader<'a> {
 }
 
 /// ClientHello 主体 → SNI。外层 `None` 表示格式错误，内层 `None` 表示没有 SNI。
-fn parse_sni(body: &[u8]) -> Option<Option<String>> {
+fn parse_sni(body: &[u8]) -> Option<Option<&str>> {
     let mut r = Reader { b: body, pos: 0 };
     r.take(2 + 32)?; // legacy_version + random
     let sid = r.u8()? as usize;
@@ -144,7 +161,7 @@ fn parse_sni(body: &[u8]) -> Option<Option<String>> {
                 let n = l.u16()? as usize;
                 let name = l.take(n)?;
                 if name_type == 0 {
-                    return Some(Some(String::from_utf8_lossy(name).into_owned()));
+                    return Some(std::str::from_utf8(name).ok());
                 }
             }
             return Some(None);
@@ -153,54 +170,116 @@ fn parse_sni(body: &[u8]) -> Option<Option<String>> {
     Some(None)
 }
 
-const METHODS: [&str; 9] = [
-    "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "CONNECT", "PATCH", "TRACE",
+const METHODS: [&[u8]; 9] = [
+    b"GET", b"POST", b"HEAD", b"PUT", b"DELETE", b"OPTIONS", b"CONNECT", b"PATCH", b"TRACE",
 ];
+
+enum HttpPrefix {
+    Matched,
+    NeedMore,
+    NotHttp,
+}
+
+fn check_http_method(buf: &[u8], allow_partial: bool) -> HttpPrefix {
+    if buf.is_empty() {
+        return if allow_partial {
+            HttpPrefix::NeedMore
+        } else {
+            HttpPrefix::NotHttp
+        };
+    }
+    match buf.iter().take(9).position(|&b| b == b' ') {
+        Some(i) if METHODS.contains(&&buf[..i]) => HttpPrefix::Matched,
+        None if allow_partial && buf.len() < 9 && METHODS.iter().any(|m| m.starts_with(buf)) => {
+            HttpPrefix::NeedMore
+        }
+        _ => HttpPrefix::NotHttp,
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn trim_ascii(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if first.is_ascii_whitespace() {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if last.is_ascii_whitespace() {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+/// 校验请求行并返回请求目标（`METHOD SP target SP HTTP/1.x`）。
+fn parse_request_line(line: &[u8]) -> Option<&str> {
+    let mut parts = line.split(|&b| b == b' ');
+    let _method = parts.next()?;
+    let target = parts.next().filter(|t| !t.is_empty())?;
+    let version = parts.next()?;
+    if !version.starts_with(b"HTTP/1.") || parts.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(target).ok()
+}
+
+fn strip_host_port(v: &str) -> &str {
+    // 去掉端口；IPv6 字面量带方括号
+    if v.starts_with('[') {
+        v.trim_start_matches('[').split(']').next().unwrap_or("")
+    } else {
+        v.rsplit_once(':').map_or(v, |(h, p)| {
+            if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) {
+                h
+            } else {
+                v
+            }
+        })
+    }
+}
 
 /// 从 HTTP/1.x 请求中解析 `Host`。
 pub fn sniff_http(buf: &[u8]) -> Sniff {
-    if buf.is_empty() {
-        return Sniff::NeedMore;
+    match check_http_method(buf, true) {
+        HttpPrefix::Matched => {}
+        HttpPrefix::NeedMore => return Sniff::NeedMore,
+        HttpPrefix::NotHttp => return Sniff::NotMatch,
     }
-    // 先确认是 HTTP 请求行
-    let first_space = buf.iter().take(9).position(|&b| b == b' ');
-    match first_space {
-        Some(i) => {
-            if !METHODS.iter().any(|m| m.as_bytes() == &buf[..i]) {
-                return Sniff::NotMatch;
-            }
-        }
-        None if buf.len() < 9 && METHODS.iter().any(|m| m.as_bytes().starts_with(buf)) => {
-            return Sniff::NeedMore
-        }
-        None => return Sniff::NotMatch,
+    let Some(first_end) = find_bytes(buf, b"\r\n") else {
+        return if buf.len() > 16 * 1024 {
+            Sniff::NotMatch
+        } else {
+            Sniff::NeedMore
+        };
+    };
+    if parse_request_line(&buf[..first_end]).is_none() {
+        return Sniff::NotMatch;
     }
-    let text = String::from_utf8_lossy(buf);
-    let complete = text.contains("\r\n\r\n");
-    for line in text.split("\r\n").skip(1) {
+    let mut pos = first_end + 2;
+    // 只扫描已完整到达（以 `\r\n` 结尾）的请求头行，避免 TCP 分包截断 `Host` 值。
+    while let Some(rel) = find_bytes(&buf[pos..], b"\r\n") {
+        let line = &buf[pos..pos + rel];
         if line.is_empty() {
-            break;
+            return Sniff::NotMatch;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("host") {
-                let v = v.trim();
-                // 去掉端口；IPv6 字面量带方括号
-                let host = if v.starts_with('[') {
-                    v.trim_start_matches('[').split(']').next().unwrap_or("")
-                } else {
-                    v.rsplit_once(':').map_or(v, |(h, p)| {
-                        if p.chars().all(|c| c.is_ascii_digit()) {
-                            h
-                        } else {
-                            v
-                        }
-                    })
-                };
-                return valid_domain(host).map_or(Sniff::NotMatch, Sniff::Found);
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let k = trim_ascii(&line[..colon]);
+            if k.eq_ignore_ascii_case(b"host") {
+                let v = std::str::from_utf8(trim_ascii(&line[colon + 1..])).unwrap_or("");
+                return valid_domain(strip_host_port(v)).map_or(Sniff::NotMatch, Sniff::Found);
             }
         }
+        pos += rel + 2;
     }
-    if complete || buf.len() > 16 * 1024 {
+    if buf.len() > 16 * 1024 {
         Sniff::NotMatch
     } else {
         Sniff::NeedMore
@@ -226,21 +305,24 @@ pub enum Head {
 
 /// 解析请求行与请求头。请求头未结束时返回 `NeedMore`；`last` 为真（不会再有数据）时按已有部分解析。
 pub fn http_head(buf: &[u8], last: bool) -> Head {
-    let space = buf.iter().take(9).position(|&b| b == b' ');
-    match space {
-        Some(i) if METHODS.iter().any(|m| m.as_bytes() == &buf[..i]) => {}
-        None if !last && buf.len() < 9 && METHODS.iter().any(|m| m.as_bytes().starts_with(buf)) => {
-            return Head::NeedMore
-        }
-        _ => return Head::NotHttp,
+    match check_http_method(buf, !last) {
+        HttpPrefix::Matched => {}
+        HttpPrefix::NeedMore => return Head::NeedMore,
+        HttpPrefix::NotHttp => return Head::NotHttp,
     }
-    let text = String::from_utf8_lossy(buf);
-    let end = text.find("\r\n\r\n");
+    let end = find_bytes(buf, b"\r\n\r\n");
     if end.is_none() && !last {
+        // 先核对已完整到达的请求行，非 HTTP 提前退出
+        if let Some(first_end) = find_bytes(buf, b"\r\n") {
+            if parse_request_line(&buf[..first_end]).is_none() {
+                return Head::NotHttp;
+            }
+        }
         return Head::NeedMore;
     }
-    let mut lines = text[..end.unwrap_or(text.len())].split("\r\n");
-    let Some(target) = lines.next().and_then(|l| l.split(' ').nth(1)) else {
+    let section = &buf[..end.unwrap_or(buf.len())];
+    let first_end = find_bytes(section, b"\r\n").unwrap_or(section.len());
+    let Some(target) = parse_request_line(&section[..first_end]) else {
         return Head::NotHttp;
     };
     let mut head = HttpHead {
@@ -248,15 +330,25 @@ pub fn http_head(buf: &[u8], last: bool) -> Head {
         host: None,
         user_agent: None,
     };
-    for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
-            continue;
+    let mut pos = (first_end + 2).min(section.len());
+    while pos < section.len() {
+        let rel = find_bytes(&section[pos..], b"\r\n");
+        let line = match rel {
+            Some(r) => &section[pos..pos + r],
+            None => &section[pos..],
         };
-        let k = k.trim();
-        if k.eq_ignore_ascii_case("host") && head.host.is_none() {
-            head.host = Some(v.trim().to_string());
-        } else if k.eq_ignore_ascii_case("user-agent") && head.user_agent.is_none() {
-            head.user_agent = Some(v.trim().to_string());
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let k = trim_ascii(&line[..colon]);
+            let val = || String::from_utf8_lossy(trim_ascii(&line[colon + 1..])).into_owned();
+            if k.eq_ignore_ascii_case(b"host") && head.host.is_none() {
+                head.host = Some(val());
+            } else if k.eq_ignore_ascii_case(b"user-agent") && head.user_agent.is_none() {
+                head.user_agent = Some(val());
+            }
+        }
+        match rel {
+            Some(r) => pos += r + 2,
+            None => break,
         }
     }
     Head::Found(head)
@@ -335,6 +427,13 @@ mod tests {
             sniff_http(b"GET / HTTP/1.1\r\nHost: 1.2.3.4\r\n\r\n"),
             Sniff::NotMatch
         );
+        // TCP 半包截断在 Host 行中间时必须等待，不得返回截断域名
+        assert_eq!(
+            sniff_http(b"GET / HTTP/1.1\r\nHost: exa"),
+            Sniff::NeedMore
+        );
+        // 非 HTTP 协议（如 memcached `GET key`）缺少 HTTP/1.x 版本号应判 NotMatch
+        assert_eq!(sniff_http(b"GET mykey\r\n"), Sniff::NotMatch);
     }
 
     #[test]

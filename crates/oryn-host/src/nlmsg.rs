@@ -89,6 +89,12 @@ impl Msg {
         self.attr(attr_type, &value.to_ne_bytes())
     }
 
+    pub fn raw_attrs(mut self, raw: &[u8]) -> Msg {
+        self.buf.extend_from_slice(raw);
+        self.buf.resize(align4(self.buf.len()), 0);
+        self
+    }
+
     /// 写入长度与序号，得到可发送的字节。
     pub fn finish(mut self, seq: u32) -> Vec<u8> {
         let len = self.buf.len() as u32;

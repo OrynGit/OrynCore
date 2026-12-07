@@ -11,15 +11,13 @@ use std::sync::Mutex;
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use base64::Engine;
+use bytes::{Buf, BytesMut};
 
 use super::util::{
-    adler32, crc32, hmac_md5, hmac_sha1, kdf, md5, random_below, random_bytes, random_f64,
-    random_u32, sha1, unix_now, Rc4, XorShift128Plus,
+    adler32, append_padding, crc32, hmac_md5, hmac_sha1, kdf, md5, random_below, random_bytes,
+    random_f64, random_u32, sha1, unix_now, Rc4, XorShift128Plus,
 };
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
-}
+use crate::invalid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -63,10 +61,11 @@ impl Kind {
         }
     }
 
-    fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+    /// 返回 HMAC 前 6 字节（调用方只取前 2 / 4 / 6 字节），免去每帧 Vec 分配。
+    fn hmac6(self, key: &[u8], data: &[u8]) -> [u8; 6] {
         match self {
-            Kind::AuthAes128Md5 => hmac_md5(key, data).to_vec(),
-            _ => hmac_sha1(key, data).to_vec(),
+            Kind::AuthAes128Md5 => hmac_md5(key, data)[..6].try_into().unwrap(),
+            _ => hmac_sha1(key, data)[..6].try_into().unwrap(),
         }
     }
 }
@@ -129,22 +128,29 @@ impl Protocol {
                 iv: iv.to_vec(),
                 auth: self.next_auth(),
                 sent_header: false,
-                raw: false,
             }),
-            Kind::AuthAes128Md5 | Kind::AuthAes128Sha1 => Box::new(AuthAes128 {
-                kind: self.kind,
-                key: self.key.clone(),
-                iv: iv.to_vec(),
-                overhead: self.overhead,
-                user_id: self.user_id,
-                user_key: self.user_key.clone(),
-                auth: self.next_auth(),
-                sent_header: false,
-                raw: false,
-                pack_id: 1,
-                recv_id: 1,
-            }),
+            Kind::AuthAes128Md5 | Kind::AuthAes128Sha1 => {
+                let mut mac_key = Vec::with_capacity(self.user_key.len() + 4);
+                mac_key.extend_from_slice(&self.user_key);
+                mac_key.extend_from_slice(&[0; 4]);
+                Box::new(AuthAes128 {
+                    kind: self.kind,
+                    key: self.key.clone(),
+                    iv: iv.to_vec(),
+                    overhead: self.overhead,
+                    user_id: self.user_id,
+                    user_key: self.user_key.clone(),
+                    mac_key,
+                    auth: self.next_auth(),
+                    sent_header: false,
+                    pack_id: 1,
+                    recv_id: 1,
+                })
+            }
             Kind::AuthChainA | Kind::AuthChainB => {
+                let mut mac_key = Vec::with_capacity(self.user_key.len() + 4);
+                mac_key.extend_from_slice(&self.user_key);
+                mac_key.extend_from_slice(&[0; 4]);
                 let mut chain = AuthChain {
                     kind: self.kind,
                     key: self.key.clone(),
@@ -152,9 +158,9 @@ impl Protocol {
                     overhead: self.overhead,
                     user_id: self.user_id,
                     user_key: self.user_key.clone(),
+                    mac_key,
                     auth: self.next_auth(),
                     sent_header: false,
-                    raw: false,
                     last_client_hash: [0; 16],
                     last_server_hash: [0; 16],
                     encrypter: None,
@@ -179,22 +185,25 @@ impl Protocol {
         match self.kind {
             Kind::Origin | Kind::AuthSha1V4 => data.to_vec(),
             Kind::AuthAes128Md5 | Kind::AuthAes128Sha1 => {
-                let mut out = data.to_vec();
+                let mut out = Vec::with_capacity(data.len() + 8);
+                out.extend_from_slice(data);
                 out.extend_from_slice(&self.user_id);
-                let mac = self.kind.hmac(&self.user_key, &out);
+                let mac = self.kind.hmac6(&self.user_key, &out);
                 out.extend_from_slice(&mac[..4]);
                 out
             }
             Kind::AuthChainA | Kind::AuthChainB => {
-                let auth = random_bytes(3);
+                let mut auth = [0u8; 3];
+                super::util::fill_padding(&mut auth);
                 let md5_data = hmac_md5(&self.key, &auth);
                 let mut random = XorShift128Plus::default();
                 random.init_from_bin(&md5_data);
                 let rand_len = (random.next() % 127) as usize;
                 let mut rc4 = Rc4::new(&chain_rc4_key(&self.user_key, &md5_data));
-                let mut out = data.to_vec();
+                let mut out = Vec::with_capacity(data.len() + rand_len + 8);
+                out.extend_from_slice(data);
                 rc4.apply(&mut out);
-                out.extend_from_slice(&random_bytes(rand_len));
+                append_padding(&mut out, rand_len);
                 out.extend_from_slice(&auth);
                 let uid = u32::from_le_bytes(self.user_id)
                     ^ u32::from_le_bytes(md5_data[..4].try_into().unwrap());
@@ -214,7 +223,7 @@ impl Protocol {
                     return Err(invalid("auth_aes128 packet too short"));
                 }
                 let (body, mac) = data.split_at(data.len() - 4);
-                if self.kind.hmac(&self.key, body)[..4] != *mac {
+                if self.kind.hmac6(&self.key, body)[..4] != *mac {
                     return Err(invalid("auth_aes128 packet checksum mismatch"));
                 }
                 Ok(body.to_vec())
@@ -290,7 +299,7 @@ pub(crate) trait StreamCodec: Send {
     /// 编码一次写入。
     fn encode(&mut self, data: &[u8], out: &mut Vec<u8>);
     /// 从 `src`（已解密、未解码）取出完整的块写到 `dst`；不完整的留在 `src`。
-    fn decode(&mut self, src: &mut Vec<u8>, dst: &mut Vec<u8>) -> io::Result<()>;
+    fn decode(&mut self, src: &mut BytesMut, dst: &mut Vec<u8>) -> io::Result<()>;
 }
 
 struct Origin;
@@ -299,8 +308,9 @@ impl StreamCodec for Origin {
     fn encode(&mut self, data: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(data);
     }
-    fn decode(&mut self, src: &mut Vec<u8>, dst: &mut Vec<u8>) -> io::Result<()> {
-        dst.append(src);
+    fn decode(&mut self, src: &mut BytesMut, dst: &mut Vec<u8>) -> io::Result<()> {
+        dst.extend_from_slice(src);
+        src.clear();
         Ok(())
     }
 }
@@ -314,7 +324,6 @@ struct AuthSha1V4 {
     iv: Vec<u8>,
     auth: ([u8; 4], u32),
     sent_header: bool,
-    raw: bool,
 }
 
 fn sha1_v4_rand_len(size: usize) -> usize {
@@ -340,7 +349,7 @@ fn pack_rand(out: &mut Vec<u8>, size: usize, big_endian: bool) {
             v.to_le_bytes()
         });
     }
-    out.extend_from_slice(&random_bytes(size));
+    append_padding(out, size);
 }
 
 impl AuthSha1V4 {
@@ -397,11 +406,7 @@ impl StreamCodec for AuthSha1V4 {
         }
     }
 
-    fn decode(&mut self, src: &mut Vec<u8>, dst: &mut Vec<u8>) -> io::Result<()> {
-        if self.raw {
-            dst.append(src);
-            return Ok(());
-        }
+    fn decode(&mut self, src: &mut BytesMut, dst: &mut Vec<u8>) -> io::Result<()> {
         while src.len() > 4 {
             let crc = (crc32(&src[..2]) & 0xffff) as u16;
             if crc != u16::from_le_bytes([src[2], src[3]]) {
@@ -410,7 +415,6 @@ impl StreamCodec for AuthSha1V4 {
             }
             let length = u16::from_be_bytes([src[0], src[1]]) as usize;
             if !(7..8192).contains(&length) {
-                self.raw = true;
                 src.clear();
                 return Err(invalid("auth_sha1_v4 data length invalid"));
             }
@@ -420,20 +424,20 @@ impl StreamCodec for AuthSha1V4 {
             if adler32(&src[..length - 4])
                 != u32::from_le_bytes(src[length - 4..length].try_into().unwrap())
             {
-                self.raw = true;
                 src.clear();
                 return Err(invalid("auth_sha1_v4 data adler32 mismatch"));
             }
-            let pos = if src[4] < 255 {
-                src[4] as usize + 4
+            let (min_pos, pos) = if src[4] < 255 {
+                (5, src[4] as usize + 4)
             } else {
-                u16::from_be_bytes([src[5], src[6]]) as usize + 4
+                (7, u16::from_be_bytes([src[5], src[6]]) as usize + 4)
             };
-            if pos > length - 4 {
+            if pos < min_pos || pos > length - 4 {
+                src.clear();
                 return Err(invalid("auth_sha1_v4 data padding invalid"));
             }
             dst.extend_from_slice(&src[pos..length - 4]);
-            src.drain(..length);
+            src.advance(length);
         }
         Ok(())
     }
@@ -450,9 +454,10 @@ struct AuthAes128 {
     overhead: usize,
     user_id: [u8; 4],
     user_key: Vec<u8>,
+    /// 复用缓冲：`user_key || pack_id/recv_id(4B)`，免去每帧 clone。
+    mac_key: Vec<u8>,
     auth: ([u8; 4], u32),
     sent_header: bool,
-    raw: bool,
     pack_id: u32,
     recv_id: u32,
 }
@@ -479,22 +484,27 @@ impl AuthAes128 {
         (random_f64() * rev as f64) as usize
     }
 
+    fn set_mac_id(&mut self, id: u32) {
+        let base = self.user_key.len();
+        self.mac_key[base..].copy_from_slice(&id.to_le_bytes());
+    }
+
     fn pack_data(&mut self, out: &mut Vec<u8>, data: &[u8], full: usize) {
         let rand_len = self.rand_len_for_data(data.len(), full);
         let mut packed = 2 + 2 + 3 + rand_len + data.len() + 4;
         if rand_len < 128 {
             packed -= 2;
         }
-        let mut mac_key = self.user_key.clone();
-        mac_key.extend_from_slice(&self.pack_id.to_le_bytes());
+        self.set_mac_id(self.pack_id);
         self.pack_id = self.pack_id.wrapping_add(1);
         let start = out.len();
+        out.reserve(packed);
         out.extend_from_slice(&(packed as u16).to_le_bytes());
-        let mac = self.kind.hmac(&mac_key, &out[start..start + 2]);
+        let mac = self.kind.hmac6(&self.mac_key, &out[start..start + 2]);
         out.extend_from_slice(&mac[..2]);
         pack_rand(out, rand_len, false);
         out.extend_from_slice(data);
-        let mac = self.kind.hmac(&mac_key, &out[start..]);
+        let mac = self.kind.hmac6(&self.mac_key, &out[start..]);
         out.extend_from_slice(&mac[..4]);
     }
 
@@ -508,11 +518,13 @@ impl AuthAes128 {
             random_below(1024)
         };
         let packed = 7 + 4 + 16 + 4 + rand_len + data.len() + 4;
-        let mut mac_key = self.iv.clone();
+        let mut mac_key = Vec::with_capacity(self.iv.len() + self.key.len());
+        mac_key.extend_from_slice(&self.iv);
         mac_key.extend_from_slice(&self.key);
         let start = out.len();
+        out.reserve(packed);
         out.push(random_below(256) as u8);
-        let mac = self.kind.hmac(&mac_key, &out[start..]);
+        let mac = self.kind.hmac6(&mac_key, &out[start..]);
         out.extend_from_slice(&mac[..6]);
         out.extend_from_slice(&self.user_id);
         let enc = encrypted_auth(
@@ -522,11 +534,11 @@ impl AuthAes128 {
             self.kind.salt(),
         );
         out.extend_from_slice(&enc);
-        let mac = self.kind.hmac(&mac_key, &out[start + 7..]);
+        let mac = self.kind.hmac6(&mac_key, &out[start + 7..]);
         out.extend_from_slice(&mac[..4]);
-        out.extend_from_slice(&random_bytes(rand_len));
+        append_padding(out, rand_len);
         out.extend_from_slice(data);
-        let mac = self.kind.hmac(&self.user_key, &out[start..]);
+        let mac = self.kind.hmac6(&self.user_key, &out[start..]);
         out.extend_from_slice(&mac[..4]);
     }
 }
@@ -545,43 +557,37 @@ impl StreamCodec for AuthAes128 {
         }
     }
 
-    fn decode(&mut self, src: &mut Vec<u8>, dst: &mut Vec<u8>) -> io::Result<()> {
-        if self.raw {
-            dst.append(src);
-            return Ok(());
-        }
+    fn decode(&mut self, src: &mut BytesMut, dst: &mut Vec<u8>) -> io::Result<()> {
         while src.len() > 4 {
-            let mut mac_key = self.user_key.clone();
-            mac_key.extend_from_slice(&self.recv_id.to_le_bytes());
-            if self.kind.hmac(&mac_key, &src[..2])[..2] != src[2..4] {
+            self.set_mac_id(self.recv_id);
+            if self.kind.hmac6(&self.mac_key, &src[..2])[..2] != src[2..4] {
                 src.clear();
                 return Err(invalid("auth_aes128 data mac mismatch"));
             }
             let length = u16::from_le_bytes([src[0], src[1]]) as usize;
             if !(7..8192).contains(&length) {
-                self.raw = true;
                 src.clear();
                 return Err(invalid("auth_aes128 data length invalid"));
             }
             if length > src.len() {
                 break;
             }
-            if self.kind.hmac(&mac_key, &src[..length - 4])[..4] != src[length - 4..length] {
-                self.raw = true;
+            if self.kind.hmac6(&self.mac_key, &src[..length - 4])[..4] != src[length - 4..length] {
                 src.clear();
                 return Err(invalid("auth_aes128 data checksum mismatch"));
             }
             self.recv_id = self.recv_id.wrapping_add(1);
-            let pos = if src[4] < 255 {
-                src[4] as usize + 4
+            let (min_pos, pos) = if src[4] < 255 {
+                (5, src[4] as usize + 4)
             } else {
-                u16::from_le_bytes([src[5], src[6]]) as usize + 4
+                (7, u16::from_le_bytes([src[5], src[6]]) as usize + 4)
             };
-            if pos > length - 4 {
+            if pos < min_pos || pos > length - 4 {
+                src.clear();
                 return Err(invalid("auth_aes128 data padding invalid"));
             }
             dst.extend_from_slice(&src[pos..length - 4]);
-            src.drain(..length);
+            src.advance(length);
         }
         Ok(())
     }
@@ -598,9 +604,10 @@ struct AuthChain {
     overhead: usize,
     user_id: [u8; 4],
     user_key: Vec<u8>,
+    /// 复用缓冲：`user_key || pack_id/recv_id(4B)`，免去每帧 clone。
+    mac_key: Vec<u8>,
     auth: ([u8; 4], u32),
     sent_header: bool,
-    raw: bool,
     last_client_hash: [u8; 16],
     last_server_hash: [u8; 16],
     encrypter: Option<Rc4>,
@@ -684,40 +691,51 @@ impl AuthChain {
         }
     }
 
+    fn set_mac_id(&mut self, id: u32) {
+        let base = self.user_key.len();
+        self.mac_key[base..].copy_from_slice(&id.to_le_bytes());
+    }
+
     fn pack_data(&mut self, out: &mut Vec<u8>, data: &[u8]) {
-        let mut data = data.to_vec();
-        if let Some(enc) = &mut self.encrypter {
-            enc.apply(&mut data);
-        }
-        let mut mac_key = self.user_key.clone();
-        mac_key.extend_from_slice(&self.pack_id.to_le_bytes());
+        let data_len = data.len();
+        self.set_mac_id(self.pack_id);
         self.pack_id = self.pack_id.wrapping_add(1);
-        let length = data.len() as u16
+        let length = data_len as u16
             ^ u16::from_le_bytes([self.last_client_hash[14], self.last_client_hash[15]]);
-        let start = out.len();
-        out.extend_from_slice(&length.to_le_bytes());
         let mut random = std::mem::take(&mut self.random_client);
-        let rand_len = self.rand_len(data.len(), &self.last_client_hash, &mut random);
-        if data.is_empty() {
-            out.extend_from_slice(&random_bytes(rand_len));
+        let rand_len = self.rand_len(data_len, &self.last_client_hash, &mut random);
+        let start = out.len();
+        out.reserve(4 + data_len + rand_len);
+        out.extend_from_slice(&length.to_le_bytes());
+        if data_len == 0 {
+            append_padding(out, rand_len);
         } else if rand_len > 0 {
             let start_pos = rand_start_pos(rand_len, &mut random);
-            out.extend_from_slice(&random_bytes(start_pos));
-            out.extend_from_slice(&data);
-            out.extend_from_slice(&random_bytes(rand_len - start_pos));
+            append_padding(out, start_pos);
+            let payload_start = out.len();
+            out.extend_from_slice(data);
+            if let Some(enc) = &mut self.encrypter {
+                enc.apply(&mut out[payload_start..payload_start + data_len]);
+            }
+            append_padding(out, rand_len - start_pos);
         } else {
-            out.extend_from_slice(&data);
+            let payload_start = out.len();
+            out.extend_from_slice(data);
+            if let Some(enc) = &mut self.encrypter {
+                enc.apply(&mut out[payload_start..payload_start + data_len]);
+            }
         }
         self.random_client = random;
-        self.last_client_hash = hmac_md5(&mac_key, &out[start..]);
+        self.last_client_hash = hmac_md5(&self.mac_key, &out[start..]);
         out.extend_from_slice(&self.last_client_hash[..2]);
     }
 
     fn pack_auth_data(&mut self, out: &mut Vec<u8>, data: &[u8]) {
-        let mut mac_key = self.iv.clone();
+        let mut mac_key = Vec::with_capacity(self.iv.len() + self.key.len());
+        mac_key.extend_from_slice(&self.iv);
         mac_key.extend_from_slice(&self.key);
         let start = out.len();
-        out.extend_from_slice(&random_bytes(4));
+        append_padding(out, 4);
         self.last_client_hash = hmac_md5(&mac_key, &out[start..]);
         let rc4_key = chain_rc4_key(&self.user_key, &self.last_client_hash);
         self.encrypter = Some(Rc4::new(&rc4_key));
@@ -752,14 +770,9 @@ impl StreamCodec for AuthChain {
         }
     }
 
-    fn decode(&mut self, src: &mut Vec<u8>, dst: &mut Vec<u8>) -> io::Result<()> {
-        if self.raw {
-            dst.append(src);
-            return Ok(());
-        }
-        while src.len() > 4 {
-            let mut mac_key = self.user_key.clone();
-            mac_key.extend_from_slice(&self.recv_id.to_le_bytes());
+    fn decode(&mut self, src: &mut BytesMut, dst: &mut Vec<u8>) -> io::Result<()> {
+        while src.len() >= 4 {
+            self.set_mac_id(self.recv_id);
             let data_len = (u16::from_le_bytes([src[0], src[1]])
                 ^ u16::from_le_bytes([self.last_server_hash[14], self.last_server_hash[15]]))
                 as usize;
@@ -768,7 +781,6 @@ impl StreamCodec for AuthChain {
             let length = data_len + rand_len;
             if length >= 4096 {
                 self.random_server = random;
-                self.raw = true;
                 src.clear();
                 return Err(invalid("auth_chain data length invalid"));
             }
@@ -776,10 +788,9 @@ impl StreamCodec for AuthChain {
                 self.random_server = random;
                 break;
             }
-            let server_hash = hmac_md5(&mac_key, &src[..length + 2]);
+            let server_hash = hmac_md5(&self.mac_key, &src[..length + 2]);
             if server_hash[..2] != src[length + 2..length + 4] {
                 self.random_server = random;
-                self.raw = true;
                 src.clear();
                 return Err(invalid("auth_chain data checksum mismatch"));
             }
@@ -790,22 +801,23 @@ impl StreamCodec for AuthChain {
             }
             self.random_server = random;
             if pos + data_len > length + 2 {
+                src.clear();
                 return Err(invalid("auth_chain data position invalid"));
             }
-            let mut wanted = src[pos..pos + data_len].to_vec();
             if let Some(dec) = &mut self.decrypter {
-                dec.apply(&mut wanted);
+                dec.apply(&mut src[pos..pos + data_len]);
             }
+            let plain = &src[pos..pos + data_len];
             if self.recv_id == 1 {
                 // 第一个块的前两字节是服务端的 TCP MSS
-                if wanted.len() >= 2 {
-                    dst.extend_from_slice(&wanted[2..]);
+                if plain.len() >= 2 {
+                    dst.extend_from_slice(&plain[2..]);
                 }
             } else {
-                dst.extend_from_slice(&wanted);
+                dst.extend_from_slice(plain);
             }
             self.recv_id = self.recv_id.wrapping_add(1);
-            src.drain(..length + 4);
+            src.advance(length + 4);
         }
         Ok(())
     }
@@ -824,7 +836,6 @@ mod tests {
             iv: vec![0; 16],
             auth: ([0; 4], 1),
             sent_header: true,
-            raw: false,
         };
         let mut wire = Vec::new();
         codec.pack_data(&mut wire, b"hello");
@@ -835,10 +846,9 @@ mod tests {
             iv: vec![],
             auth: ([0; 4], 0),
             sent_header: true,
-            raw: false,
         };
         let mut out = Vec::new();
-        let mut src = Vec::new();
+        let mut src = BytesMut::new();
         for chunk in wire.chunks(7) {
             src.extend_from_slice(chunk);
             decoder.decode(&mut src, &mut out).unwrap();
@@ -888,9 +898,9 @@ mod tests {
                 overhead: 4,
                 user_id: [0; 4],
                 user_key: vec![],
+                mac_key: vec![0; 4],
                 auth: ([0; 4], 0),
                 sent_header: false,
-                raw: false,
                 last_client_hash: [0; 16],
                 last_server_hash: [0; 16],
                 encrypter: None,

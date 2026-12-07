@@ -1123,3 +1123,50 @@ async fn apply_incremental_preserves_or_clears_selectively() {
     assert_eq!(e.clients.lock().unwrap().len(), 0);
     assert!(e.upstream_stats.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn malformed_fakeip_query_and_reserved_prefix_do_not_panic_or_pin() {
+    let cfg = parse_config("dns:\n  nameserver: ['127.0.0.1:1']\n  fake-ip-filter: []\n").unwrap();
+    let store = Arc::new(RuleSetStore::new(&cfg.providers));
+    let e = Arc::new(DnsEngine::new(cfg.dns, cfg.hosts, store));
+    let src: SocketAddr = "127.0.0.1:53000".parse().unwrap();
+
+    // qdcount=2 且带截断尾部的畸形查询不得在 Fake-IP A / PTR 分支 panic
+    let mut bad_a = wire::build_query(0x1111, "safe.example", TYPE_A);
+    bad_a[5] = 2; // 声明 2 个 question，但后面只跟垃圾字节
+    bad_a.extend_from_slice(&[0xC0, 0xFF]);
+    let (resp, _) = e.handle_query(&bad_a, src).await;
+    assert_eq!(resp[3] & 0x0F, 0, "Fake-IP A 响应应正常构建");
+
+    let mut bad_ptr = wire::build_query(0x2222, "2.0.18.198.in-addr.arpa", TYPE_PTR);
+    bad_ptr[5] = 2;
+    bad_ptr.extend_from_slice(&[0x03, b'x']);
+    let (resp_ptr, _) = e.handle_query(&bad_ptr, src).await;
+    assert!(resp_ptr.len() >= 12);
+
+    // `@` 开头域名不得被应用查询或 remember_fake_ip 分配/冒充内部固定租约
+    let before_fake = e.fake_ip_len();
+    let spoof = wire::build_query(0x3333, "@tailscale:spoof.example", TYPE_A);
+    let (_, spoof_out) = e.handle_query(&spoof, src).await;
+    assert_ne!(spoof_out.upstream.as_deref(), Some("fake-ip"));
+    assert_eq!(e.fake_ip_len(), before_fake);
+    let spoof_ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 50));
+    e.remember_fake_ip(&spoof_ip, "@tailscale:spoof");
+    assert_eq!(e.lookup_fake_domain(&spoof_ip), None);
+
+    // IPv4-mapped IPv6 应被 is_fake_ip 和 lookup_domain 识别
+    let (ok_resp, _) = query(&e, "mapped.example", TYPE_A).await;
+    let IpAddr::V4(fake_v4) = ip_of(&ok_resp).unwrap() else {
+        panic!("expected IPv4 fake-ip");
+    };
+    let mapped_v6 = IpAddr::V6(fake_v4.to_ipv6_mapped());
+    assert!(e.is_fake_ip(&mapped_v6));
+    assert_eq!(e.lookup_domain(&mapped_v6).as_deref(), Some("mapped.example"));
+
+    // wire::build_query 对非法域名不 panic
+    let q_empty = wire::build_query(1, "", TYPE_A);
+    assert!(wire::parse_question(&q_empty).is_some());
+    let long_label = "a".repeat(80);
+    let q_long = wire::build_query(2, &long_label, TYPE_A);
+    assert!(wire::parse_question(&q_long).is_some());
+}

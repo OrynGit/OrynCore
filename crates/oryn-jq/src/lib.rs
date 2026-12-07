@@ -8,11 +8,10 @@ use jaq_core::{
 };
 use jaq_json::Val;
 use serde::Deserialize;
-use std::io;
 
 mod conversion;
 
-pub const MAX_FILTER_BYTES: usize = 256 * 1024;
+const MAX_FILTER_BYTES: usize = 256 * 1024;
 
 type Filter = compile::Filter<Native<JustLut<Val>>>;
 
@@ -66,18 +65,12 @@ impl Program {
     }
 
     pub fn run(&self, input: &serde_json::Value) -> Result<serde_json::Value, String> {
-        self.run_with_limit(input, jaq_core::oryn_budget::DEFAULT_MAX_VALUE_BYTES)
-    }
-
-    pub fn run_with_limit(
-        &self,
-        input: &serde_json::Value,
-        max_body: usize,
-    ) -> Result<serde_json::Value, String> {
         // 延迟编译与输入解码不计入单次 jq 解释器超时预算，避免冷启动或大 JSON 解析误触超时。
         let filter = self.filter()?;
         let value: Val = Val::deserialize(input).map_err(|e| format!("jq input: {e}"))?;
-        let first = self.with_budget(max_body, || Self::eval_single(filter, value))?;
+        let first = self.with_budget(jaq_core::oryn_budget::DEFAULT_MAX_VALUE_BYTES, || {
+            Self::eval_single(filter, value)
+        })?;
         match first {
             Some(v) => conversion::to_json(&v),
             None => Ok(input.clone()),
@@ -121,19 +114,19 @@ fn build(source: &str) -> Result<Filter, String> {
     if source.len() > MAX_FILTER_BYTES {
         return Err("jq filter exceeds 256 KiB".into());
     }
-    // jq 的流成员判断；jaq 3 标准库未提供 IN/1，补齐 Surge/Loon 常用契约。
-    // 用户自己定义了 IN 时不再补，避免重复定义导致编译失败。
-    let source = if source.contains("def IN(") {
-        source.to_owned()
-    } else {
-        format!("def IN(s): . as $item | any(s; . == $item);\n{source}")
-    };
-    let source = source.as_str();
+    // jq 的流成员判断；jaq 3 标准库未提供 IN/1，经 Loader 注入以支持用户覆盖且不偏移行号。
+    let extra_defs = jaq_core::load::parse(
+        "def IN(s): . as $item | any(s; . == $item);",
+        |p| p.defs(),
+    )
+    .expect("valid IN/1 def")
+    .into_iter();
     let arena = Arena::default();
     let loader = Loader::new(
         jaq_core::defs()
             .chain(jaq_std::defs())
-            .chain(jaq_json::defs()),
+            .chain(jaq_json::defs())
+            .chain(extra_defs),
     );
     let modules = loader
         .load(
@@ -166,25 +159,6 @@ fn describe(kind: &str, errs: &impl std::fmt::Debug) -> String {
         text.push('…');
     }
     text
-}
-
-/// 一次性改写：每次调用都会重新编译 filter，规则路径应预先 [`Program::compile`] 后复用。
-pub fn rewrite_json(source: &str, input: &[u8]) -> io::Result<Vec<u8>> {
-    let program = Program::compile(source).map_err(io::Error::other)?;
-    program
-        .run_bytes(
-            input,
-            input
-                .len()
-                .max(jaq_core::oryn_budget::DEFAULT_MAX_VALUE_BYTES),
-        )
-        .map_err(|e| {
-            if e.starts_with("jq input:") {
-                io::Error::new(io::ErrorKind::InvalidData, e)
-            } else {
-                io::Error::other(e)
-            }
-        })
 }
 
 #[cfg(test)]

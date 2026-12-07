@@ -203,6 +203,9 @@ impl Admission {
             self.heap_base.store(heap_live, Ordering::Relaxed);
         } else if active >= 16 {
             let base = self.heap_base.load(Ordering::Relaxed);
+            if base == 0 {
+                return;
+            }
             let per = heap_live.saturating_sub(base) / active as u64;
             let cost = (per * 13 / 10).min(384 * 1024);
             // 平滑：新值占 1/2，避免单次抖动
@@ -217,7 +220,12 @@ impl Admission {
 
     pub(crate) fn tune(&self, t: &Tune) {
         if let Some(v) = t.active_soft {
-            self.active_soft.store(v, Ordering::Relaxed);
+            let clamped = if self.active.is_some() {
+                v.min(self.active_capacity)
+            } else {
+                v
+            };
+            self.active_soft.store(clamped, Ordering::Relaxed);
         }
         if let Some(v) = t.establishing_soft {
             self.base_establishing.store(v.min(self.establishing_capacity), Ordering::Relaxed);
@@ -343,11 +351,12 @@ impl Admission {
         c.peak_establishing.fetch_max(in_use as u64, Ordering::Relaxed);
         c.peak_active.fetch_max(self.active_in_use() as u64, Ordering::Relaxed);
         Some(TcpPermit {
-            _active: active,
+            active,
             phase: Establishing {
                 permit: RefCell::new(Some(establishing)),
                 on_timeout: RefCell::new(None),
                 notify: self.notify.clone(),
+                done: Notify::new(),
             },
             deadline: Instant::now() + ESTABLISH_TIMEOUT,
             notify: self.notify.clone(),
@@ -422,7 +431,7 @@ impl Drop for WaitSlot {
 }
 
 pub struct TcpPermit {
-    _active: Option<OwnedSemaphorePermit>,
+    active: Option<OwnedSemaphorePermit>,
     phase: Establishing,
     deadline: Instant,
     notify: Arc<Notify>,
@@ -430,7 +439,9 @@ pub struct TcpPermit {
 
 impl Drop for TcpPermit {
     fn drop(&mut self) {
-        // 字段（信号量许可）在本函数之后才释放；waiters 至多晚 RECHECK 复查即可见，这里只加速。
+        // 先归还信号量许可再唤醒等待队列，避免被唤醒的等待者因许可尚未释放而再空等 RECHECK。
+        self.active.take();
+        self.phase.permit.borrow_mut().take();
         self.notify.notify_waiters();
     }
 }
@@ -439,6 +450,7 @@ pub struct Establishing {
     permit: RefCell<Option<OwnedSemaphorePermit>>,
     on_timeout: RefCell<Option<Box<dyn FnOnce()>>>,
     notify: Arc<Notify>,
+    done: Notify,
 }
 impl Establishing {
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
@@ -454,6 +466,7 @@ impl Establishing {
     pub fn complete(&self) {
         self.permit.borrow_mut().take();
         self.clear_timeout();
+        self.done.notify_one();
         self.notify.notify_waiters();
     }
 }
@@ -463,12 +476,21 @@ impl TcpPermit {
         &self.phase
     }
 
-    /// 单一绝对期限只约束建立；建立完成后绝不取消长连接。
+    /// 单一绝对期限只约束建立；建立完成后立刻撤销定时器，绝不取消或唤醒长连接。
     pub async fn run<T>(&self, operation: impl Future<Output = T>) -> Option<T> {
         tokio::pin!(operation);
+        if self.phase.permit.borrow().is_none() {
+            return Some(operation.await);
+        }
+        let completed = self.phase.done.notified();
+        tokio::pin!(completed);
+        let sleep = tokio::time::sleep_until(self.deadline);
+        tokio::pin!(sleep);
         tokio::select! {
+            biased;
             result = &mut operation => Some(result),
-            _ = tokio::time::sleep_until(self.deadline) => {
+            _ = &mut completed => Some(operation.await),
+            _ = &mut sleep => {
                 if self.phase.permit.borrow().is_some() {
                     if let Some(callback) = self.phase.on_timeout.borrow_mut().take() {
                         callback();
@@ -488,26 +510,29 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_shared_stages_dns_and_raii() {
+        let limits = crate::options::ResourceProfile::Constrained.limits();
+        let active_limit = limits.active.unwrap();
         let budget = Admission::default();
         let mut active = Vec::new();
-        let active_limit = if cfg!(target_os = "macos") { 64 } else { 96 };
         for _ in 0..active_limit {
             let permit = budget.try_tcp().unwrap();
             permit.phase().complete();
             active.push(permit);
         }
         assert!(budget.try_tcp().is_none());
-        let dns: Vec<_> = (0..4).map(|_| budget.try_dns().unwrap()).collect();
+        let dns: Vec<_> = (0..limits.dns).map(|_| budget.try_dns().unwrap()).collect();
         assert!(budget.try_dns().is_none());
         drop(dns);
         assert!(budget.try_dns().is_some());
         drop(active);
-        let pending: Vec<_> = (0..8).map(|_| budget.try_tcp().unwrap()).collect();
+        let pending: Vec<_> = (0..limits.establishing_soft)
+            .map(|_| budget.try_tcp().unwrap())
+            .collect();
         assert!(budget.try_tcp().is_none());
         drop(pending);
         assert_eq!(budget.active.as_ref().unwrap().available_permits(), active_limit);
-        assert_eq!(budget.establishing.available_permits(), 8);
-        assert_eq!(budget.establishing_limit(), 8);
+        assert_eq!(budget.establishing.available_permits(), limits.establishing);
+        assert_eq!(budget.establishing_limit(), limits.establishing_soft);
         let permit = budget.try_tcp().unwrap();
         let unpolled = async move { permit.run(std::future::pending::<()>()).await };
         drop(unpolled);
@@ -517,9 +542,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn desktop_high_admission_has_requested_tcp_window() {
+        let limits = crate::options::ResourceProfile::DesktopHigh.limits();
         let budget = Admission::new(crate::options::ResourceProfile::DesktopHigh);
         let mut held = Vec::new();
-        for _ in 0..48 {
+        for _ in 0..limits.establishing {
             let permit = budget.try_tcp().unwrap();
             held.push(permit);
         }
@@ -529,7 +555,7 @@ mod tests {
         for permit in &held {
             permit.phase().complete();
         }
-        assert_eq!(budget.establishing.available_permits(), 48);
+        assert_eq!(budget.establishing.available_permits(), limits.establishing);
         held.clear();
         for _ in 0..512 {
             let permit = budget.try_tcp().unwrap();

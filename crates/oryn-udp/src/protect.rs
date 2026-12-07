@@ -16,14 +16,14 @@ static CALLBACK: OnceLock<Mutex<Option<Callback>>> = OnceLock::new();
 
 pub fn set_socket_protect_callback(function: Option<SocketProtectFn>, context: *mut c_void) {
     let slot = CALLBACK.get_or_init(|| Mutex::new(None));
-    *slot.lock().expect("socket protect callback lock poisoned") =
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) =
         function.map(|function| Callback { function, context: context as usize });
 }
 
 pub fn protect_fd(fd: i32) -> std::io::Result<()> {
     let callback = CALLBACK
         .get()
-        .and_then(|slot| slot.lock().ok().and_then(|callback| *callback));
+        .and_then(|slot| *slot.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(callback) = callback else {
         return Ok(());
     };

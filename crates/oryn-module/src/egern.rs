@@ -8,7 +8,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 const MAX_RULE_DEPTH: usize = 8;
 
-const TOP_LEVEL_KEYS: &[&str] = &[
+const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "name",
     "description",
     "author",
@@ -28,18 +28,21 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "env_schema",
     "mitm",
     "rules",
-    "rule_sets",
+    "hosts",
+    "dns",
+    "http_engine_hosts",
+    "real_ip_domains",
     "rewrites",
     "body_rewrites",
     "url_rewrites",
     "header_rewrites",
     "map_locals",
     "scriptings",
-    "dns",
-    "hosts",
+];
+
+const EXTRA_YAML_DETECT_KEYS: &[&str] = &[
+    "rule_sets",
     "dns_rewrites",
-    "http_engine_hosts",
-    "real_ip_domains",
     "widgets",
     "bypass_tunnel_proxy",
 ];
@@ -47,29 +50,54 @@ const TOP_LEVEL_KEYS: &[&str] = &[
 /// 判断文本是否为 Egern YAML 模块（与 Surge / Loon INI 区分）。
 ///
 /// 部分 Egern YAML 顶部会保留 `#!name=...` 注释元数据，但正文不含任何标准 INI `[Section]`，
-/// 而是以 Egern YAML 顶层键开头；仅在出现标准 INI section 时判定为非 YAML。
+/// 而是以 Egern YAML 顶层键开头；仅在出现未缩进、块标量外的标准 INI section 时判定为非 YAML。
 pub fn is_egern_yaml(text: &str) -> bool {
     let text = text.trim_start_matches('\u{feff}');
+    let mut skip_block_indent: Option<usize> = None;
     for raw in text.lines() {
-        let s = raw.trim();
-        if let Some(sec) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let lower = sec.trim().to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "general"
-                    | "rule"
-                    | "host"
-                    | "mitm"
-                    | "script"
-                    | "rewrite"
-                    | "url rewrite"
-                    | "header rewrite"
-                    | "body rewrite"
-                    | "map local"
-                    | "argument"
-                    | "panel"
-            ) {
-                return false;
+        let trimmed_start = raw.trim_start();
+        let indent = raw.len() - trimmed_start.len();
+        if let Some(base) = skip_block_indent {
+            if !trimmed_start.is_empty() && indent <= base {
+                skip_block_indent = None;
+            } else {
+                continue;
+            }
+        }
+        if !trimmed_start.starts_with('#') {
+            if let Some((k, v)) = trimmed_start.split_once(':') {
+                let k = k.trim();
+                let v = strip_yaml_comment(v).trim();
+                if !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    && (v.starts_with('|') || v.starts_with('>'))
+                {
+                    skip_block_indent = Some(indent);
+                    continue;
+                }
+            }
+        }
+        if raw.starts_with('[') {
+            if let Some(sec) = raw.trim_end().strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let lower = sec.trim().to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "general"
+                        | "rule"
+                        | "host"
+                        | "mitm"
+                        | "script"
+                        | "rewrite"
+                        | "url rewrite"
+                        | "header rewrite"
+                        | "body rewrite"
+                        | "map local"
+                        | "argument"
+                        | "panel"
+                ) {
+                    return false;
+                }
             }
         }
     }
@@ -85,7 +113,8 @@ pub fn is_egern_yaml(text: &str) -> bool {
     }
     first.split_once(':').is_some_and(|(key, value)| {
         let key = key.trim().to_ascii_lowercase();
-        TOP_LEVEL_KEYS.contains(&key.as_str())
+        let k = key.as_str();
+        (SUPPORTED_TOP_LEVEL_KEYS.contains(&k) || EXTRA_YAML_DETECT_KEYS.contains(&k))
             && (value.is_empty() || value.starts_with(char::is_whitespace))
     })
 }
@@ -100,8 +129,10 @@ fn quote_bare_placeholders(text: &str) -> String {
             continue;
         }
         let body = line.trim_end_matches(['\r', '\n']);
-        let eol = &line[body.len()..];
-        if let Some((prefix, raw_val)) = body.split_once(':') {
+        let active = strip_yaml_comment(body);
+        let trailing = &line[active.len()..];
+        let active_trimmed = active.trim_start();
+        if let Some((prefix, raw_val)) = active.split_once(':') {
             let ws_len = raw_val.len() - raw_val.trim_start().len();
             let val = raw_val[ws_len..].trim_end();
             if val.starts_with("{{{") && val.ends_with("}}}") {
@@ -111,18 +142,18 @@ fn quote_bare_placeholders(text: &str) -> String {
                 out.push('"');
                 out.push_str(val);
                 out.push('"');
-                out.push_str(eol);
+                out.push_str(trailing);
                 continue;
             }
-        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+        } else if let Some(rest) = active_trimmed.strip_prefix("- ") {
             let val = rest.trim();
             if val.starts_with("{{{") && val.ends_with("}}}") {
-                let indent = line.len() - trimmed.len();
-                out.push_str(&line[..indent]);
+                let indent = active.len() - active_trimmed.len();
+                out.push_str(&active[..indent]);
                 out.push_str("- \"");
                 out.push_str(val);
                 out.push('"');
-                out.push_str(eol);
+                out.push_str(trailing);
                 continue;
             }
         }
@@ -147,16 +178,11 @@ fn load_yaml(text: &str) -> Result<Yaml, ParseError> {
 }
 
 fn get<'a>(node: &'a Yaml, key: &str) -> Option<&'a Yaml> {
-    match node {
-        Yaml::Hash(map) => map.get(&Yaml::String(key.into())).or_else(|| {
-            map.iter().find_map(|(k, v)| {
-                scalar_str(k)
-                    .filter(|ks| ks.eq_ignore_ascii_case(key))
-                    .map(|_| v)
-            })
-        }),
+    let Yaml::Hash(map) = node else { return None };
+    map.iter().find_map(|(k, v)| match k {
+        Yaml::String(ks) if ks.eq_ignore_ascii_case(key) => Some(v),
         _ => None,
-    }
+    })
 }
 
 fn scalar_str(node: &Yaml) -> Option<String> {
@@ -213,7 +239,23 @@ fn double_quote(s: &str) -> String {
     out
 }
 
-/// `[Body Rewrite]` 里的正则项不走 `unquote`，需要避免空格/制表符与前导引号破坏分词。
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// `[Body Rewrite]` / URL / Header / Map Local 的正则项按空格分词，需避免空格与前导引号破坏分词。
 fn safe_body_regex(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len());
     for (i, c) in pattern.chars().enumerate() {
@@ -262,24 +304,8 @@ fn strip_yaml_comment(line: &str) -> &str {
 
 pub fn bind_yaml(text: &str, args: &[(String, String)]) -> Result<Bound, ParseError> {
     let ir = parse_yaml(text, "module")?;
-    let mut warnings = Vec::new();
-    for (k, _) in args {
-        if !ir.arguments.iter().any(|a| &a.name == k) {
-            warnings.push(format!("argument {k} is not declared by the module; ignored"));
-        }
-    }
-    let values: BTreeMap<_, _> = ir
-        .arguments
-        .iter()
-        .map(|a| {
-            let v = match args.iter().find(|(k, _)| k == &a.name) {
-                Some((_, v)) => (Some(v.clone()), true),
-                None => (a.default.clone(), false),
-            };
-            (a.name.clone(), v)
-        })
-        .collect();
-    let mut out = String::with_capacity(text.len());
+    let (values, mut warnings) = crate::prepare_bind_values(&ir, args);
+    let mut out = String::with_capacity(text.len().min(MAX_MODULE_BYTES));
     let mut empty = BTreeSet::new();
     let mut skip_block_indent: Option<usize> = None;
     for line in text.split_inclusive('\n') {
@@ -289,63 +315,37 @@ pub fn bind_yaml(text: &str, args: &[(String, String)]) -> Result<Bound, ParseEr
             if !trimmed_start.is_empty() && !trimmed_start.starts_with('#') && indent <= base {
                 skip_block_indent = None;
             } else {
-                out.push_str(line);
+                crate::push_bounded(&mut out, line)?;
                 continue;
             }
         }
         if trimmed_start.starts_with('#') {
-            out.push_str(line);
+            crate::push_bounded(&mut out, line)?;
             continue;
         }
         if let Some((k, v)) = trimmed_start.split_once(':') {
             let k = k.trim();
-            let v = v.trim();
-            if matches!(k, "compat_arguments_desc" | "description")
+            let v = strip_yaml_comment(v).trim();
+            if matches!(k, "compat_arguments_desc" | "description" | "manual")
                 && (v.starts_with('|') || v.starts_with('>'))
             {
                 skip_block_indent = Some(indent);
-                out.push_str(line);
+                crate::push_bounded(&mut out, line)?;
                 continue;
             }
         }
         let body = line.trim_end_matches(['\r', '\n']);
         let active = strip_yaml_comment(body);
         let suffix = &line[active.len()..];
-        let mut rest = active;
-        while let Some(i) = rest.find("{{{") {
-            out.push_str(&rest[..i]);
-            rest = &rest[i + 3..];
-            let Some(end) = rest.find("}}}") else {
-                return Err(ParseError("unterminated module argument".into()));
-            };
-            let name = &rest[..end];
-            let Some((value, is_override)) = values.get(name) else {
-                return Err(ParseError(format!("undeclared argument {name}")));
-            };
-            let value = match value {
-                Some(v) => v.as_str(),
-                None => {
-                    if empty.insert(name.to_owned()) {
-                        warnings.push(format!(
-                            "argument {name} has no value or default; replaced with empty text"
-                        ));
-                    }
-                    ""
-                }
-            };
-            let after = &rest[end + 3..];
-            let substituted = crate::substitute_placeholder_value(&out, after, value, *is_override);
-            if substituted.contains(['\r', '\n']) {
-                return Err(ParseError("argument must not contain line breaks".into()));
-            }
-            out.push_str(&substituted);
-            rest = after;
-        }
-        out.push_str(rest);
-        out.push_str(suffix);
-    }
-    if out.len() > MAX_MODULE_BYTES {
-        return Err(ParseError("expanded module too large".into()));
+        crate::expand_line_placeholders(
+            active,
+            suffix,
+            &values,
+            false,
+            &mut empty,
+            &mut warnings,
+            &mut out,
+        )?;
     }
     Ok(Bound { text: out, warnings })
 }
@@ -417,18 +417,19 @@ pub fn parse_yaml(text: &str, name: &str) -> Result<ModuleIR, ParseError> {
         }
     }
 
-    // 参数声明：compat_arguments / env_schema / compat_arguments_schema
-    let mut seen_args = BTreeSet::new();
+    // 参数声明：compat_arguments / env_schema / compat_arguments_schema（同键合并 schema 元数据）
+    let mut arg_indices: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(Yaml::Hash(args_map)) = get(&root, "compat_arguments") {
         for (idx, (k, v)) in args_map.iter().enumerate() {
             let Some(arg_name) = scalar_str(k) else {
                 continue;
             };
-            if !seen_args.insert(arg_name.clone()) {
+            if arg_indices.contains_key(&arg_name) {
                 continue;
             }
             let is_bool = matches!(v, Yaml::Boolean(_));
             let default = scalar_str(v);
+            arg_indices.insert(arg_name.clone(), out.arguments.len());
             out.arguments.push(ArgumentDef {
                 name: arg_name.clone(),
                 kind: if is_bool { "switch" } else { "input" }.into(),
@@ -448,9 +449,6 @@ pub fn parse_yaml(text: &str, name: &str) -> Result<ModuleIR, ParseError> {
                 let Some(arg_name) = scalar_str(k) else {
                     continue;
                 };
-                if !seen_args.insert(arg_name.clone()) {
-                    continue;
-                }
                 let default = str_of(v, "default_value")
                     .or_else(|| str_of(v, "default"))
                     .or_else(|| scalar_str(v));
@@ -461,8 +459,9 @@ pub fn parse_yaml(text: &str, name: &str) -> Result<ModuleIR, ParseError> {
                 let is_bool = matches!(
                     get(v, "default_value").or_else(|| get(v, "default")),
                     Some(Yaml::Boolean(_))
-                ) || str_of(v, "type")
-                    .is_some_and(|t| t.eq_ignore_ascii_case("boolean") || t.eq_ignore_ascii_case("bool"));
+                ) || str_of(v, "type").is_some_and(|t| {
+                    t.eq_ignore_ascii_case("boolean") || t.eq_ignore_ascii_case("bool")
+                });
                 let kind = if !options.is_empty() {
                     "select"
                 } else if is_bool {
@@ -472,6 +471,26 @@ pub fn parse_yaml(text: &str, name: &str) -> Result<ModuleIR, ParseError> {
                 };
                 let tag = str_of(v, "name").or_else(|| str_of(v, "title"));
                 let desc = str_of(v, "description").or_else(|| str_of(v, "desc"));
+                if let Some(&pos) = arg_indices.get(&arg_name) {
+                    let existing = &mut out.arguments[pos];
+                    if !options.is_empty() {
+                        existing.options = options;
+                        existing.kind = "select".into();
+                    } else if is_bool && existing.kind == "input" {
+                        existing.kind = "switch".into();
+                    }
+                    if existing.default.is_none() {
+                        existing.default = default.or_else(|| existing.options.first().cloned());
+                    }
+                    if existing.tag.is_none() {
+                        existing.tag = tag;
+                    }
+                    if existing.desc.is_none() {
+                        existing.desc = desc;
+                    }
+                    continue;
+                }
+                arg_indices.insert(arg_name.clone(), out.arguments.len());
                 out.arguments.push(ArgumentDef {
                     name: arg_name.clone(),
                     kind: kind.into(),
@@ -634,43 +653,28 @@ pub fn parse_yaml(text: &str, name: &str) -> Result<ModuleIR, ParseError> {
                 };
                 match kind.as_str() {
                     "response_regex" | "request_regex" => {
-                        let Some(find) = str_of(v, "find").or_else(|| str_of(v, "regex")) else {
+                        if !push_egern_body_rewrite(
+                            kind.starts_with("response"),
+                            &pattern,
+                            v,
+                            false,
+                            src(idx + 1),
+                            &mut out.rewrites,
+                        ) {
                             out.warnings.push(format!("{name}: body_rewrites[{idx}] missing find"));
-                            continue;
-                        };
-                        let replace = str_of(v, "replace")
-                            .or_else(|| str_of(v, "replacement"))
-                            .unwrap_or_default();
-                        let stage = if kind.starts_with("response") {
-                            "http-response"
-                        } else {
-                            "http-request"
-                        };
-                        out.rewrites.push(RewriteRule {
-                            section: "body rewrite".into(),
-                            text: format!(
-                                "{stage} {pattern} {} {}",
-                                safe_body_regex(&find),
-                                double_quote(&replace)
-                            ),
-                            source: src(idx + 1),
-                        });
+                        }
                     }
                     "response_jq" | "request_jq" => {
-                        let Some(filter) = str_of(v, "filter").or_else(|| str_of(v, "jq")) else {
+                        if !push_egern_body_rewrite(
+                            kind.starts_with("response"),
+                            &pattern,
+                            v,
+                            true,
+                            src(idx + 1),
+                            &mut out.rewrites,
+                        ) {
                             out.warnings.push(format!("{name}: body_rewrites[{idx}] missing filter"));
-                            continue;
-                        };
-                        let stage = if kind.starts_with("response") {
-                            "http-response-jq"
-                        } else {
-                            "http-request-jq"
-                        };
-                        out.rewrites.push(RewriteRule {
-                            section: "body rewrite".into(),
-                            text: format!("{stage} {pattern} {}", double_quote(&filter)),
-                            source: src(idx + 1),
-                        });
+                        }
                     }
                     other => {
                         out.warnings.push(format!(
@@ -692,10 +696,11 @@ pub fn parse_yaml(text: &str, name: &str) -> Result<ModuleIR, ParseError> {
                 out.warnings.push(format!("{name}: url_rewrites[{idx}] unsupported format ignored"));
                 continue;
             };
+            let pat = safe_body_regex(&pattern);
             let text = if location == "-" {
-                format!("{pattern} - {action}")
+                format!("{pat} - {action}")
             } else {
-                format!("{pattern} {} {action}", double_quote(&location))
+                format!("{pat} {} {action}", double_quote(&location))
             };
             out.rewrites.push(RewriteRule {
                 section: "url rewrite".into(),
@@ -791,38 +796,7 @@ pub fn parse_yaml(text: &str, name: &str) -> Result<ModuleIR, ParseError> {
     for (k, v) in top {
         let Some(key) = scalar_str(k) else { continue };
         let key_low = key.to_ascii_lowercase();
-        if matches!(
-            key_low.as_str(),
-            "name"
-                | "description"
-                | "author"
-                | "homepage"
-                | "icon"
-                | "open_url"
-                | "manual"
-                | "tag"
-                | "category"
-                | "version"
-                | "date"
-                | "url"
-                | "auto_update"
-                | "compat_arguments"
-                | "compat_arguments_desc"
-                | "compat_arguments_schema"
-                | "env_schema"
-                | "mitm"
-                | "rules"
-                | "hosts"
-                | "dns"
-                | "http_engine_hosts"
-                | "real_ip_domains"
-                | "rewrites"
-                | "body_rewrites"
-                | "url_rewrites"
-                | "header_rewrites"
-                | "map_locals"
-                | "scriptings"
-        ) {
+        if SUPPORTED_TOP_LEVEL_KEYS.contains(&key_low.as_str()) {
             continue;
         }
         if key_low == "rule_sets" && matches!(v, Yaml::Array(a) if a.is_empty()) {
@@ -903,7 +877,7 @@ fn parse_egern_dns(dns: &Yaml, out_hosts: &mut Vec<String>) {
 }
 
 fn build_egern_map_local(pattern: &str, item: &Yaml, source: ModuleSource) -> Option<RewriteRule> {
-    let mut parts = vec![pattern.to_owned()];
+    let mut parts = vec![safe_body_regex(pattern)];
     if let Some(status) = str_of(item, "status_code").or_else(|| str_of(item, "status")) {
         parts.push(format!("status-code={status}"));
     }
@@ -946,7 +920,14 @@ fn build_egern_map_local(pattern: &str, item: &Yaml, source: ModuleSource) -> Op
             })
             .collect();
         if !pairs.is_empty() {
-            parts.push(format!("header={}", double_quote(&pairs.join("|"))));
+            let encoded = if pairs.iter().any(|p| p.contains('|')) {
+                let mut block = pairs.join("\r\n");
+                block.push_str("\r\n");
+                base64_encode(block.as_bytes())
+            } else {
+                pairs.join("|")
+            };
+            parts.push(format!("header={}", double_quote(&encoded)));
         }
     }
     Some(RewriteRule {
@@ -954,6 +935,54 @@ fn build_egern_map_local(pattern: &str, item: &Yaml, source: ModuleSource) -> Op
         text: parts.join(" "),
         source,
     })
+}
+
+fn push_egern_body_rewrite(
+    is_response: bool,
+    pattern: &str,
+    v: &Yaml,
+    jq_only: bool,
+    source: ModuleSource,
+    out: &mut Vec<RewriteRule>,
+) -> bool {
+    let pat = safe_body_regex(pattern);
+    if let Some(filter) = str_of(v, "filter").or_else(|| str_of(v, "jq")) {
+        let stage = if is_response {
+            "http-response-jq"
+        } else {
+            "http-request-jq"
+        };
+        out.push(RewriteRule {
+            section: "body rewrite".into(),
+            text: format!("{stage} {pat} {}", double_quote(&filter)),
+            source,
+        });
+        return true;
+    }
+    if jq_only {
+        return false;
+    }
+    if let Some(find) = str_of(v, "find").or_else(|| str_of(v, "regex")) {
+        let replace = str_of(v, "replace")
+            .or_else(|| str_of(v, "replacement"))
+            .unwrap_or_default();
+        let stage = if is_response {
+            "http-response"
+        } else {
+            "http-request"
+        };
+        out.push(RewriteRule {
+            section: "body rewrite".into(),
+            text: format!(
+                "{stage} {pat} {} {}",
+                safe_body_regex(&find),
+                double_quote(&replace)
+            ),
+            source,
+        });
+        return true;
+    }
+    false
 }
 
 fn parse_egern_v2_rewrite(item: &Yaml, line: usize, module_name: &str, out: &mut ModuleIR) {
@@ -982,11 +1011,12 @@ fn parse_egern_v2_rewrite(item: &Yaml, line: usize, module_name: &str, out: &mut
                     }
                 }
                 "redirect" => {
+                    let pat = safe_body_regex(&pattern);
                     let loc = str_of(v, "location").unwrap_or_else(|| "-".into());
                     if let Some(reject_op) = egern_reject_location(&loc) {
                         out.rewrites.push(RewriteRule {
                             section: "url rewrite".into(),
-                            text: format!("{pattern} - {reject_op}"),
+                            text: format!("{pat} - {reject_op}"),
                             source: src.clone(),
                         });
                     } else {
@@ -995,7 +1025,7 @@ fn parse_egern_v2_rewrite(item: &Yaml, line: usize, module_name: &str, out: &mut
                             .unwrap_or_else(|| "302".into());
                         out.rewrites.push(RewriteRule {
                             section: "url rewrite".into(),
-                            text: format!("{pattern} {} {status}", double_quote(&loc)),
+                            text: format!("{pat} {} {status}", double_quote(&loc)),
                             source: src.clone(),
                         });
                     }
@@ -1004,7 +1034,7 @@ fn parse_egern_v2_rewrite(item: &Yaml, line: usize, module_name: &str, out: &mut
                     if let Some(loc) = str_of(v, "location") {
                         out.rewrites.push(RewriteRule {
                             section: "url rewrite".into(),
-                            text: format!("{pattern} {} header", double_quote(&loc)),
+                            text: format!("{} {} header", safe_body_regex(&pattern), double_quote(&loc)),
                             source: src.clone(),
                         });
                     }
@@ -1013,34 +1043,19 @@ fn parse_egern_v2_rewrite(item: &Yaml, line: usize, module_name: &str, out: &mut
                     let op = k.to_ascii_lowercase().replace('_', "-");
                     out.rewrites.push(RewriteRule {
                         section: "url rewrite".into(),
-                        text: format!("{pattern} - {op}"),
+                        text: format!("{} - {op}", safe_body_regex(&pattern)),
                         source: src.clone(),
                     });
                 }
                 "response_body" | "request_body" => {
-                    let is_resp = kind.starts_with("response");
-                    if let Some(filter) = str_of(v, "jq").or_else(|| str_of(v, "filter")) {
-                        let stage = if is_resp { "http-response-jq" } else { "http-request-jq" };
-                        out.rewrites.push(RewriteRule {
-                            section: "body rewrite".into(),
-                            text: format!("{stage} {pattern} {}", double_quote(&filter)),
-                            source: src.clone(),
-                        });
-                    } else if let Some(find) = str_of(v, "regex").or_else(|| str_of(v, "find")) {
-                        let stage = if is_resp { "http-response" } else { "http-request" };
-                        let repl = str_of(v, "replacement")
-                            .or_else(|| str_of(v, "replace"))
-                            .unwrap_or_default();
-                        out.rewrites.push(RewriteRule {
-                            section: "body rewrite".into(),
-                            text: format!(
-                                "{stage} {pattern} {} {}",
-                                safe_body_regex(&find),
-                                double_quote(&repl)
-                            ),
-                            source: src.clone(),
-                        });
-                    }
+                    push_egern_body_rewrite(
+                        kind.starts_with("response"),
+                        &pattern,
+                        v,
+                        false,
+                        src.clone(),
+                        &mut out.rewrites,
+                    );
                 }
                 "response_header" | "request_header" => {
                     let stage = if kind.starts_with("response") {
@@ -1125,41 +1140,12 @@ fn parse_egern_flat_body_rewrite(item: &Yaml, line: usize, module_name: &str, ou
         .or_else(|| str_of(item, "stage"))
         .unwrap_or_else(|| "response".into())
         .to_ascii_lowercase();
-    let is_request = stage_raw.contains("request");
+    let is_response = !stage_raw.contains("request");
     let src = ModuleSource {
         name: module_name.into(),
         line,
     };
-    if let Some(filter) = str_of(item, "filter").or_else(|| str_of(item, "jq")) {
-        let stage = if is_request {
-            "http-request-jq"
-        } else {
-            "http-response-jq"
-        };
-        out.rewrites.push(RewriteRule {
-            section: "body rewrite".into(),
-            text: format!("{stage} {pattern} {}", double_quote(&filter)),
-            source: src,
-        });
-    } else if let Some(find) = str_of(item, "find").or_else(|| str_of(item, "regex")) {
-        let replace = str_of(item, "replace")
-            .or_else(|| str_of(item, "replacement"))
-            .unwrap_or_default();
-        let stage = if is_request {
-            "http-request"
-        } else {
-            "http-response"
-        };
-        out.rewrites.push(RewriteRule {
-            section: "body rewrite".into(),
-            text: format!(
-                "{stage} {pattern} {} {}",
-                safe_body_regex(&find),
-                double_quote(&replace)
-            ),
-            source: src,
-        });
-    } else {
+    if !push_egern_body_rewrite(is_response, &pattern, item, false, src, &mut out.rewrites) {
         out.warnings.push(format!(
             "{module_name}: body_rewrites[{line}] missing find or filter"
         ));
@@ -1176,6 +1162,7 @@ fn push_egern_header_rewrite(
     let Some(pattern) = str_of(v, "match") else {
         return;
     };
+    let pat = safe_body_regex(&pattern);
     let Some(hdr_name) = str_of(v, "name") else {
         return;
     };
@@ -1191,10 +1178,10 @@ fn push_egern_header_rewrite(
         _ => return,
     };
     let text = match mode {
-        0 => format!("{stage} {pattern} {op} {hdr_name}"),
+        0 => format!("{stage} {pat} {op} {hdr_name}"),
         1 => {
             let val = str_of(v, "value").unwrap_or_default();
-            format!("{stage} {pattern} {op} {hdr_name} {}", double_quote(&val))
+            format!("{stage} {pat} {op} {hdr_name} {}", double_quote(&val))
         }
         2 => {
             let Some(find) = str_of(v, "find").or_else(|| str_of(v, "regex")) else {
@@ -1204,7 +1191,7 @@ fn push_egern_header_rewrite(
                 .or_else(|| str_of(v, "replacement"))
                 .unwrap_or_default();
             format!(
-                "{stage} {pattern} {op} {hdr_name} {} {}",
+                "{stage} {pat} {op} {hdr_name} {} {}",
                 safe_body_regex(&find),
                 double_quote(&rep)
             )
@@ -1282,20 +1269,36 @@ fn map_egern_rule_kind(kind: &str) -> Option<&'static str> {
 
 /// 将 Egern 规则对象（嵌套、扁平简写、显式 `type:`、或逻辑 `and`/`or`/`not`）转为统一规则行。
 fn egern_rule_entry(item: &Yaml, map: &yaml_rust2::yaml::Hash) -> Option<String> {
+    egern_rule_item(item, map, true, 0)
+}
+
+fn egern_rule_item(
+    item: &Yaml,
+    map: &yaml_rust2::yaml::Hash,
+    need_policy: bool,
+    depth: usize,
+) -> Option<String> {
+    if depth > MAX_RULE_DEPTH {
+        return None;
+    }
     // 形式 3：显式 `{ type: domain, match: a.com, policy: REJECT }`
     if let Some(ty_raw) = str_of(item, "type") {
-        return egern_rule_node(&ty_raw, item, true, 0);
+        return egern_rule_node(&ty_raw, item, need_policy, depth);
     }
     // 形式 1：单键嵌套 `{ domain: { match: a.com, policy: REJECT } }` 或 `{ and: { match: [...], policy: REJECT } }`
     if map.len() == 1 {
         let (k, v) = map.iter().next()?;
         let kind = scalar_str(k)?;
         if matches!(v, Yaml::Hash(_)) {
-            return egern_rule_node(&kind, v, true, 0);
+            return egern_rule_node(&kind, v, need_policy, depth);
         }
     }
-    // 形式 2：扁平简写 `{ domain: sair.box, policy: DIRECT, no_resolve: true }`
-    let policy = str_of(item, "policy")?;
+    // 形式 2：扁平简写 `{ domain: sair.box, policy: DIRECT, no_resolve: true }` 或复合子规则 `{ ip_cidr: 1.2.3.0/24, no_resolve: true }`
+    let policy = if need_policy {
+        Some(str_of(item, "policy")?)
+    } else {
+        None
+    };
     let no_resolve = if bool_of(item, "no_resolve") == Some(true) {
         ",no-resolve"
     } else {
@@ -1305,13 +1308,16 @@ fn egern_rule_entry(item: &Yaml, map: &yaml_rust2::yaml::Hash) -> Option<String>
         let Some(kind) = scalar_str(k) else { continue };
         if matches!(
             kind.to_ascii_lowercase().as_str(),
-            "policy" | "no_resolve" | "disabled" | "enabled" | "name"
+            "policy" | "no_resolve" | "disabled" | "enabled" | "enable" | "name"
         ) {
             continue;
         }
         if let Some(ty) = map_egern_rule_kind(&kind) {
             let matched = scalar_str(v)?;
-            return Some(format!("{ty},{matched},{policy}{no_resolve}"));
+            return Some(match policy {
+                Some(p) => format!("{ty},{matched},{p}{no_resolve}"),
+                None => format!("{ty},{matched}{no_resolve}"),
+            });
         }
     }
     None
@@ -1346,21 +1352,7 @@ fn egern_rule_node(kind: &str, v: &Yaml, need_policy: bool, depth: usize) -> Opt
             let Yaml::Hash(sub_map) = sub else {
                 return None;
             };
-            let part = if let Some(ty_raw) = str_of(sub, "type") {
-                egern_rule_node(&ty_raw, sub, false, depth + 1)?
-            } else if sub_map.len() == 1 {
-                let (sk, sv) = sub_map.iter().next()?;
-                let sk_str = scalar_str(sk)?;
-                if matches!(sv, Yaml::Hash(_)) {
-                    egern_rule_node(&sk_str, sv, false, depth + 1)?
-                } else {
-                    let ty = map_egern_rule_kind(&sk_str)?;
-                    let matched = scalar_str(sv)?;
-                    format!("{ty},{matched}")
-                }
-            } else {
-                return None;
-            };
+            let part = egern_rule_item(sub, sub_map, false, depth + 1)?;
             rendered.push(format!("({part})"));
         }
         if rendered.is_empty() {
@@ -1460,6 +1452,7 @@ fn egern_script(kind: &str, v: &Yaml, line: usize, module_name: &str) -> Option<
     let mut opts = vec![
         format!("type={script_type}"),
         format!("script-path={}", double_quote(&script_url)),
+        format!("tag={}", double_quote(&script_name)),
     ];
     if let Some(pattern) = str_of(v, "match") {
         opts.push(format!("pattern={}", double_quote(&pattern)));
@@ -1496,7 +1489,7 @@ fn egern_script(kind: &str, v: &Yaml, line: usize, module_name: &str) -> Option<
     }
     let env = extract_script_env(v);
     Some(ScriptDecl {
-        text: format!("{script_name} = {}", opts.join(", ")),
+        text: format!("script_{line} = {}", opts.join(", ")),
         source: ModuleSource {
             name: module_name.into(),
             line,
@@ -1782,5 +1775,45 @@ scriptings:
             "{}",
             ir.scripts[0].text
         );
+    }
+
+    #[test]
+    fn egern_schema_merge_block_scalar_and_compound_flat_rules() {
+        let yaml = r#"
+name: Schema & Block
+description: |
+  Example INI snippet:
+  [Rule]
+  FINAL,DIRECT
+manual: |
+  Usage example: {{{UNDOCUMENTED}}}
+compat_arguments:
+  REGION: CN
+compat_arguments_schema:
+  REGION:
+    name: Region Label
+    description: Pick region
+    options: [CN, SG, US]
+rules:
+  - and:
+      match:
+        - ip_cidr: 1.2.3.0/24
+          no_resolve: true
+        - protocol: UDP
+      policy: DIRECT
+url_rewrites:
+  - match: ^https://a\.test/{{{REGION}}}$ # inline comment
+    location: reject
+"#;
+        assert!(is_egern_yaml(yaml));
+        let bound = crate::bind(yaml, ModuleFormat::Egern, &[("REGION".into(), "SG".into())]).unwrap();
+        let ir = crate::parse_named(&bound.text, Some(ModuleFormat::Egern), "schema.yaml").unwrap();
+        assert_eq!(ir.arguments.len(), 1);
+        assert_eq!(ir.arguments[0].kind, "select");
+        assert_eq!(ir.arguments[0].options, ["CN", "SG", "US"]);
+        assert_eq!(ir.arguments[0].tag.as_deref(), Some("Region Label"));
+        assert_eq!(ir.arguments[0].desc.as_deref(), Some("Pick region"));
+        assert_eq!(ir.rules, ["AND,((IP-CIDR,1.2.3.0/24,no-resolve),(PROTOCOL,UDP)),DIRECT"]);
+        assert!(ir.warnings.is_empty(), "{:?}", ir.warnings);
     }
 }
