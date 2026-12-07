@@ -1023,6 +1023,30 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             let closed = ctx.conns.close_all();
             json!({ "ok": true, "closed": closed })
         }
+        "tailscale_status" | "tailscale_login" | "tailscale_logout" => {
+            let cmd = str_arg(req, "cmd").unwrap_or_default();
+            let Some(proxy) = str_arg(req, "proxy") else {
+                return json!({"error": format!("{cmd} requires proxy")});
+            };
+            let Some(ts) = state
+                .routing
+                .outbounds
+                .iter()
+                .find(|o| o.tag() == proxy)
+                .and_then(|o| o.as_tailscale())
+            else {
+                return json!({"error":"unknown Tailscale proxy"});
+            };
+            let result = match cmd {
+                "tailscale_login" => ts.login(req.get("force").and_then(Value::as_bool).unwrap_or(false)),
+                "tailscale_logout" => ts.logout(),
+                _ => Ok(()),
+            };
+            match result {
+                Ok(()) => ts.status(),
+                Err(e) => json!({"error": e.to_string()}),
+            }
+        }
         "smart_explain" => {
             let (Some(group), Some(host)) = (str_arg(req, "group"), str_arg(req, "target")) else {
                 return json!({"error":"smart_explain requires group and target"});
@@ -2061,6 +2085,52 @@ mod utun_tests {
             assert_eq!(r["ok"], true);
             assert!(ctx.dns.target_ipv6_supported());
             assert!(ctx.dns.target_prefer_ipv6());
+        });
+    }
+
+    #[test]
+    fn tailscale_control_commands_contract() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let config = oryn_config::parse_config(
+                "proxies:\n  - {name: TSOff, type: tailscale}\n  - {name: TSOn, type: tailscale, oryn-tailscale-enabled: true, hostname: lab}\nrules: ['MATCH,DIRECT']",
+            )
+            .unwrap();
+            let ctx = EngineCtx::new(
+                LwipStack::new(1500).unwrap(),
+                config,
+                EngineOptions::default(),
+                Arc::new(Stats::default()),
+            );
+            assert!(handle_command(&ctx, &json!({"cmd":"tailscale_status"}))
+                .get("error")
+                .is_some());
+            assert!(
+                handle_command(&ctx, &json!({"cmd":"tailscale_status","proxy":"DIRECT"}))
+                    .get("error")
+                    .is_some()
+            );
+            let off = handle_command(&ctx, &json!({"cmd":"tailscale_status","proxy":"TSOff"}));
+            assert_eq!(off["enabled"], false);
+            assert_eq!(off["state"], "disabled");
+            assert!(
+                handle_command(&ctx, &json!({"cmd":"tailscale_login","proxy":"TSOff"}))
+                    .get("error")
+                    .is_some()
+            );
+            assert!(
+                handle_command(&ctx, &json!({"cmd":"tailscale_logout","proxy":"TSOff"}))
+                    .get("error")
+                    .is_some()
+            );
+            let on = handle_command(&ctx, &json!({"cmd":"tailscale_status","proxy":"TSOn"}));
+            assert_eq!(on["enabled"], true);
+            assert_eq!(on["state"], "idle");
+            assert_eq!(on["node"]["hostname"], "lab");
         });
     }
 }

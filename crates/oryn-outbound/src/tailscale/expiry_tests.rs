@@ -20,8 +20,8 @@ fn fixture() -> (Arc<Session>, Arc<Ready>) {
         spec,
         Arc::new(crate::DirectDialer::new(resolver.clone())),
         resolver,
-        datagrams.clone(),
         None,
+        true,
     );
     let mut snapshot = Snapshot::default();
     snapshot
@@ -33,7 +33,7 @@ fn fixture() -> (Arc<Session>, Arc<Ready>) {
         .unwrap();
     let tunnel = Tunnel::with_factory(
         WireGuardSpec {
-            peers: vec![derp::wire_peer(&snapshot.peers[0], 0, false, false)],
+            peers: vec![derp::wire_peer(&snapshot.peers[0], 0, false, false, true)],
             private_key: [1; 32],
             address_v4: Some(("100.64.0.1".parse().unwrap(), 32)),
             address_v6: None,
