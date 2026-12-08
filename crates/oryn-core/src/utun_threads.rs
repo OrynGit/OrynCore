@@ -40,7 +40,10 @@ const TX_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// 写线程发送完毕、等待事件循环回收的 `Owned` 缓冲上限（`Pbuf` 必须全量回传，不受此上限截断）。
 const TX_DONE_OWNED_MAX: usize = 256;
 /// `done` 队列积累超过这么多零拷贝 `pbuf` 时主动提示事件循环尽快回收，避免压迫 lwIP slab 上限。
-const TX_DONE_PBUF_NOTIFY: usize = 64;
+const TX_DONE_PBUF_NOTIFY: usize = 256;
+/// 队列排空后若 `done` 仍有少量未回收 `pbuf`，等待一个极短静音窗口再通知事件循环回收：
+/// 突发期 `enqueue_frames` 在微秒级到达并免费换出 `done`（零唤醒竞争），真正转入空闲后 2 ms 内归零并进入无限休眠。
+const TX_DONE_IDLE_FLUSH_WAIT: Duration = Duration::from_millis(2);
 const AF_HEADER_LEN: usize = 4;
 /// utun 套接字收发缓冲目标大小。
 const SOCKET_BUFFER: libc::c_int = 8 * 1024 * 1024;
@@ -353,12 +356,12 @@ impl UtunThreads {
     pub fn enqueue_frames(&mut self, mut frames: Vec<TxFrame>, stack: &LwipStack) -> io::Result<()> {
         let mut invalid = false;
         let mut drops = 0u64;
-        self.shared.tx.done_pending.store(false, Relaxed);
         let wake = {
             let mut queue = self.shared.tx.queue.lock().unwrap();
             if !queue.done.is_empty() {
                 std::mem::swap(&mut self.tx_recycle, &mut queue.done);
             }
+            self.shared.tx.done_pending.store(false, Relaxed);
             for frame in frames.drain(..) {
                 if !frame.is_valid_ip() {
                     invalid = true;
@@ -790,15 +793,29 @@ fn writer(shared: Arc<Shared>) {
                 }
             }
             if queue.packets.is_empty() && !shared.stopped() {
-                // 队列即将排空进入睡眠：若 `done` 尚有已发帧，通知事件循环回收，确保空闲期 0 滞留 pbuf。
-                if !queue.done.is_empty()
-                    && !shared.tx.done_pending.swap(true, Release)
-                {
-                    shared.rx.ready.notify_one();
-                }
                 while queue.packets.is_empty() && !shared.stopped() {
                     queue.idle = true;
-                    queue = shared.tx.ready.wait(queue).unwrap();
+                    if !queue.done.is_empty() && !shared.tx.done_pending.load(Relaxed) {
+                        let (g, res) = shared
+                            .tx
+                            .ready
+                            .wait_timeout(queue, TX_DONE_IDLE_FLUSH_WAIT)
+                            .unwrap();
+                        queue = g;
+                        if res.timed_out()
+                            && queue.packets.is_empty()
+                            && !queue.done.is_empty()
+                            && !shared.stopped()
+                            && !shared.tx.done_pending.swap(true, Release)
+                        {
+                            // 释放锁后再唤醒事件循环，避免事件循环立刻在 tx.queue.lock() 上自旋竞争。
+                            drop(queue);
+                            shared.rx.ready.notify_one();
+                            queue = shared.tx.queue.lock().unwrap();
+                        }
+                    } else {
+                        queue = shared.tx.ready.wait(queue).unwrap();
+                    }
                 }
             }
             queue.idle = false;

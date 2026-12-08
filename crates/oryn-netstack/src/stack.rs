@@ -29,10 +29,10 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// 仅复用不超过虚拟接口 MTU（iOS 上限 4064 + 余量）的包；不把拥塞/大包高水位变成常驻内存。
 /// 普通（非零拷贝 TX）路径最多保留 512 个（≈ 2 MiB）；开启零拷贝 TX 后 TCP 直接走 `pbuf_ref`，
 /// `recycled` 池缩至 64 个（≈ 256 KiB）专供 UDP / 回流使用，把 1.75 MiB 预算腾挪给 lwIP slab。
-const MAX_RECYCLED_PACKETS: usize = 512;
+const MAX_RECYCLED_PACKETS: usize = 600;
 const MAX_RECYCLED_PACKETS_ZC: usize = 64;
 const MAX_RECYCLED_CAPACITY: usize = 4160;
-const MAX_RECYCLED_BATCH: usize = 512;
+const MAX_RECYCLED_BATCH: usize = 1024;
 /// 待处理的 UDP 数据报上限。
 const MAX_PENDING_UDP: usize = 1024;
 const MAX_PENDING_UDP_BYTES: usize = 1024 * 1024;
