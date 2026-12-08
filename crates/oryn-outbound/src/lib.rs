@@ -622,7 +622,7 @@ pub fn build_outbounds_reusing(
                     .get(&name)
                     .map(String::as_str)
                     .or(prev_group_now.as_deref());
-                let mut group = GroupOutbound::new(
+                let group = GroupOutbound::new_with_smart(
                     name.clone(),
                     g.kind,
                     members,
@@ -630,8 +630,8 @@ pub fn build_outbounds_reusing(
                     g.disable_udp,
                     state.ctx.health.clone(),
                     selected,
+                    smart,
                 );
-                group.smart = smart;
                 Arc::new(group)
             }
             _ => build_leaf(spec, &deps, dialer, datagrams)

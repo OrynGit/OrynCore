@@ -1,12 +1,14 @@
 //! 策略组健康检查：url-test / fallback / load-balance 定期测试成员延迟。
 
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use oryn_config::TargetAddr;
 use oryn_http::{probe_unified, OutboundConnector, Url};
-use oryn_outbound::{resolve, Outbound, PickMeta};
+use oryn_outbound::{Outbound, PickMeta};
 use oryn_router::Network;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -22,6 +24,163 @@ static PROBE_LIMIT: Semaphore = Semaphore::const_new(6);
 
 /// 每次调用最多保留六个未回收任务；共享探测预算仍由 PROBE_LIMIT 控制。
 const PROBE_TASK_LIMIT: usize = 6;
+
+/// 延迟探测沿嵌套策略组解析的最大深度，与 `oryn_outbound::resolve` 保持一致。
+const MAX_PROBE_DEPTH: usize = 16;
+
+enum ProbeTarget {
+    /// 已解析到叶子出站，直接经该出站发起一次探测。
+    Leaf(Arc<dyn Outbound>),
+    /// 命中近期无使用记录的 Smart 策略组：并发探测其全部非 REJECT 成员并取最低延迟。
+    SmartAll {
+        members: Vec<Arc<dyn Outbound>>,
+        depth: usize,
+    },
+    /// 不可达 / 被拒绝 / 超过嵌套上限。
+    None,
+}
+
+/// 沿嵌套策略组解析延迟探测目标：
+/// - 普通策略组按常规 `pick` 解析；
+/// - Smart 策略组不走 `Smart::pick`（避免探测污染 Smart 使用量与目标学习证据）：
+///   有近期使用时只测使用频率最高的成员，未使用时返回全部非 REJECT 成员并发测速取最低延迟。
+fn resolve_probe_target(
+    start: &Arc<dyn Outbound>,
+    meta: &PickMeta,
+    start_depth: usize,
+) -> ProbeTarget {
+    let mut cur = start.clone();
+    for depth in start_depth..MAX_PROBE_DEPTH {
+        let Some(g) = cur.as_group() else {
+            return if cur.is_reject() {
+                ProbeTarget::None
+            } else {
+                ProbeTarget::Leaf(cur)
+            };
+        };
+        if g.kind() == oryn_config::GroupKind::Smart {
+            if g.udp_disabled() && meta.network == Network::Udp {
+                return ProbeTarget::None;
+            }
+            if let Some(most_used) = g.smart_most_used_member() {
+                cur = most_used;
+                continue;
+            }
+            let members: Vec<_> = g
+                .members()
+                .iter()
+                .filter(|m| !m.is_reject())
+                .cloned()
+                .collect();
+            return if members.is_empty() {
+                ProbeTarget::None
+            } else {
+                ProbeTarget::SmartAll {
+                    members,
+                    depth: depth + 1,
+                }
+            };
+        }
+        let Some(next) = g.pick(meta) else {
+            return ProbeTarget::None;
+        };
+        cur = next;
+    }
+    log::warn!(
+        "policy group nesting exceeds {MAX_PROBE_DEPTH} levels starting at {}; skipping probe",
+        start.tag()
+    );
+    ProbeTarget::None
+}
+
+async fn probe_min_bounded<F, Fut>(members: Vec<Arc<dyn Outbound>>, mut run: F) -> Option<u32>
+where
+    F: FnMut(Arc<dyn Outbound>) -> Fut,
+    Fut: Future<Output = Option<u32>> + 'static,
+{
+    let mut set = JoinSet::new();
+    let mut best: Option<u32> = None;
+    for member in members {
+        if set.len() >= probe_task_limit() {
+            if let Some(Ok(Some(ms))) = set.join_next().await {
+                best = Some(best.map_or(ms, |cur| cur.min(ms)));
+            }
+        }
+        set.spawn_local(run(member));
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(ms)) = res {
+            best = Some(best.map_or(ms, |cur| cur.min(ms)));
+        }
+    }
+    best
+}
+
+fn probe_outbound_tcp(
+    member: Arc<dyn Outbound>,
+    url: String,
+    target: TargetAddr,
+    timeout: Duration,
+    depth: usize,
+) -> Pin<Box<dyn Future<Output = Option<u32>> + 'static>> {
+    Box::pin(async move {
+        let meta = PickMeta {
+            source: None,
+            target: &target,
+            network: Network::Tcp,
+        };
+        match resolve_probe_target(&member, &meta, depth) {
+            ProbeTarget::Leaf(leaf) => {
+                // 超时从拿到名额后才开始计，排队时间不算进延迟；名额仅在叶子探测持有，避免嵌套组死锁。
+                let Ok(_permit) = PROBE_LIMIT.acquire().await else {
+                    return None;
+                };
+                probe_unified(&OutboundConnector(leaf), &url, timeout, false)
+                    .await
+                    .ok()
+                    .map(|d| d.as_millis().min(u32::MAX as u128) as u32)
+            }
+            ProbeTarget::SmartAll { members, depth } => {
+                probe_min_bounded(members, |child| {
+                    probe_outbound_tcp(child, url.clone(), target.clone(), timeout, depth)
+                })
+                .await
+            }
+            ProbeTarget::None => None,
+        }
+    })
+}
+
+fn probe_outbound_udp(
+    member: Arc<dyn Outbound>,
+    domain: String,
+    target: TargetAddr,
+    timeout: Duration,
+    depth: usize,
+) -> Pin<Box<dyn Future<Output = Option<u32>> + 'static>> {
+    Box::pin(async move {
+        let meta = PickMeta {
+            source: None,
+            target: &target,
+            network: Network::Udp,
+        };
+        match resolve_probe_target(&member, &meta, depth) {
+            ProbeTarget::Leaf(leaf) => {
+                let Ok(_permit) = PROBE_LIMIT.acquire().await else {
+                    return None;
+                };
+                udp_probe(leaf, &domain, &target, timeout).await
+            }
+            ProbeTarget::SmartAll { members, depth } => {
+                probe_min_bounded(members, |child| {
+                    probe_outbound_udp(child, domain.clone(), target.clone(), timeout, depth)
+                })
+                .await
+            }
+            ProbeTarget::None => None,
+        }
+    })
+}
 
 fn probe_task_limit() -> usize {
     #[cfg(test)]
@@ -199,22 +358,7 @@ async fn test_members(
         let url = spec.url.clone();
         let target = target.clone();
         async move {
-            // 超时从拿到名额后才开始计，排队时间不算进延迟
-            let Ok(_permit) = PROBE_LIMIT.acquire().await else {
-                return;
-            };
-            let meta = PickMeta {
-                source: None,
-                target: &target,
-                network: Network::Tcp,
-            };
-            let delay = match resolve(&member, &meta) {
-                Some(r) => probe_unified(&OutboundConnector(r.leaf), &url, timeout, false)
-                    .await
-                    .ok()
-                    .map(|d| d.as_millis().min(u32::MAX as u128) as u32),
-                None => None,
-            };
+            let delay = probe_outbound_tcp(member.clone(), url, target, timeout, 0).await;
             health.record(member.tag(), delay);
         }
     })
@@ -388,18 +532,7 @@ pub async fn test_group_udp(
         let health = state.health.clone();
         let (domain, target) = (domain.clone(), target.clone());
         async move {
-            let Ok(_permit) = PROBE_LIMIT.acquire().await else {
-                return;
-            };
-            let meta = PickMeta {
-                source: None,
-                target: &target,
-                network: Network::Udp,
-            };
-            let delay = match resolve(&member, &meta) {
-                Some(r) => udp_probe(r.leaf, &domain, &target, timeout).await,
-                None => None,
-            };
+            let delay = probe_outbound_udp(member.clone(), domain, target, timeout, 0).await;
             health.record_udp(member.tag(), delay);
         }
     })
