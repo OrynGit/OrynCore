@@ -168,10 +168,11 @@ impl UdpManager {
 }
 
 pub fn handle_datagram(ctx: &Rc<EngineCtx>, dg: UdpDatagram) {
+    #[cfg(any(test, feature = "perf-debug"))]
     // 合成吞吐端点（198.18.0.4）：测量用，直接丢弃并计数，不进路由与出站
     if dg.dst.ip() == std::net::IpAddr::V4(crate::virtual_interface::SYNTHETIC_V4) {
-        crate::perf::add(&crate::perf::SYNTH_UDP_PKTS, 1);
-        crate::perf::add(&crate::perf::SYNTH_UDP_BYTES, dg.payload.len() as u64);
+        crate::perf::add(&crate::perf::LOOP.synth_udp_pkts, 1);
+        crate::perf::add(&crate::perf::LOOP.synth_udp_bytes, dg.payload.len() as u64);
         return;
     }
     if ctx.is_dns_target(false, dg.dst.ip(), dg.dst.port()) {

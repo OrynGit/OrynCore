@@ -26,6 +26,7 @@ hysteria2 = ["oryn-core/hysteria2"]
 tuic = ["oryn-core/tuic"]
 wireguard = ["oryn-core/wireguard"]
 inspection = ["oryn-core/inspection", "dep:oryn-mitm"]
+perf-debug = ["oryn-core/perf-debug"]
 
 [build-dependencies]
 cbindgen = { version = "0.29", default-features = false }

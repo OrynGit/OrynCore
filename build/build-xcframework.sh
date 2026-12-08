@@ -38,7 +38,12 @@ export MACOSX_DEPLOYMENT_TARGET=13.0
 
 cd "$ROOT"
 flags=(-p oryn-ffi)
-[[ "$PROFILE" == "release" ]] && flags+=(--release)
+if [[ "$PROFILE" == "release" ]]; then
+  flags+=(--release)
+else
+  # Debug 构建默认开启 perf-debug，便于真机自动压测与 PC 采样；Release 不编入以省 256 KiB .bss 且零 Mach 私有 API。
+  ORYN_CARGO_FEATURES="${ORYN_CARGO_FEATURES:+${ORYN_CARGO_FEATURES},}perf-debug"
+fi
 if [[ -n "${ORYN_CARGO_FEATURES:-}" ]]; then
   flags+=(--features "$ORYN_CARGO_FEATURES")
 fi
@@ -51,6 +56,13 @@ for t in "${TARGETS[@]}"; do
     *-ios) oryn_bindgen_sdk=iphoneos ;;
     *) oryn_bindgen_sdk=macosx ;;
   esac
+  # iOS 16+ 最低支持机型为 A11（ARMv8.2-A + LSE 硬件原子指令）；开启 -C target-cpu=apple-a11
+  # 将 Arc / Mutex / Counting 分配器的 ldxr/stxr 循环升级为单指令 ldadd/casal。
+  target_rustflags="${RUSTFLAGS:-}"
+  if [[ "$t" == "aarch64-apple-ios" ]]; then
+    target_rustflags="${target_rustflags:+$target_rustflags }-C target-cpu=apple-a11"
+  fi
+  RUSTFLAGS="$target_rustflags" \
   BINDGEN_EXTRA_CLANG_ARGS="-isysroot $(xcrun --sdk "$oryn_bindgen_sdk" --show-sdk-path)" \
   "$CARGO" build "${flags[@]}" --target "$t"
 done

@@ -26,6 +26,7 @@ mod http {
         (bytes / 4096).max(1)
     }
 }
+#[cfg(any(test, feature = "perf-debug"))]
 mod ingest_selftest;
 mod iperf;
 mod local_ipv6;
@@ -132,6 +133,7 @@ mod scripts {
 }
 mod selftest;
 mod sniff;
+#[cfg(any(test, feature = "perf-debug"))]
 mod synthetic;
 mod stats;
 mod tcp_flow;

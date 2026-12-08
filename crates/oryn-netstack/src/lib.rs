@@ -21,7 +21,7 @@ pub use utun::{IpVersion, UtunPacketIo};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-pub use stack::LwipStack;
+pub use stack::{LwipStack, TxFrame};
 pub use tcp::{LwipReadHalf, LwipTcpStream, LwipWriteHalf};
 
 /// 来自隧道的 UDP 数据报。

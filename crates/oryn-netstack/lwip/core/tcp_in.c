@@ -247,6 +247,11 @@ tcp_input(struct pbuf *p, struct netif *inp)
      for an active connection. */
   prev = NULL;
 
+#ifdef ORYN_TCP_PCB_HASH
+  pcb = oryn_tcp_hash_lookup(tcphdr->src, tcphdr->dest,
+                             ip_current_src_addr(), ip_current_dest_addr(),
+                             netif_get_index(ip_data.current_input_netif));
+#else
   for (pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
     LWIP_ASSERT("tcp_input: active pcb->state != CLOSED", pcb->state != CLOSED);
     LWIP_ASSERT("tcp_input: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
@@ -279,6 +284,7 @@ tcp_input(struct pbuf *p, struct netif *inp)
     }
     prev = pcb;
   }
+#endif /* ORYN_TCP_PCB_HASH */
 
   if (pcb == NULL) {
     /* If it did not go to an active connection, we check the connections
@@ -551,6 +557,9 @@ tcp_input(struct pbuf *p, struct netif *inp)
         }
         /* Try to send something out. */
         tcp_output(pcb);
+#ifdef ORYN_ONDEMAND_TIMERS
+        tcp_timer_needed();
+#endif /* ORYN_ONDEMAND_TIMERS */
 #if TCP_INPUT_DEBUG
 #if TCP_DEBUG
         tcp_debug_print_state(pcb->state);
@@ -894,6 +903,11 @@ tcp_process(struct tcp_pcb *pcb)
           rseg = pcb->unsent;
           LWIP_ASSERT("no segment to free", rseg != NULL);
           pcb->unsent = rseg->next;
+#ifdef ORYN_UNSENT_TAIL
+          if (pcb->unsent == NULL) {
+            pcb->unsent_tail = NULL;
+          }
+#endif /* ORYN_UNSENT_TAIL */
         } else {
           pcb->unacked = rseg->next;
         }
@@ -1298,6 +1312,11 @@ tcp_receive(struct tcp_pcb *pcb)
          ->unsent list after a retransmission, so these segments may
          in fact have been sent once. */
       pcb->unsent = tcp_free_acked_segments(pcb, pcb->unsent, "unsent", pcb->unacked);
+#ifdef ORYN_UNSENT_TAIL
+      if (pcb->unsent == NULL) {
+        pcb->unsent_tail = NULL;
+      }
+#endif /* ORYN_UNSENT_TAIL */
 
       /* If there's nothing left to acknowledge, stop the retransmit
          timer, otherwise reset it to start again */

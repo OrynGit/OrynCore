@@ -20,21 +20,21 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 use crate::lwip::{self, err_t, pbuf, tcp_pcb, ERR_CLSD, ERR_MEM, ERR_OK};
 use crate::stack::StackShared;
 
-/// 与 lwipopts.h 的 TCP_SND_BUF 一致。
-const SND_BUF: usize = 512 * 1024;
+/// 与 lwipopts.h 的 TCP_SND_BUF 一致（1 MiB 支撑 20+ Gbps 下行 BDP）。
+const SND_BUF: usize = 1024 * 1024;
 /// 所有正在发送的连接共享的在途数据预算，以及单连接下限。
 ///
-/// 真机测量：往内核 utun 写入的在途数据超过约 1 MiB（4 KiB 包 ≈ 256 个）后，内核入站队列静默丢包，
-/// TCP 进入拥塞恢复，多条下行连接的总吞吐从 11 Gbps 掉到 3–4 Gbps。连接少时每条仍可用满 SND_BUF。
-const SEND_BUDGET: usize = 512 * 1024;
+/// 768 KiB 总预算（≤ ~192 包）在 0.25 ms RTT 下释放 25.17 Gbps 理论下行 BDP，
+/// 同时避免 4–8 流高并发突发超过内核单次缓冲上限导致 ENOBUFS 丢包与 RTO。
+const SEND_BUDGET: usize = 768 * 1024;
 const SEND_MIN: usize = 32 * 1024;
 /// 新连接的初始接收窗口（与握手里不带缩放的 65535 一致）。
 ///
 /// lwIP 的接收窗口是「窗口 + 已缓冲」守恒的：消费多少放行多少，窗口自己不会变大，所以初始值就是上限。
 /// 这里做接收窗口的“慢启动”（见 `ack_consumed`）：relay 读完后缓冲不超过窗口一半时额外多放行，直到 `RCV_WND_MAX`；
-/// 对端慢、缓冲一直排不空的连接保持小窗口，避免很多慢连接各自缓冲 256 KiB。
+/// 对端慢、缓冲一直排不空的连接保持小窗口，避免很多慢连接各自缓冲 1 MiB。
 const INITIAL_RCV_WND: u32 = 65535;
-const RCV_WND_MAX: u32 = 512 * 1024;
+const RCV_WND_MAX: u32 = 1020 * 1024;
 
 fn send_cap(senders: u32) -> usize {
     (SEND_BUDGET / senders.max(1) as usize).clamp(SEND_MIN, SND_BUF)
@@ -49,6 +49,11 @@ struct ConnState {
     unsent_dirty: Cell<bool>,
     /// 最近一个 `on_poll` 周期（1 秒）内是否收到过应用侧数据；空闲后自动释放空的接收缓冲。
     recv_touched: Cell<bool>,
+    /// 是否已挂载 `tcp_poll` 回调：仅在有待释放的 `RecvBuffer` 或遇到 `ERR_MEM` 时挂载，
+    /// 静默长连接卸载 `on_poll` 后 lwIP 即可完全停掉 250ms TCP 定时器（0 唤醒省电）。
+    poll_armed: Cell<bool>,
+    /// 写路径是否因 `ERR_MEM` 等待 `on_poll` 重试唤醒。
+    mem_wait: Cell<bool>,
     /// 当前放行的接收窗口总量（窗口 + 已缓冲），从 `INITIAL_RCV_WND` 起按需增长。
     rcv_window: Cell<u32>,
     pcb: Cell<*mut tcp_pcb>,
@@ -250,10 +255,24 @@ impl ConnState {
         }
     }
 
+    fn arm_poll(&self, pcb: *mut tcp_pcb) {
+        if !pcb.is_null() && !self.poll_armed.replace(true) {
+            unsafe { lwip::tcp_poll(pcb, Some(on_poll), lwip::TCP_POLL_INTERVAL) };
+        }
+    }
+
+    fn disarm_poll(&self, pcb: *mut tcp_pcb) {
+        if !pcb.is_null() && self.poll_armed.replace(false) {
+            unsafe { lwip::tcp_poll(pcb, None, 0) };
+        }
+    }
+
     /// 解除 lwIP 回调并释放 lwIP 持有的引用，返回 pcb（可能为空）。
     fn detach(&self) -> *mut tcp_pcb {
         self.set_sending(false);
         self.unsent_dirty.set(false);
+        self.poll_armed.set(false);
+        self.mem_wait.set(false);
         let pcb = self.pcb.replace(std::ptr::null_mut());
         if !pcb.is_null() {
             unsafe {
@@ -392,11 +411,19 @@ impl ConnState {
             written += chunk;
         }
         if written == 0 {
-            // 内存或队列已满：等 sent / poll 回调唤醒
+            // 内存或队列已满：按需挂载 on_poll 等待 sent / poll 回调唤醒
+            self.mem_wait.set(true);
+            self.arm_poll(pcb);
             *self.write_waker.borrow_mut() = Some(cx.waker().clone());
             self.unsent_dirty.set(false);
             unsafe { lwip::oryn_tcp_flush(pcb) };
             return Poll::Pending;
+        }
+        if hit_mem {
+            self.mem_wait.set(true);
+            self.arm_poll(pcb);
+        } else {
+            self.mem_wait.set(false);
         }
         self.set_sending(true);
         if !defer_flush || hit_mem || written == allowed {
@@ -464,6 +491,8 @@ impl LwipTcpStream {
             sending: Cell::new(false),
             unsent_dirty: Cell::new(false),
             recv_touched: Cell::new(false),
+            poll_armed: Cell::new(false),
+            mem_wait: Cell::new(false),
             rcv_window: Cell::new(INITIAL_RCV_WND),
             pcb: Cell::new(pcb),
             recv: RefCell::new(RecvBuffer::new()),
@@ -480,7 +509,6 @@ impl LwipTcpStream {
         lwip::tcp_recv(pcb, Some(on_recv));
         lwip::tcp_sent(pcb, Some(on_sent));
         lwip::tcp_err(pcb, Some(on_err));
-        lwip::tcp_poll(pcb, Some(on_poll), lwip::TCP_POLL_INTERVAL);
         lwip::oryn_tcp_nagle_disable(pcb);
         lwip::oryn_tcp_init_rcv_wnd(pcb, INITIAL_RCV_WND);
         LwipTcpStream {
@@ -679,6 +707,8 @@ unsafe extern "C" fn on_recv(
     if copied != len {
         st.error.set(Some(ERR_MEM));
     }
+    // 分配了接收缓冲后按需挂接 on_poll，以便连接转为空闲 1 秒后释放堆容量并自行撤除回调
+    st.arm_poll(pcb);
     st.wake_read();
     ERR_OK
 }
@@ -693,15 +723,27 @@ unsafe extern "C" fn on_sent(arg: *mut c_void, pcb: *mut tcp_pcb, _len: u16) -> 
     ERR_OK
 }
 
-unsafe extern "C" fn on_poll(arg: *mut c_void, _pcb: *mut tcp_pcb) -> err_t {
+unsafe extern "C" fn on_poll(arg: *mut c_void, pcb: *mut tcp_pcb) -> err_t {
     if let Some(st) = state(arg) {
         // 连续 1 秒无入站数据且缓冲已排空时释放堆容量，避免长连接空闲后滞留数百 KiB 内存。
+        let mut can_disarm = !st.mem_wait.get();
         if !st.recv_touched.replace(false) {
             if let Ok(mut recv) = st.recv.try_borrow_mut() {
-                if recv.available() == 0 && recv.data.capacity() > 0 {
-                    recv.data = Vec::new();
+                if recv.available() == 0 {
+                    if recv.data.capacity() > 0 {
+                        recv.data = Vec::new();
+                    }
+                } else {
+                    can_disarm = false;
                 }
+            } else {
+                can_disarm = false;
             }
+        } else {
+            can_disarm = false;
+        }
+        if can_disarm {
+            st.disarm_poll(pcb);
         }
         st.wake_write();
     }

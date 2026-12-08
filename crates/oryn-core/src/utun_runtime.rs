@@ -53,7 +53,7 @@ impl UtunRuntime {
         let owned = borrowed.try_clone()?;
         {
             use std::os::fd::AsRawFd;
-            crate::perf::UTUN_FD.store(owned.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
+            crate::perf::SHARED.utun_fd.store(owned.as_raw_fd(), std::sync::atomic::Ordering::Relaxed);
         }
         Ok(Self {
             fd: AsyncFd::new(owned)?,
@@ -94,7 +94,7 @@ impl UtunRuntime {
         let (write_burst, read_burst) = self.measurement_bursts;
         std::future::poll_fn(|cx| {
             use std::task::Poll;
-            crate::perf::add(&crate::perf::UTUN_POLLS, 1);
+            crate::perf::add(&crate::perf::LOOP.utun_polls, 1);
             let mut wrote = 0usize;
             let mut write_attempts = 0usize;
             while write_attempts < write_burst {
@@ -108,7 +108,8 @@ impl UtunRuntime {
                     Poll::Pending => break,
                 };
                 write_attempts += 1;
-                let t = std::time::Instant::now();
+                let debug_timing = crate::perf::debug_enabled();
+                let t = debug_timing.then(std::time::Instant::now);
                 let io_result = guard.try_io(|fd| {
                     #[cfg(test)]
                     if let Some(errno) = self.write_errors.pop_front() {
@@ -116,11 +117,13 @@ impl UtunRuntime {
                     }
                     fd.get_ref().send_packet(*version, packet)
                 });
-                crate::perf::add(&crate::perf::TX_NS, crate::perf::since(t));
+                if let Some(t) = t {
+                    crate::perf::add(&crate::perf::WRITER.tx_ns, crate::perf::since(t));
+                }
                 match io_result {
                     Ok(Ok(())) => {
-                        crate::perf::add(&crate::perf::TX_PKTS, 1);
-                        crate::perf::add(&crate::perf::TX_BYTES, packet.len() as u64);
+                        crate::perf::add(&crate::perf::WRITER.tx_pkts, 1);
+                        crate::perf::add(&crate::perf::WRITER.tx_bytes, packet.len() as u64);
                         let packet = self.pending.pop_front().unwrap().1;
                         self.pending_bytes -= packet.len();
                         stack.recycle_output_packet(packet);
@@ -142,7 +145,7 @@ impl UtunRuntime {
                     }
                     Ok(Err(e)) => return Poll::Ready(Err(e)),
                     // WouldBlock：就绪已清除，回到循环顶部重新轮询以登记唤醒
-                    Err(_) => crate::perf::add(&crate::perf::TX_WOULDBLOCK, 1),
+                    Err(_) => crate::perf::add(&crate::perf::WRITER.tx_wouldblock, 1),
                 }
             }
             if write_attempts == write_burst {
@@ -173,7 +176,8 @@ impl UtunRuntime {
                 }
                 let packet = &mut rx[*received];
                 read_attempts += 1;
-                let t = std::time::Instant::now();
+                let debug_timing = crate::perf::debug_enabled();
+                let t = debug_timing.then(std::time::Instant::now);
                 let io_result = guard.try_io(|fd| {
                     #[cfg(test)]
                     if let Some(errno) = read_errors.pop_front() {
@@ -181,11 +185,13 @@ impl UtunRuntime {
                     }
                     fd.get_mut().recv_packet(packet)
                 });
-                crate::perf::add(&crate::perf::RX_NS, crate::perf::since(t));
+                if let Some(t) = t {
+                    crate::perf::add(&crate::perf::READER.rx_ns, crate::perf::since(t));
+                }
                 match io_result {
                     Ok(Ok(_)) => {
-                        crate::perf::add(&crate::perf::RX_PKTS, 1);
-                        crate::perf::add(&crate::perf::RX_BYTES, rx[*received].len() as u64);
+                        crate::perf::add(&crate::perf::READER.rx_pkts, 1);
+                        crate::perf::add(&crate::perf::READER.rx_bytes, rx[*received].len() as u64);
                         *received += 1
                     }
                     Ok(Err(e))
@@ -248,6 +254,6 @@ impl UtunRuntime {
 
 impl Drop for UtunRuntime {
     fn drop(&mut self) {
-        crate::perf::UTUN_FD.store(-1, std::sync::atomic::Ordering::Relaxed);
+        crate::perf::SHARED.utun_fd.store(-1, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -175,7 +175,8 @@ impl<R: AsyncRead + Unpin> AsyncBufRead for DynamicBufReader<R> {
     }
 }
 
-/// 通用双向转发（用于本地 HTTP / SOCKS 入站代理等普通 `AsyncRead + AsyncWrite` 流）。
+/// 通用双向转发（用于普通 `AsyncRead + AsyncWrite` 流）。
+#[allow(dead_code)]
 pub async fn relay<L, R>(local: L, remote: R, conn: &ConnGuard, stats: &Stats) -> RelayEnd
 where
     L: AsyncRead + AsyncWrite + Unpin,
@@ -184,6 +185,20 @@ where
     let (lr, lw) = tokio::io::split(local);
     let (rr, rw) = tokio::io::split(remote);
     relay_buf_halves(DynamicBufReader::new(lr), lw, DynamicBufReader::new(rr), rw, conn, stats).await
+}
+
+/// 本地 HTTP / SOCKS5 入站专用高速转发（`TcpStream` ↔ `Offload`）：
+/// - 本地 `TcpStream::split()` 与 `Offload::split()` 均零 `BiLock` 锁竞争；
+/// - 大流量走 Darwin 16 KiB `lo0` MTU 与自适应 64 KiB 缓冲 + 工作线程卸载，支持 20+ Gbps 双向。
+pub async fn relay_tcp(
+    local: &mut tokio::net::TcpStream,
+    remote: Offload,
+    conn: &ConnGuard,
+    stats: &Stats,
+) -> RelayEnd {
+    let (lr, lw) = local.split();
+    let (rr, rw) = remote.split();
+    relay_buf_halves(DynamicBufReader::new(lr), lw, rr, rw, conn, stats).await
 }
 
 /// 隧道生产路径专用转发（`LwipTcpStream` ↔ `Offload`）：
@@ -203,6 +218,7 @@ pub async fn relay_tunnel(
 }
 
 /// 隧道端为 `LwipTcpStream`、对端为任意 `AsyncRead + AsyncWrite`（如合成测速端点）的转发。
+#[cfg(any(test, feature = "perf-debug"))]
 pub async fn relay_lwip<R>(
     local: LwipTcpStream,
     remote: R,

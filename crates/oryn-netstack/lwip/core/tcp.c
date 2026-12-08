@@ -495,7 +495,13 @@ tcp_close(struct tcp_pcb *pcb)
     tcp_set_flags(pcb, TF_RXCLOSED);
   }
   /* ... and close */
-  return tcp_close_shutdown(pcb, 1);
+  {
+    err_t err = tcp_close_shutdown(pcb, 1);
+#ifdef ORYN_ONDEMAND_TIMERS
+    tcp_timer_needed();
+#endif /* ORYN_ONDEMAND_TIMERS */
+    return err;
+  }
 }
 
 /**
@@ -540,8 +546,13 @@ tcp_shutdown(struct tcp_pcb *pcb, int shut_rx, int shut_tx)
     switch (pcb->state) {
       case SYN_RCVD:
       case ESTABLISHED:
-      case CLOSE_WAIT:
-        return tcp_close_shutdown(pcb, (u8_t)shut_rx);
+      case CLOSE_WAIT: {
+        err_t err = tcp_close_shutdown(pcb, (u8_t)shut_rx);
+#ifdef ORYN_ONDEMAND_TIMERS
+        tcp_timer_needed();
+#endif /* ORYN_ONDEMAND_TIMERS */
+        return err;
+      }
       default:
         /* Not (yet?) connected, cannot shutdown the TX side as that would bring us
           into CLOSED state, where the PCB is deallocated. */
@@ -991,16 +1002,43 @@ tcp_recved(struct tcp_pcb *pcb, u16_t len)
     pcb->rcv_wnd = rcv_wnd;
   }
 
+#ifdef ORYN_WND_UPDATE_ADAPTIVE
+  u32_t old_ann_wnd = pcb->rcv_ann_wnd;
+#endif
   wnd_inflation = tcp_update_rcv_ann_wnd(pcb);
 
   /* If the change in the right edge of window is significant (default
    * watermark is TCP_WND/4), then send an explicit update now.
    * Otherwise wait for a packet to be sent in the normal course of
    * events (or more window to be available later) */
+#ifdef ORYN_WND_UPDATE_ADAPTIVE
+  /* 按对端实际可见窗口自适应阈值：
+   * - 未启用窗口缩放或初始 64 KiB 窗口时，阈值取 min(TCP_WND_UPDATE_THRESHOLD, max_visible/2)，防止小窗口/无缩放对端卡死；
+   * - 消费前已通告窗口低于 4*MSS 时有增量即立即通告，杜绝零窗死锁；
+   * - 大流开启缩放且窗口扩张至 ~1 MiB 后，阈值升至 256 KiB，合并到正常拉伸 ACK 消除双 ACK 风暴。 */
+  {
+    u32_t max_visible_wnd =
+#if LWIP_WND_SCALE
+        (pcb->flags & TF_WND_SCALE) ? (u32_t)pcb->rcv_wnd : LWIP_MIN((u32_t)pcb->rcv_wnd, 65535U);
+#else
+        LWIP_MIN((u32_t)pcb->rcv_wnd, 65535U);
+#endif
+    u32_t half_visible = max_visible_wnd >> 1;
+    u32_t floor_thresh = (u32_t)pcb->mss * 4U;
+    u32_t adaptive_thresh = LWIP_MIN((u32_t)TCP_WND_UPDATE_THRESHOLD,
+                                     LWIP_MAX(half_visible, floor_thresh));
+    if (wnd_inflation >= adaptive_thresh ||
+        (wnd_inflation > 0 && old_ann_wnd < floor_thresh)) {
+      tcp_ack_now(pcb);
+      tcp_output(pcb);
+    }
+  }
+#else
   if (wnd_inflation >= TCP_WND_UPDATE_THRESHOLD) {
     tcp_ack_now(pcb);
     tcp_output(pcb);
   }
+#endif /* ORYN_WND_UPDATE_ADAPTIVE */
 
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_recved: received %"U16_F" bytes, wnd %"TCPWNDSIZE_F" (%"TCPWNDSIZE_F").\n",
                           len, pcb->rcv_wnd, (u16_t)(TCP_WND_MAX(pcb) - pcb->rcv_wnd)));
@@ -1388,6 +1426,9 @@ tcp_slowtmr_start:
       void *err_arg;
       enum tcp_state last_state;
       tcp_pcb_purge(pcb);
+#ifdef ORYN_TCP_PCB_HASH
+      oryn_tcp_hash_remove(pcb);
+#endif /* ORYN_TCP_PCB_HASH */
       /* Remove PCB from tcp_active_pcbs list. */
       if (prev != NULL) {
         LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs", pcb != tcp_active_pcbs);
@@ -2143,6 +2184,11 @@ tcp_poll(struct tcp_pcb *pcb, tcp_poll_fn poll, u8_t interval)
   LWIP_UNUSED_ARG(poll);
 #endif /* LWIP_CALLBACK_API */
   pcb->pollinterval = interval;
+#ifdef ORYN_ONDEMAND_TIMERS
+  if (poll != NULL) {
+    tcp_timer_needed();
+  }
+#endif /* ORYN_ONDEMAND_TIMERS */
 }
 
 /**
@@ -2189,6 +2235,9 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
     tcp_segs_free(pcb->unsent);
     tcp_segs_free(pcb->unacked);
     pcb->unacked = pcb->unsent = NULL;
+#ifdef ORYN_UNSENT_TAIL
+    pcb->unsent_tail = NULL;
+#endif /* ORYN_UNSENT_TAIL */
 #ifdef ORYN_UNACKED_TAIL
     pcb->unacked_tail = NULL;
 #endif /* ORYN_UNACKED_TAIL */
@@ -2210,6 +2259,11 @@ tcp_pcb_remove(struct tcp_pcb **pcblist, struct tcp_pcb *pcb)
   LWIP_ASSERT("tcp_pcb_remove: invalid pcb", pcb != NULL);
   LWIP_ASSERT("tcp_pcb_remove: invalid pcblist", pcblist != NULL);
 
+#ifdef ORYN_TCP_PCB_HASH
+  if (pcblist == &tcp_active_pcbs) {
+    oryn_tcp_hash_remove(pcb);
+  }
+#endif /* ORYN_TCP_PCB_HASH */
   TCP_RMV(pcblist, pcb);
 
   tcp_pcb_purge(pcb);

@@ -60,6 +60,12 @@ inspection = [
 ]
 # 由 oryn-ffi 开启：全局分配器为 mimalloc，事件循环定期把空闲页还给系统（alloc.rs）
 mimalloc = ["dep:libmimalloc-sys", "dep:mimalloc"]
+# 性能诊断特性：启用 Mach PC 采样器、心跳线程、合成测速端点与上行自测（Release 默认关闭，零 256 KiB .bss 与私有 API）
+perf-debug = []
+
+[[example]]
+name = "tunnel_perf_bench"
+required-features = ["perf-debug"]
 
 [dev-dependencies]
 x25519-dalek.workspace = true

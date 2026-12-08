@@ -81,9 +81,9 @@ const struct lwip_cyclic_timer lwip_cyclic_timers[] = {
   {TCP_TMR_INTERVAL, HANDLER(tcp_tmr)},
 #endif /* LWIP_TCP */
 #if LWIP_IPV4
-#if IP_REASSEMBLY
+#if IP_REASSEMBLY && !defined(ORYN_ONDEMAND_TIMERS)
   {IP_TMR_INTERVAL, HANDLER(ip_reass_tmr)},
-#endif /* IP_REASSEMBLY */
+#endif /* IP_REASSEMBLY && !ORYN_ONDEMAND_TIMERS */
 #if LWIP_ARP
   {ARP_TMR_INTERVAL, HANDLER(etharp_tmr)},
 #endif /* LWIP_ARP */
@@ -102,10 +102,12 @@ const struct lwip_cyclic_timer lwip_cyclic_timers[] = {
   {DNS_TMR_INTERVAL, HANDLER(dns_tmr)},
 #endif /* LWIP_DNS */
 #if LWIP_IPV6
+#ifndef ORYN_DISABLE_ND6_TIMER
   {ND6_TMR_INTERVAL, HANDLER(nd6_tmr)},
-#if LWIP_IPV6_REASS
+#endif /* ORYN_DISABLE_ND6_TIMER */
+#if LWIP_IPV6_REASS && !defined(ORYN_ONDEMAND_TIMERS)
   {IP6_REASS_TMR_INTERVAL, HANDLER(ip6_reass_tmr)},
-#endif /* LWIP_IPV6_REASS */
+#endif /* LWIP_IPV6_REASS && !ORYN_ONDEMAND_TIMERS */
 #if LWIP_IPV6_MLD
   {MLD6_TMR_INTERVAL, HANDLER(mld6_tmr)},
 #endif /* LWIP_IPV6_MLD */
@@ -148,7 +150,11 @@ tcpip_tcp_timer(void *arg)
   /* call TCP timer handler */
   tcp_tmr();
   /* timer still needed? */
+#ifdef ORYN_ONDEMAND_TIMERS
+  if (oryn_tcp_any_pcb_needs_timer()) {
+#else
   if (tcp_active_pcbs || tcp_tw_pcbs) {
+#endif /* ORYN_ONDEMAND_TIMERS */
     /* restart timer */
     sys_timeout(TCP_TMR_INTERVAL, tcpip_tcp_timer, NULL);
   } else {
@@ -168,12 +174,91 @@ tcp_timer_needed(void)
   LWIP_ASSERT_CORE_LOCKED();
 
   /* timer is off but needed again? */
+#ifdef ORYN_ONDEMAND_TIMERS
+  if (!tcpip_tcp_timer_active && oryn_tcp_any_pcb_needs_timer()) {
+#else
   if (!tcpip_tcp_timer_active && (tcp_active_pcbs || tcp_tw_pcbs)) {
+#endif /* ORYN_ONDEMAND_TIMERS */
     /* enable and start timer */
     tcpip_tcp_timer_active = 1;
     sys_timeout(TCP_TMR_INTERVAL, tcpip_tcp_timer, NULL);
   }
 }
+
+#ifdef ORYN_ONDEMAND_TIMERS
+#if LWIP_IPV4 && IP_REASSEMBLY
+static int oryn_ip4_reass_timer_active;
+
+static void
+oryn_ip4_reass_timer_cb(void *arg)
+{
+  LWIP_UNUSED_ARG(arg);
+  ip_reass_tmr();
+  if (oryn_ip4_reass_has_pending()) {
+    sys_timeout(IP_TMR_INTERVAL, oryn_ip4_reass_timer_cb, NULL);
+  } else {
+    oryn_ip4_reass_timer_active = 0;
+  }
+}
+
+void
+oryn_ip4_reass_timer_needed(void)
+{
+  if (!oryn_ip4_reass_timer_active && oryn_ip4_reass_has_pending()) {
+    oryn_ip4_reass_timer_active = 1;
+    sys_timeout(IP_TMR_INTERVAL, oryn_ip4_reass_timer_cb, NULL);
+  }
+}
+#endif /* LWIP_IPV4 && IP_REASSEMBLY */
+
+#if LWIP_IPV6 && LWIP_IPV6_REASS
+static int oryn_ip6_reass_timer_active;
+
+static void
+oryn_ip6_reass_timer_cb(void *arg)
+{
+  LWIP_UNUSED_ARG(arg);
+  ip6_reass_tmr();
+  if (oryn_ip6_reass_has_pending()) {
+    sys_timeout(IP6_REASS_TMR_INTERVAL, oryn_ip6_reass_timer_cb, NULL);
+  } else {
+    oryn_ip6_reass_timer_active = 0;
+  }
+}
+
+void
+oryn_ip6_reass_timer_needed(void)
+{
+  if (!oryn_ip6_reass_timer_active && oryn_ip6_reass_has_pending()) {
+    oryn_ip6_reass_timer_active = 1;
+    sys_timeout(IP6_REASS_TMR_INTERVAL, oryn_ip6_reass_timer_cb, NULL);
+  }
+}
+#endif /* LWIP_IPV6 && LWIP_IPV6_REASS */
+
+void
+oryn_timers_reset(void)
+{
+#if LWIP_TCP
+  if (tcpip_tcp_timer_active) {
+    sys_untimeout(tcpip_tcp_timer, NULL);
+    tcpip_tcp_timer_active = 0;
+  }
+#endif
+#if LWIP_IPV4 && IP_REASSEMBLY
+  if (oryn_ip4_reass_timer_active) {
+    sys_untimeout(oryn_ip4_reass_timer_cb, NULL);
+    oryn_ip4_reass_timer_active = 0;
+  }
+#endif
+#if LWIP_IPV6 && LWIP_IPV6_REASS
+  if (oryn_ip6_reass_timer_active) {
+    sys_untimeout(oryn_ip6_reass_timer_cb, NULL);
+    oryn_ip6_reass_timer_active = 0;
+  }
+#endif
+}
+#endif /* ORYN_ONDEMAND_TIMERS */
 #endif /* LWIP_TCP */
 
 static void

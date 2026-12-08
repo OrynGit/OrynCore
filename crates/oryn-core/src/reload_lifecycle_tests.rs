@@ -13,6 +13,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static PREPARE_STARTED: AtomicUsize = AtomicUsize::new(0);
 static PREPARE_DROPPED: AtomicUsize = AtomicUsize::new(0);
 static STATE_DROPPED: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(not(feature = "inspection"), allow(dead_code))]
 pub(crate) fn local_resource(source: &str) -> bool {
     ACTIVE.load(SeqCst) && source.starts_with("http://127.0.0.1:")
 }
@@ -23,7 +24,9 @@ fn bit(mode: Mode) -> usize {
         Mode::Direct => 4,
     }
 }
+#[cfg_attr(not(feature = "inspection"), allow(dead_code))]
 pub(crate) struct PrepareProbe(usize);
+#[cfg_attr(not(feature = "inspection"), allow(dead_code))]
 impl PrepareProbe {
     pub(crate) fn new(config: &RuntimeConfig) -> Self {
         let id = if ACTIVE.load(SeqCst) {

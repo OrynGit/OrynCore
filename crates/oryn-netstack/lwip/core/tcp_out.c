@@ -481,8 +481,13 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
     u16_t unsent_optlen;
 
     /* @todo: this could be sped up by keeping last_unsent in the pcb */
+#ifdef ORYN_UNSENT_TAIL
+    last_unsent = pcb->unsent_tail;
+    LWIP_ASSERT("tcp_write: unsent_tail mismatch", last_unsent != NULL && last_unsent->next == NULL);
+#else
     for (last_unsent = pcb->unsent; last_unsent->next != NULL;
          last_unsent = last_unsent->next);
+#endif /* ORYN_UNSENT_TAIL */
 
     /* Usable space at the end of the last unsent segment */
     unsent_optlen = LWIP_TCP_OPT_LENGTH_SEGMENT(last_unsent->flags, pcb);
@@ -775,6 +780,14 @@ tcp_write(struct tcp_pcb *pcb, const void *arg, u16_t len, u8_t apiflags)
   } else {
     last_unsent->next = queue;
   }
+#ifdef ORYN_UNSENT_TAIL
+  if (queue != NULL) {
+    pcb->unsent_tail = prev_seg;
+  }
+#endif /* ORYN_UNSENT_TAIL */
+#ifdef ORYN_ONDEMAND_TIMERS
+  tcp_timer_needed();
+#endif /* ORYN_ONDEMAND_TIMERS */
 
   /*
    * Finally update the pcb state.
@@ -972,6 +985,11 @@ tcp_split_unsent_seg(struct tcp_pcb *pcb, u16_t split)
   /* Finally insert remainder into queue after split (which stays head) */
   seg->next = useg->next;
   useg->next = seg;
+#ifdef ORYN_UNSENT_TAIL
+  if (seg->next == NULL) {
+    pcb->unsent_tail = seg;
+  }
+#endif /* ORYN_UNSENT_TAIL */
 
 #if TCP_OVERSIZE
   /* If remainder is last segment on the unsent, ensure we clear the oversize amount
@@ -1009,8 +1027,13 @@ tcp_send_fin(struct tcp_pcb *pcb)
   /* first, try to add the fin to the last unsent segment */
   if (pcb->unsent != NULL) {
     struct tcp_seg *last_unsent;
+#ifdef ORYN_UNSENT_TAIL
+    last_unsent = pcb->unsent_tail;
+    LWIP_ASSERT("tcp_send_fin: unsent_tail mismatch", last_unsent != NULL && last_unsent->next == NULL);
+#else
     for (last_unsent = pcb->unsent; last_unsent->next != NULL;
          last_unsent = last_unsent->next);
+#endif /* ORYN_UNSENT_TAIL */
 
     if ((TCPH_FLAGS(last_unsent->tcphdr) & (TCP_SYN | TCP_FIN | TCP_RST)) == 0) {
       /* no SYN/FIN/RST flag in the header, we can add the FIN flag */
@@ -1103,11 +1126,22 @@ tcp_enqueue_flags(struct tcp_pcb *pcb, u8_t flags)
   /* Now append seg to pcb->unsent queue */
   if (pcb->unsent == NULL) {
     pcb->unsent = seg;
+#ifdef ORYN_UNSENT_TAIL
+    pcb->unsent_tail = seg;
+#endif /* ORYN_UNSENT_TAIL */
   } else {
+#ifdef ORYN_UNSENT_TAIL
+    pcb->unsent_tail->next = seg;
+    pcb->unsent_tail = seg;
+#else
     struct tcp_seg *useg;
     for (useg = pcb->unsent; useg->next != NULL; useg = useg->next);
     useg->next = seg;
+#endif /* ORYN_UNSENT_TAIL */
   }
+#ifdef ORYN_ONDEMAND_TIMERS
+  tcp_timer_needed();
+#endif /* ORYN_ONDEMAND_TIMERS */
 #if TCP_OVERSIZE
   /* The new unsent tail has no space */
   pcb->unsent_oversize = 0;
@@ -1378,6 +1412,11 @@ tcp_output(struct tcp_pcb *pcb)
     seg->oversize_left = 0;
 #endif /* TCP_OVERSIZE_DBGCHECK */
     pcb->unsent = seg->next;
+#ifdef ORYN_UNSENT_TAIL
+    if (pcb->unsent == NULL) {
+      pcb->unsent_tail = NULL;
+    }
+#endif /* ORYN_UNSENT_TAIL */
     if (pcb->state != SYN_SENT) {
       tcp_clear_flags(pcb, TF_ACK_DELAY | TF_ACK_NOW);
     }
@@ -1433,6 +1472,11 @@ tcp_output(struct tcp_pcb *pcb)
 
 output_done:
   tcp_clear_flags(pcb, TF_NAGLEMEMERR);
+#ifdef ORYN_ONDEMAND_TIMERS
+  if (pcb->unacked != NULL || pcb->unsent != NULL || pcb->persist_backoff > 0) {
+    tcp_timer_needed();
+  }
+#endif /* ORYN_ONDEMAND_TIMERS */
   return ERR_OK;
 }
 
@@ -1671,6 +1715,11 @@ tcp_rexmit_rto_prepare(struct tcp_pcb *pcb)
   }
   /* concatenate unsent queue after unacked queue */
   seg->next = pcb->unsent;
+#ifdef ORYN_UNSENT_TAIL
+  if (pcb->unsent == NULL) {
+    pcb->unsent_tail = seg;
+  }
+#endif /* ORYN_UNSENT_TAIL */
 #if TCP_OVERSIZE_DBGCHECK
   /* if last unsent changed, we need to update unsent_oversize */
   if (pcb->unsent == NULL) {
@@ -1777,6 +1826,11 @@ tcp_rexmit(struct tcp_pcb *pcb)
   }
   seg->next = *cur_seg;
   *cur_seg = seg;
+#ifdef ORYN_UNSENT_TAIL
+  if (seg->next == NULL) {
+    pcb->unsent_tail = seg;
+  }
+#endif /* ORYN_UNSENT_TAIL */
 #if TCP_OVERSIZE
   if (seg->next == NULL) {
     /* the retransmitted segment is last in unsent, so reset unsent_oversize */

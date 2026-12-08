@@ -176,7 +176,7 @@ async fn handle_http(
     let version = parts[2];
     if method.eq_ignore_ascii_case("CONNECT") {
         let target = parse_authority(&target_text, 443)?;
-        let (mut remote, conn) = match open_flow(ctx, peer, &target).await {
+        let (mut remote, conn, is_direct) = match open_flow(ctx, peer, &target).await {
             Ok(value) => value,
             Err(error) => {
                 let status = if error.kind() == io::ErrorKind::ConnectionRefused {
@@ -196,7 +196,8 @@ async fn handle_http(
             remote.flush().await?;
         }
         phase.complete();
-        relay::relay(stream, remote, &conn, &ctx.stats).await;
+        let offload = crate::offload::Offload::new_with_up(remote, !is_direct);
+        relay::relay_tcp(stream, offload, &conn, &ctx.stats).await;
         return Ok(());
     }
 
@@ -211,7 +212,7 @@ async fn handle_http(
     let default_port = if url.scheme() == "https" { 443 } else { 80 };
     let port = url.port().unwrap_or(default_port);
     let target = TargetAddr::from_host(host, port);
-    let (mut remote, conn) = match open_flow(ctx, peer, &target).await {
+    let (mut remote, conn, is_direct) = match open_flow(ctx, peer, &target).await {
         Ok(value) => value,
         Err(error) => {
             let status = if error.kind() == io::ErrorKind::ConnectionRefused {
@@ -259,7 +260,8 @@ async fn handle_http(
     remote.write_all(&rewritten).await?;
     remote.flush().await?;
     phase.complete();
-    relay::relay(stream, remote, &conn, &ctx.stats).await;
+    let offload = crate::offload::Offload::new_with_up(remote, !is_direct);
+    relay::relay_tcp(stream, offload, &conn, &ctx.stats).await;
     Ok(())
 }
 
@@ -290,7 +292,7 @@ async fn handle_socks(
         return Err(invalid_data("SOCKS5 supports CONNECT only"));
     }
     let target = read_socks_target(stream, request[3]).await?;
-    let (remote, conn) = match open_flow(ctx, peer, &target).await {
+    let (remote, conn, is_direct) = match open_flow(ctx, peer, &target).await {
         Ok(value) => value,
         Err(error) => {
             write_socks_reply(stream, 5).await?;
@@ -299,7 +301,8 @@ async fn handle_socks(
     };
     write_socks_reply(stream, 0).await?;
     phase.complete();
-    relay::relay(stream, remote, &conn, &ctx.stats).await;
+    let offload = crate::offload::Offload::new_with_up(remote, !is_direct);
+    relay::relay_tcp(stream, offload, &conn, &ctx.stats).await;
     Ok(())
 }
 
@@ -307,7 +310,7 @@ async fn open_flow(
     ctx: &Rc<EngineCtx>,
     source: SocketAddr,
     target: &TargetAddr,
-) -> io::Result<(BoxStream, crate::stats::ConnGuard)> {
+) -> io::Result<(BoxStream, crate::stats::ConnGuard, bool)> {
     ctx.stats
         .tcp_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -350,9 +353,12 @@ async fn open_flow(
             "rejected by policy",
         ));
     }
+    let is_direct = resolved.leaf.kind() == "direct";
+    let leaf = resolved.leaf.clone();
+    let dial_target = target.clone();
     let started = std::time::Instant::now();
     let connected = tokio::select! {
-        result = resolved.leaf.connect_tcp(target) => result,
+        result = crate::offload::connect_on_workers(async move { leaf.connect_tcp(&dial_target).await }) => result,
         _ = conn.cancelled() => Err(io::Error::other("closed by policy switch")),
     };
     let remote = match connected {
@@ -364,7 +370,7 @@ async fn open_flow(
     };
     conn.set_actual_outbound(resolved.leaf.actual_tag());
     conn.set_connect_ms(started.elapsed());
-    Ok((remote, conn))
+    Ok((remote, conn, is_direct))
 }
 
 async fn read_headers(stream: &mut TcpStream) -> io::Result<Vec<u8>> {

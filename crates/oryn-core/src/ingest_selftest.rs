@@ -50,15 +50,6 @@ fn drain() -> Vec<Vec<u8>> {
     CAPTURE.with(|slot| slot.borrow_mut().as_mut().map(|q| q.drain(..).collect()).unwrap_or_default())
 }
 
-fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: 传入有效的 timespec 指针。
-    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
-        return 0;
-    }
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-}
-
 struct CaptureGuard;
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
@@ -131,7 +122,7 @@ async fn upload(ctx: &Rc<EngineCtx>) -> Result<serde_json::Value, String> {
     }
 
     let payload = vec![0x5au8; PAYLOAD];
-    let (start, cpu_start) = (Instant::now(), thread_cpu_ns());
+    let (start, cpu_start) = (Instant::now(), crate::perf::thread_cpu_ns());
     // 序号是 32 位，6 秒几十 GB 会回绕：已确认字节数逐个 ACK 累加
     let mut acked: u64 = 0;
     let mut segments = 0u64;
@@ -162,7 +153,7 @@ async fn upload(ctx: &Rc<EngineCtx>) -> Result<serde_json::Value, String> {
         tokio::task::yield_now().await;
     }
     let elapsed = start.elapsed().as_secs_f64();
-    let cpu = (thread_cpu_ns().saturating_sub(cpu_start)) as f64 / 1e9;
+    let cpu = (crate::perf::thread_cpu_ns().saturating_sub(cpu_start)) as f64 / 1e9;
     for flow in &flows {
         stack.input_packet(&build_tcp(flow.src, dst, flow.seq, flow.ack, TCP_FLAG_RST | TCP_FLAG_ACK, 0, &[]).ok_or("build rst")?);
     }

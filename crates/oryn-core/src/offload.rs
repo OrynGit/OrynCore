@@ -32,8 +32,10 @@ use crate::relay::AdaptiveReadBuf;
 pub const PROMOTE_BYTES: u64 = 512 * 1024;
 /// 单块大小。
 const CHUNK: usize = 64 * 1024;
-/// 每方向最多排队的字节数。
-const QUEUE_CAP: usize = 128 * 1024;
+/// 每方向最多排队的字节数（4 × 64 KiB = 256 KiB，防止 25 µs 抖动打空高速下行管线）。
+const QUEUE_CAP: usize = 256 * 1024;
+/// 每条卸载连接内部复用的块数上限（与单向队列容量对齐，消除稳态传输下全局 `POOL` 锁争用）。
+const LOCAL_FREE_MAX: usize = 4;
 /// 全局块缓冲池最多保留的块数（≈ 2 MiB）。
 const POOL_MAX: usize = 32;
 const WORKER_THREADS: usize = 2;
@@ -45,12 +47,38 @@ fn workers() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
+            .max_blocking_threads(2)
+            .thread_keep_alive(std::time::Duration::from_secs(3))
             .thread_name("oryn-offload")
             .thread_stack_size(512 * 1024)
             .enable_all()
             .build()
             .expect("failed to create the offload runtime")
     })
+}
+
+/// 在 `oryn-offload` 运行时上执行出站建链，使底层出站套接字直接注册到工作线程 reactor：
+/// 大流升级卸载后，`kevent` 与加解密完全脱离 `oryn-core` 事件循环线程。
+/// 外层 future 被取消（如策略切换或建链超时）时立即 abort 工作线程任务。
+pub async fn connect_on_workers<F, T>(fut: F) -> io::Result<T>
+where
+    F: std::future::Future<Output = io::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    if !crate::perf::offload_enabled() {
+        return fut.await;
+    }
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut handle = AbortOnDrop(workers().spawn(fut));
+    match (&mut handle.0).await {
+        Ok(res) => res,
+        Err(e) => Err(io::Error::other(format!("offload connect task failed: {e}"))),
+    }
 }
 
 fn pool() -> &'static Mutex<Vec<Vec<u8>>> {
@@ -96,6 +124,8 @@ struct State {
     /// 出站 → 事件循环；第二项是队首块已读走的偏移。
     from_remote: VecDeque<(Vec<u8>, usize)>,
     from_remote_bytes: usize,
+    /// 本连接私有的空闲块回收栈：与读写队列共用同一把锁，稳态流式传输零全局 `POOL` 锁竞争。
+    free_chunks: Vec<Vec<u8>>,
     /// 事件循环侧关闭了写方向（`poll_shutdown`）。
     local_shutdown: bool,
     /// 事件循环侧整个丢弃了。
@@ -107,6 +137,29 @@ struct State {
     error: Option<(io::ErrorKind, String)>,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+}
+
+impl State {
+    #[inline]
+    fn return_chunk(&mut self, mut chunk: Vec<u8>) -> Option<Vec<u8>> {
+        if chunk.capacity() < CHUNK || chunk.capacity() > 2 * CHUNK {
+            return None;
+        }
+        chunk.clear();
+        if self.free_chunks.len() < LOCAL_FREE_MAX {
+            self.free_chunks.push(chunk);
+            None
+        } else {
+            Some(chunk)
+        }
+    }
+
+    #[inline]
+    fn borrow_chunk(&mut self) -> Option<Vec<u8>> {
+        let mut chunk = self.free_chunks.pop()?;
+        chunk.clear();
+        Some(chunk)
+    }
 }
 
 struct Shared {
@@ -151,9 +204,14 @@ pub struct PipeEnd {
 }
 
 impl PipeEnd {
-    /// 零拷贝取走队首整块数据，供 `OffloadReadHalf` 的 `AsyncBufRead` 直接交付给下游写入。
-    fn poll_take_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<ChunkSlice>>> {
+    /// 零拷贝取走队首整块数据，并在同一次加锁中归还上一块已消费的块供工作线程直接复用。
+    fn poll_take_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        recycle: Option<Vec<u8>>,
+    ) -> Poll<io::Result<Option<ChunkSlice>>> {
         let mut state = self.shared.state.lock().unwrap();
+        let overflow = recycle.and_then(|c| state.return_chunk(c));
         if let Some((chunk, offset)) = state.from_remote.pop_front() {
             let n = chunk.len() - offset;
             state.from_remote_bytes -= n;
@@ -164,18 +222,34 @@ impl PipeEnd {
                 false
             };
             drop(state);
+            if let Some(chunk) = overflow {
+                give_chunk(chunk);
+            }
             if wake_reader {
                 self.shared.reader.notify_one();
             }
             return Poll::Ready(Ok(Some((chunk, offset))));
         }
         if let Some((kind, message)) = &state.error {
-            return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
+            let err = io::Error::new(*kind, message.clone());
+            drop(state);
+            if let Some(chunk) = overflow {
+                give_chunk(chunk);
+            }
+            return Poll::Ready(Err(err));
         }
         if state.remote_eof {
+            drop(state);
+            if let Some(chunk) = overflow {
+                give_chunk(chunk);
+            }
             return Poll::Ready(Ok(None));
         }
         state.read_waker = Some(cx.waker().clone());
+        drop(state);
+        if let Some(chunk) = overflow {
+            give_chunk(chunk);
+        }
         Poll::Pending
     }
 
@@ -186,8 +260,11 @@ impl PipeEnd {
             buf.put_slice(&chunk[*offset..*offset + n]);
             *offset += n;
             let finished = *offset == chunk.len();
-            let done_chunk = if finished {
-                state.from_remote.pop_front().map(|(c, _)| c)
+            let overflow = if finished {
+                state
+                    .from_remote
+                    .pop_front()
+                    .and_then(|(c, _)| state.return_chunk(c))
             } else {
                 None
             };
@@ -199,7 +276,7 @@ impl PipeEnd {
                 false
             };
             drop(state);
-            if let Some(chunk) = done_chunk {
+            if let Some(chunk) = overflow {
                 give_chunk(chunk);
             }
             if wake_reader {
@@ -221,7 +298,7 @@ impl PipeEnd {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        {
+        let reused = {
             let mut state = self.shared.state.lock().unwrap();
             if let Some((kind, message)) = &state.error {
                 return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
@@ -233,9 +310,10 @@ impl PipeEnd {
                 state.write_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-        }
+            state.borrow_chunk()
+        };
         let n = data.len().min(CHUNK);
-        let mut chunk = take_chunk();
+        let mut chunk = reused.unwrap_or_else(take_chunk);
         chunk.extend_from_slice(&data[..n]);
         let wake_writer = {
             let mut state = self.shared.state.lock().unwrap();
@@ -271,11 +349,12 @@ impl Drop for PipeEnd {
         state.local_dropped = true;
         state.reader_waiting = false;
         state.writer_waiting = false;
-        // 丢弃没读走/没写完的数据，块还给池
+        // 丢弃没读走/没写完的数据，连同流私有回收块一并还给全局池
         let mut leftover: Vec<Vec<u8>> = state.from_remote.drain(..).map(|(c, _)| c).collect();
         state.from_remote_bytes = 0;
         leftover.extend(state.to_remote.drain(..));
         state.to_remote_bytes = 0;
+        leftover.append(&mut state.free_chunks);
         drop(state);
         for chunk in leftover {
             give_chunk(chunk);
@@ -291,12 +370,18 @@ async fn writer_task<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut remote: W) 
     let mut cancel = shared.cancel.subscribe();
     // 卸载前事件循环线程可能已经写进出站流内部缓冲但没 flush，先刷出去
     let mut need_flush = true;
+    let mut finished_chunk: Option<Vec<u8>> = None;
     loop {
         let notified = shared.writer.notified();
         tokio::pin!(notified);
-        let (chunk, closing, do_flush) = {
+        let (chunk, closing, do_flush, overflow) = {
             let mut state = shared.state.lock().unwrap();
+            let overflow = finished_chunk.take().and_then(|c| state.return_chunk(c));
             if state.local_dropped || state.error.is_some() {
+                drop(state);
+                if let Some(c) = overflow {
+                    give_chunk(c);
+                }
                 return;
             }
             match state.to_remote.pop_front() {
@@ -308,18 +393,21 @@ async fn writer_task<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut remote: W) 
                     if let Some(w) = wake {
                         w.wake();
                     }
-                    (Some(chunk), false, false)
+                    (Some(chunk), false, false, overflow)
                 }
-                None if state.local_shutdown => (None, true, false),
-                None if need_flush => (None, false, true),
+                None if state.local_shutdown => (None, true, false, overflow),
+                None if need_flush => (None, false, true, overflow),
                 None => {
                     // 持锁期间注册 waiter，避免与 poll_write_inner 丢失唤醒。
                     notified.as_mut().enable();
                     state.writer_waiting = true;
-                    (None, false, false)
+                    (None, false, false, overflow)
                 }
             }
         };
+        if let Some(c) = overflow {
+            give_chunk(c);
+        }
         if let Some(chunk) = chunk {
             let res = tokio::select! {
                 biased;
@@ -329,11 +417,12 @@ async fn writer_task<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut remote: W) 
                 }
                 res = remote.write_all(&chunk) => res,
             };
-            give_chunk(chunk);
             if let Err(e) = res {
+                give_chunk(chunk);
                 shared.fail(&e);
                 return;
             }
+            finished_chunk = Some(chunk);
             need_flush = true;
         } else if closing {
             if need_flush {
@@ -378,37 +467,37 @@ async fn writer_task<W: AsyncWrite + Unpin>(shared: Arc<Shared>, mut remote: W) 
 async fn reader_task<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut remote: R) {
     let mut cancel = shared.cancel.subscribe();
     loop {
-        // 等队列有空位
-        loop {
+        // 等队列有空位，并在同一次加锁中优先复用流私有回收块。
+        let reused = loop {
             let notified = shared.reader.notified();
             tokio::pin!(notified);
-            let (stop, has_room) = {
+            let (stop, has_room, chunk) = {
                 let mut state = shared.state.lock().unwrap();
                 if state.local_dropped || state.error.is_some() {
-                    (true, false)
+                    (true, false, None)
                 } else if state.from_remote_bytes < QUEUE_CAP {
                     state.reader_waiting = false;
-                    (false, true)
+                    (false, true, state.borrow_chunk())
                 } else {
                     // 持锁期间注册 waiter，避免与 poll_take_chunk / poll_read_inner 丢失唤醒。
                     notified.as_mut().enable();
                     state.reader_waiting = true;
-                    (false, false)
+                    (false, false, None)
                 }
             };
             if stop {
                 return;
             }
             if has_room {
-                break;
+                break chunk;
             }
             tokio::select! {
                 biased;
                 _ = cancel.wait_for(|&c| c) => return,
                 _ = notified => {}
             }
-        }
-        let mut chunk = take_chunk();
+        };
+        let mut chunk = reused.unwrap_or_else(take_chunk);
         let result = tokio::select! {
             biased;
             _ = cancel.wait_for(|&c| c) => {
@@ -478,8 +567,9 @@ struct OffloadInner {
     mode: Mode,
     /// 从出站流读出的累计字节（下行）。
     moved: u64,
-    /// 写进出站流的累计字节（上行）；只在 `oryn-offload-up` 实验标记存在时参与触发。
+    /// 写进出站流的累计字节（上行）；加密代理出站自动参与触发，DIRECT 仅在实验标记下参与。
     moved_up: u64,
+    allow_up: bool,
     threshold: u64,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
@@ -488,14 +578,14 @@ struct OffloadInner {
 impl OffloadInner {
     /// 刚完成一次读或写（处在干净的边界上）时检查是否该卸载。
     fn maybe_promote(&mut self) {
-        let up = crate::perf::offload_up_enabled() && self.moved_up >= self.threshold;
+        let up = (self.allow_up || crate::perf::offload_up_enabled()) && self.moved_up >= self.threshold;
         if (self.moved < self.threshold && !up) || !crate::perf::offload_enabled() {
             return;
         }
         let Mode::Direct(stream) = &mut self.mode else { return };
         let Some(stream) = stream.take() else { return };
         self.mode = Mode::Pipe(spawn_pipe(stream));
-        crate::perf::add(&crate::perf::OFFLOADED, 1);
+        crate::perf::add(&crate::perf::LOOP.offloaded, 1);
         // 另一个方向可能正挂在原来的流上等就绪；以后它们的事件不再唤醒事件循环线程的任务，这里主动唤醒让它们改为轮询管道。
         wake_all((self.read_waker.take(), self.write_waker.take()));
     }
@@ -581,6 +671,7 @@ pub struct Offload {
 pub struct OffloadReadHalf {
     inner: Rc<RefCell<OffloadInner>>,
     active_pipe: Option<(Vec<u8>, usize)>,
+    pending_recycle: Option<Vec<u8>>,
     direct: AdaptiveReadBuf,
 }
 
@@ -591,15 +682,31 @@ pub struct OffloadWriteHalf {
 
 impl Offload {
     pub fn new(remote: BoxStream) -> Self {
-        Self::with_threshold(remote, PROMOTE_BYTES)
+        Self::new_with_up(remote, false)
     }
 
+    pub fn new_with_up(remote: BoxStream, allow_up: bool) -> Self {
+        Self {
+            inner: OffloadInner {
+                mode: Mode::Direct(Some(remote)),
+                moved: 0,
+                moved_up: 0,
+                allow_up,
+                threshold: PROMOTE_BYTES,
+                read_waker: None,
+                write_waker: None,
+            },
+        }
+    }
+
+    #[cfg(test)]
     pub fn with_threshold(remote: BoxStream, threshold: u64) -> Self {
         Self {
             inner: OffloadInner {
                 mode: Mode::Direct(Some(remote)),
                 moved: 0,
                 moved_up: 0,
+                allow_up: false,
                 threshold,
                 read_waker: None,
                 write_waker: None,
@@ -614,6 +721,7 @@ impl Offload {
             OffloadReadHalf {
                 inner: inner.clone(),
                 active_pipe: None,
+                pending_recycle: None,
                 direct: AdaptiveReadBuf::new(),
             },
             OffloadWriteHalf { inner },
@@ -624,6 +732,9 @@ impl Offload {
 impl Drop for OffloadReadHalf {
     fn drop(&mut self) {
         if let Some((chunk, _)) = self.active_pipe.take() {
+            give_chunk(chunk);
+        }
+        if let Some(chunk) = self.pending_recycle.take() {
             give_chunk(chunk);
         }
     }
@@ -675,7 +786,9 @@ impl AsyncBufRead for OffloadReadHalf {
             return Poll::Ready(Ok(&chunk[*off..]));
         }
         if let Some((chunk, _)) = this.active_pipe.take() {
-            give_chunk(chunk);
+            if let Some(old) = this.pending_recycle.replace(chunk) {
+                give_chunk(old);
+            }
         }
         if this.direct.has_buffered() {
             return Poll::Ready(Ok(this.direct.buffered()));
@@ -691,7 +804,7 @@ impl AsyncBufRead for OffloadReadHalf {
             match &mut inner.mode {
                 Mode::Pipe(pipe) => {
                     this.direct.release();
-                    match pipe.poll_take_chunk(cx) {
+                    match pipe.poll_take_chunk(cx, this.pending_recycle.take()) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(None)) => Filled::Eof,
@@ -747,7 +860,9 @@ impl AsyncBufRead for OffloadReadHalf {
             *off = (*off + amt).min(chunk.len());
             if *off >= chunk.len() {
                 if let Some((chunk, _)) = this.active_pipe.take() {
-                    give_chunk(chunk);
+                    if let Some(old) = this.pending_recycle.replace(chunk) {
+                        give_chunk(old);
+                    }
                 }
             }
         } else {

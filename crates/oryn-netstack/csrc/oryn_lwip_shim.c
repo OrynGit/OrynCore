@@ -37,6 +37,10 @@
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/timeouts.h"
 
+/* 编译期硬断言：防止 lwIP opt.h/tcp_priv.h 静默覆写关键性能宏 */
+_Static_assert(TCP_CHECKSUM_ON_COPY == 1, "TCP_CHECKSUM_ON_COPY must be active");
+_Static_assert(PBUF_LINK_HLEN == 4, "PBUF_LINK_HLEN must be 4 for utun AF header");
+
 /* ============================================================================
  * 单线程 O(1) 分级 Slab 分配器（lwIP MEM_CUSTOM_ALLOCATOR）
  *
@@ -576,14 +580,53 @@ uint16_t oryn_lwip_chksum_copy(void *dst, const void *src, uint16_t len)
 
 /* 输出回调直接拿到 pbuf 链，由接收方一次性拷进自己的缓冲（少一次经静态中转区的整包拷贝）。 */
 typedef void (*oryn_output_fn)(void *ctx, const struct pbuf *p);
+/* 零拷贝输出回调：p 已 pbuf_ref(p)，data 指向 payload - 4（已写入 4 字节大端 AF 头），len = tot_len + 4。 */
+typedef void (*oryn_output_zc_fn)(void *ctx, struct pbuf *p, const uint8_t *data, uint16_t len);
 
 static struct netif g_netif;
 static int g_initialized = 0;
 static oryn_output_fn g_output = NULL;
+static oryn_output_zc_fn g_output_zc = NULL;
 static void *g_output_ctx = NULL;
+static int g_zc_tx_enabled = 0;
+static uint32_t g_af_v4_be = 0;
+static uint32_t g_af_v6_be = 0;
 
-static err_t oryn_netif_output_pbuf(struct pbuf *p)
+void oryn_lwip_set_zero_copy_tx(int enabled, oryn_output_zc_fn zc_cb, uint32_t af_v4_be, uint32_t af_v6_be)
 {
+  g_zc_tx_enabled = (enabled && zc_cb != NULL) ? 1 : 0;
+  g_output_zc = zc_cb;
+  g_af_v4_be = af_v4_be;
+  g_af_v6_be = af_v6_be;
+}
+
+static inline int oryn_pbuf_can_zc_tx(const struct pbuf *p)
+{
+  if (p == NULL || p->next != NULL || p->len != p->tot_len || p->len == 0) {
+    return 0;
+  }
+  /* 仅对 PBUF_RAM（非 custom）执行零拷贝：struct pbuf 与 payload 连续且前缀有 PBUF_LINK_HLEN=4 余量。 */
+  if ((p->type_internal & (PBUF_TYPE_FLAG_STRUCT_DATA_CONTIGUOUS | PBUF_TYPE_ALLOC_SRC_MASK)) !=
+      (PBUF_TYPE_FLAG_STRUCT_DATA_CONTIGUOUS | PBUF_TYPE_ALLOC_SRC_MASK_STD_HEAP)) {
+    return 0;
+  }
+  if ((p->flags & PBUF_FLAG_IS_CUSTOM) != 0) {
+    return 0;
+  }
+  uintptr_t base = (uintptr_t)p + LWIP_MEM_ALIGN_SIZE(sizeof(struct pbuf));
+  uintptr_t pay = (uintptr_t)p->payload;
+  return (pay >= base + 4) ? 1 : 0;
+}
+
+static err_t oryn_netif_output_pbuf(struct pbuf *p, uint32_t af_be)
+{
+  if (g_zc_tx_enabled && oryn_pbuf_can_zc_tx(p)) {
+    uint8_t *hdr = ((uint8_t *)p->payload) - 4;
+    memcpy(hdr, &af_be, 4);
+    pbuf_ref(p);
+    g_output_zc(g_output_ctx, p, hdr, (uint16_t)(p->tot_len + 4));
+    return ERR_OK;
+  }
   if (g_output == NULL) {
     return ERR_OK;
   }
@@ -595,15 +638,122 @@ static err_t oryn_netif_output4(struct netif *netif, struct pbuf *p, const ip4_a
 {
   LWIP_UNUSED_ARG(netif);
   LWIP_UNUSED_ARG(addr);
-  return oryn_netif_output_pbuf(p);
+  return oryn_netif_output_pbuf(p, g_af_v4_be);
 }
 
 static err_t oryn_netif_output6(struct netif *netif, struct pbuf *p, const ip6_addr_t *addr)
 {
   LWIP_UNUSED_ARG(netif);
   LWIP_UNUSED_ARG(addr);
-  return oryn_netif_output_pbuf(p);
+  return oryn_netif_output_pbuf(p, g_af_v6_be);
 }
+
+#ifdef ORYN_TCP_PCB_HASH
+#define ORYN_TCP_HASH_BUCKETS 128U
+#define ORYN_TCP_HASH_MASK    (ORYN_TCP_HASH_BUCKETS - 1U)
+
+static struct tcp_pcb *g_tcp_hash[ORYN_TCP_HASH_BUCKETS];
+
+static inline uint32_t oryn_tcp_hash_idx(u16_t remote_port, u16_t local_port,
+                                         const ip_addr_t *remote_ip, const ip_addr_t *local_ip)
+{
+  uint32_t h = ((uint32_t)remote_port << 16) ^ (uint32_t)local_port;
+#if LWIP_IPV6
+  if (IP_IS_V6_VAL(*remote_ip)) {
+    const ip6_addr_t *r6 = ip_2_ip6(remote_ip);
+    const ip6_addr_t *l6 = ip_2_ip6(local_ip);
+    h ^= r6->addr[0] ^ r6->addr[1] ^ r6->addr[2] ^ r6->addr[3];
+    h ^= l6->addr[0] ^ l6->addr[1] ^ l6->addr[2] ^ l6->addr[3];
+  } else
+#endif
+  {
+    h ^= ip_2_ip4(remote_ip)->addr;
+    h ^= ip_2_ip4(local_ip)->addr;
+  }
+  h ^= h >> 16;
+  h *= 0x85ebca6bU;
+  h ^= h >> 13;
+  return h & ORYN_TCP_HASH_MASK;
+}
+
+void oryn_tcp_hash_insert(struct tcp_pcb *pcb)
+{
+  if (pcb == NULL || pcb->oryn_in_hash) {
+    return;
+  }
+  uint32_t idx = oryn_tcp_hash_idx(pcb->remote_port, pcb->local_port, &pcb->remote_ip, &pcb->local_ip);
+  pcb->oryn_hash_next = g_tcp_hash[idx];
+  g_tcp_hash[idx] = pcb;
+  pcb->oryn_in_hash = 1;
+}
+
+void oryn_tcp_hash_remove(struct tcp_pcb *pcb)
+{
+  if (pcb == NULL || !pcb->oryn_in_hash) {
+    return;
+  }
+  uint32_t idx = oryn_tcp_hash_idx(pcb->remote_port, pcb->local_port, &pcb->remote_ip, &pcb->local_ip);
+  struct tcp_pcb **cur = &g_tcp_hash[idx];
+  while (*cur != NULL) {
+    if (*cur == pcb) {
+      *cur = pcb->oryn_hash_next;
+      pcb->oryn_hash_next = NULL;
+      pcb->oryn_in_hash = 0;
+      return;
+    }
+    cur = &(*cur)->oryn_hash_next;
+  }
+  pcb->oryn_hash_next = NULL;
+  pcb->oryn_in_hash = 0;
+}
+
+struct tcp_pcb *oryn_tcp_hash_lookup(u16_t remote_port, u16_t local_port,
+                                     const ip_addr_t *remote_ip, const ip_addr_t *local_ip,
+                                     u8_t netif_idx)
+{
+  uint32_t idx = oryn_tcp_hash_idx(remote_port, local_port, remote_ip, local_ip);
+  for (struct tcp_pcb *pcb = g_tcp_hash[idx]; pcb != NULL; pcb = pcb->oryn_hash_next) {
+    if ((pcb->netif_idx != NETIF_NO_INDEX) && (pcb->netif_idx != netif_idx)) {
+      continue;
+    }
+    if (pcb->remote_port == remote_port &&
+        pcb->local_port == local_port &&
+        ip_addr_eq(&pcb->remote_ip, remote_ip) &&
+        ip_addr_eq(&pcb->local_ip, local_ip)) {
+      return pcb;
+    }
+  }
+  return NULL;
+}
+#endif /* ORYN_TCP_PCB_HASH */
+
+#ifdef ORYN_ONDEMAND_TIMERS
+int oryn_tcp_any_pcb_needs_timer(void)
+{
+  if (tcp_tw_pcbs != NULL) {
+    return 1;
+  }
+  for (struct tcp_pcb *pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next) {
+    if (pcb->state != ESTABLISHED ||
+        pcb->unacked != NULL ||
+        pcb->unsent != NULL ||
+        pcb->refused_data != NULL ||
+        pcb->rtime >= 0 ||
+        pcb->persist_backoff > 0 ||
+        (pcb->flags & (TF_ACK_DELAY | TF_ACK_NOW | TF_FIN | TF_NAGLEMEMERR)) != 0
+#if TCP_QUEUE_OOSEQ
+        || pcb->ooseq != NULL
+#endif
+#if LWIP_CALLBACK_API
+        || pcb->poll != NULL
+#endif
+    ) {
+      return 1;
+    }
+  }
+  return 0;
+}
+#endif /* ORYN_ONDEMAND_TIMERS */
 
 static err_t oryn_netif_init(struct netif *netif)
 {
@@ -759,6 +909,11 @@ void oryn_lwip_flush_acks(void)
   }
 }
 
+int oryn_lwip_has_pending_acks(void)
+{
+  return oryn_ack_dirty ? 1 : 0;
+}
+
 void oryn_lwip_check_timeouts(void)
 {
   sys_check_timeouts();
@@ -819,11 +974,15 @@ void oryn_tcp_flush(struct tcp_pcb *pcb)
     return;
   }
   if (pcb->unsent != NULL) {
+#ifdef ORYN_UNSENT_TAIL
+    struct tcp_seg *seg = pcb->unsent_tail;
+#else
     struct tcp_seg *seg = pcb->unsent;
     while (seg->next != NULL) {
       seg = seg->next;
     }
-    if (seg->tcphdr != NULL) {
+#endif
+    if (seg != NULL && seg->tcphdr != NULL) {
       TCPH_SET_FLAG(seg->tcphdr, TCP_PSH);
     }
   }
@@ -893,6 +1052,8 @@ void oryn_lwip_pcb_counts(uint32_t *out)
 void oryn_lwip_reset(void)
 {
   g_output = NULL;
+  g_output_zc = NULL;
+  g_zc_tx_enabled = 0;
   g_output_ctx = NULL;
   while (tcp_active_pcbs != NULL) {
     tcp_abort(tcp_active_pcbs);
@@ -908,8 +1069,15 @@ void oryn_lwip_reset(void)
   while (tcp_bound_pcbs != NULL) {
     tcp_abort(tcp_bound_pcbs);
   }
+#ifdef ORYN_TCP_PCB_HASH
+  memset(g_tcp_hash, 0, sizeof(g_tcp_hash));
+#endif
 #ifdef ORYN_ACK_STRETCH
   oryn_ack_dirty = 0;
+#endif
+#ifdef ORYN_ONDEMAND_TIMERS
+  extern void oryn_timers_reset(void);
+  oryn_timers_reset();
 #endif
   oryn_lwip_mem_trim(0);
   g_mem_peak_used = g_mem_used;

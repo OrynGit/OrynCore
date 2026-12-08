@@ -396,9 +396,11 @@ fn run_thread(
     install_panic_log();
     crate::perf::load_markers(options.data_dir.as_deref());
     let rt = match tokio::runtime::Builder::new_current_thread()
-        // iOS 上 pthread 子线程默认仅 512 KiB 栈，为 spawn_blocking 脚本工作线程预留 1 MiB 虚拟栈
-        // （按页按需提交，空闲零额外物理内存），避免复杂 CryptoJS / Protobuf 脚本误触栈保护页。
+        // iOS 上 pthread 子线程默认仅 512 KiB 栈，为 spawn_blocking 预留 1 MiB 虚拟栈
+        // 并限制最大阻塞线程数为 4（防并发脚本/写盘爆出数十个 1 MiB 线程栈）。
         .thread_stack_size(1024 * 1024)
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(3))
         .enable_all()
         .build()
     {
@@ -456,6 +458,7 @@ fn run_thread(
         );
         let ctx = EngineCtx::new(stack, bootstrap, options, stats);
         ctx.local_ipv6.refresh(&ctx);
+        #[cfg(any(test, feature = "perf-debug"))]
         if crate::perf::ingest_selftest_enabled() {
             tokio::task::spawn_local(crate::ingest_selftest::run(ctx.clone()));
         }
@@ -524,8 +527,36 @@ async fn event_loop(
 ) {
     crate::perf::mark_loop_thread();
     let notify = ctx.stack.notifier();
-    let timer = tokio::time::sleep(Duration::from_millis(250));
+
+    // 仅在 UtunThreads 驱动且非 ingest_selftest 模式下开启零拷贝 TX（pbuf_ref 单 iovec）。
+    let zc_tx = utun.as_ref().is_some_and(|io| io.supports_zero_copy_tx())
+        && !crate::perf::ingest_selftest_enabled();
+    if zc_tx {
+        ctx.stack.enable_zero_copy_tx(
+            true,
+            crate::utun_threads::af_v4_be_u32(),
+            crate::utun_threads::af_v6_be_u32(),
+        );
+    }
+
+    // lwIP 按需定时器：无挂起定时器时 timer_armed = false，事件循环无限期深睡（0 Hz）。
+    let timer = tokio::time::sleep(Duration::from_secs(3600));
     tokio::pin!(timer);
+    let mut timer_armed = false;
+    let mut timer_deadline_long = false;
+    if let Some(d) = ctx.stack.next_timer_sleep() {
+        timer.as_mut().reset(tokio::time::Instant::now() + d);
+        timer_armed = true;
+        timer_deadline_long = d > Duration::from_millis(300);
+    }
+
+    // 空闲内存裁剪（单次触发）：突发流量结束后连续 20 秒无包则自动归还空闲 slab 与缓冲池，
+    // 回收完毕后解除定时器，静默待机期间保持 0 Hz。
+    const IDLE_TRIM_DELAY: Duration = Duration::from_secs(20);
+    let idle_trim = tokio::time::sleep(IDLE_TRIM_DELAY);
+    tokio::pin!(idle_trim);
+    let mut idle_trim_armed = false;
+    let mut traffic_since_arm = false;
 
     let utun_enabled = utun.is_some();
     loop {
@@ -533,19 +564,28 @@ async fn event_loop(
             break;
         }
         ctx.stack.set_in_loop(false);
+        let mut had_traffic = false;
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             msg = rx.recv() => {
                 ctx.stack.set_in_loop(true);
-                crate::perf::add(&crate::perf::LOOP_MSG, 1);
+                crate::perf::add(&crate::perf::LOOP.loop_msg, 1);
                 match msg {
                     Some(Msg::Packets(batch, bytes)) => {
+                        had_traffic = !batch.is_empty();
                         queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
                         for p in &batch {
                             ctx.stack.input_packet(p);
                         }
-                        ctx.stack.flush_acks();
+                        if ctx.stack.has_pending_dispatch() {
+                            dispatch(&ctx);
+                        }
+                        // 让本轮已就绪的本地转发任务先消费 RecvBuffer 并更新 rcv_wnd，再刷延迟 ACK。
+                        tokio::task::yield_now().await;
+                        if ctx.stack.has_pending_acks() {
+                            ctx.stack.flush_acks();
+                        }
                         if ctx.stack.has_pending_dispatch() {
                             dispatch(&ctx);
                         }
@@ -554,29 +594,54 @@ async fn event_loop(
                         let is_pressure = req["cmd"] == "pressure";
                         dispatch_command(&ctx, req, reply);
                         if is_pressure {
-                            trim_utun_for_pressure(utun.as_mut(), ctx.admission.pressure());
+                            trim_utun_for_pressure(utun.as_mut(), ctx.admission.pressure(), &ctx.stack);
                         }
                     }
                     None => break,
                 }
             }
-            _ = &mut timer => {
+            _ = &mut timer, if timer_armed => {
                 ctx.stack.set_in_loop(true);
-                crate::perf::add(&crate::perf::LOOP_TIMER, 1);
-                let next = ctx.stack.poll_timers();
-                timer.as_mut().reset(tokio::time::Instant::now() + next);
+                crate::perf::add(&crate::perf::LOOP.loop_timer, 1);
+                match ctx.stack.poll_timers_opt() {
+                    Some(next) => {
+                        timer.as_mut().reset(tokio::time::Instant::now() + next);
+                        timer_deadline_long = next > Duration::from_millis(300);
+                    }
+                    None => {
+                        timer_armed = false;
+                        timer_deadline_long = false;
+                    }
+                }
                 if ctx.stack.has_pending_dispatch() {
                     dispatch(&ctx);
+                }
+            }
+            _ = &mut idle_trim, if idle_trim_armed => {
+                ctx.stack.set_in_loop(true);
+                if traffic_since_arm {
+                    traffic_since_arm = false;
+                    idle_trim.as_mut().reset(tokio::time::Instant::now() + IDLE_TRIM_DELAY);
+                } else {
+                    ctx.stack.trim_memory(1, 32);
+                    crate::offload::trim_pool(2);
+                    if let Some(io) = utun.as_mut() {
+                        io.trim_pools(32, 16, &ctx.stack);
+                    }
+                    crate::alloc::trim();
+                    idle_trim_armed = false;
                 }
             }
             _ = notify.notified() => {
                 ctx.stack.set_in_loop(true);
                 ctx.stack.clear_wake_pending();
-                crate::perf::add(&crate::perf::LOOP_NOTIFY, 1);
+                crate::perf::add(&crate::perf::LOOP.loop_notify, 1);
                 if ctx.stack.has_pending_dispatch() {
-                    let t = std::time::Instant::now();
+                    let t = crate::perf::debug_enabled().then(std::time::Instant::now);
                     dispatch(&ctx);
-                    crate::perf::add(&crate::perf::DISPATCH_NS, crate::perf::since(t));
+                    if let Some(t) = t {
+                        crate::perf::add(&crate::perf::LOOP.dispatch_ns, crate::perf::since(t));
+                    }
                 }
             }
             result = async {
@@ -588,21 +653,31 @@ async fn event_loop(
                 ctx.stack.set_in_loop(true);
                 match result {
                     Some(Ok(n)) if n > 0 => {
-                        crate::perf::add(&crate::perf::LOOP_UTUN, 1);
-                        // 一批包全部交给 lwIP 后统一分发一次
-                        let t0 = std::time::Instant::now();
+                        had_traffic = true;
+                        crate::perf::add(&crate::perf::LOOP.loop_utun, 1);
+                        let timing = crate::perf::debug_enabled();
+                        let t0 = timing.then(std::time::Instant::now);
                         if let Some(io) = utun.as_ref() {
                             io.for_each_received(|packet| ctx.stack.input_packet(packet));
                         }
-                        ctx.stack.flush_acks();
-                        let t1 = std::time::Instant::now();
-                        crate::perf::add(
-                            &crate::perf::INPUT_NS,
-                            t1.duration_since(t0).as_nanos() as u64,
-                        );
+                        if let Some(t0) = t0 {
+                            crate::perf::add(&crate::perf::LOOP.input_ns, crate::perf::since(t0));
+                        }
+                        if ctx.stack.has_pending_dispatch() {
+                            let td = timing.then(std::time::Instant::now);
+                            dispatch(&ctx);
+                            if let Some(td) = td {
+                                crate::perf::add(&crate::perf::LOOP.dispatch_ns, crate::perf::since(td));
+                            }
+                        }
+                        // 先让出一次执行权使本地转发任务（CopyBuf）消费 RecvBuffer 并更新窗口 / 写出下行段，
+                        // 再刷挂起的延迟 ACK：把数据 ACK 与窗口更新二合一，同时合并下行回写，彻底消除双 ACK 风暴。
+                        tokio::task::yield_now().await;
+                        if ctx.stack.has_pending_acks() {
+                            ctx.stack.flush_acks();
+                        }
                         if ctx.stack.has_pending_dispatch() {
                             dispatch(&ctx);
-                            crate::perf::add(&crate::perf::DISPATCH_NS, crate::perf::since(t1));
                         }
                     }
                     Some(Ok(_)) => {}
@@ -614,41 +689,98 @@ async fn event_loop(
                 }
             }
         }
-        crate::perf::add(&crate::perf::LOOP_ITERS, 1);
-        let raw_out = ctx.stack.take_output();
-        let out = if crate::perf::ingest_selftest_enabled() {
-            crate::ingest_selftest::capture(raw_out)
-        } else {
-            raw_out
-        };
-        if !out.is_empty() {
-            if let Some(io) = utun.as_mut() {
-                let t = std::time::Instant::now();
-                let enqueued = io.enqueue(out, &ctx.stack);
-                crate::perf::add(&crate::perf::ENQUEUE_NS, crate::perf::since(t));
-                if let Err(e) = enqueued {
-                    log::error!("utun write failed: {e}");
-                    break;
+        crate::perf::add(&crate::perf::LOOP.loop_iters, 1);
+        if zc_tx {
+            let frames = ctx.stack.take_output_frames();
+            if !frames.is_empty() {
+                had_traffic = true;
+                if let Some(io) = utun.as_mut() {
+                    let t = crate::perf::debug_enabled().then(std::time::Instant::now);
+                    let enqueued = io.enqueue_frames(frames, &ctx.stack);
+                    if let Some(t) = t {
+                        crate::perf::add(&crate::perf::LOOP.enqueue_ns, crate::perf::since(t));
+                    }
+                    if let Err(e) = enqueued {
+                        log::error!("utun write failed: {e}");
+                        break;
+                    }
+                } else {
+                    ctx.stack.recycle_tx_batch(frames);
                 }
             } else {
-                sink(&out);
-                ctx.stack.recycle_output_batch(out);
+                ctx.stack.recycle_tx_batch(frames);
             }
         } else {
-            ctx.stack.recycle_output_batch(out);
+            let raw_out = ctx.stack.take_output();
+            #[cfg(any(test, feature = "perf-debug"))]
+            let out = if crate::perf::ingest_selftest_enabled() {
+                crate::ingest_selftest::capture(raw_out)
+            } else {
+                raw_out
+            };
+            #[cfg(not(any(test, feature = "perf-debug")))]
+            let out = raw_out;
+            if !out.is_empty() {
+                had_traffic = true;
+                if let Some(io) = utun.as_mut() {
+                    let t = crate::perf::debug_enabled().then(std::time::Instant::now);
+                    let enqueued = io.enqueue(out, &ctx.stack);
+                    if let Some(t) = t {
+                        crate::perf::add(&crate::perf::LOOP.enqueue_ns, crate::perf::since(t));
+                    }
+                    if let Err(e) = enqueued {
+                        log::error!("utun write failed: {e}");
+                        break;
+                    }
+                } else {
+                    sink(&out);
+                    ctx.stack.recycle_output_batch(out);
+                }
+            } else {
+                ctx.stack.recycle_output_batch(out);
+            }
+        }
+        if had_traffic {
+            if !idle_trim_armed {
+                idle_trim.as_mut().reset(tokio::time::Instant::now() + IDLE_TRIM_DELAY);
+                idle_trim_armed = true;
+                traffic_since_arm = false;
+            } else {
+                traffic_since_arm = true;
+            }
+        }
+        // 仅在定时器未挂起或当前只挂着长周期（>300ms）定时器时重新查询 lwIP 睡眠间隔，
+        // 稳态活跃期（250ms 定时器已挂起）零系统调用，空闲转活跃立即恢复唤醒。
+        if !timer_armed || timer_deadline_long {
+            if let Some(next) = ctx.stack.next_timer_sleep() {
+                let target = tokio::time::Instant::now() + next;
+                if !timer_armed || target < timer.as_ref().deadline() {
+                    timer.as_mut().reset(target);
+                    timer_armed = true;
+                    timer_deadline_long = next > Duration::from_millis(300);
+                }
+            }
         }
     }
+    if zc_tx {
+        ctx.stack.enable_zero_copy_tx(false, 0, 0);
+        let leftover = ctx.stack.take_output_frames();
+        ctx.stack.recycle_tx_batch(leftover);
+    }
+    // 显式先于 ctx（LwipStack）销毁 utun，确保读写线程已完全 join 且残留 pbuf 均安全释放。
+    drop(utun);
 }
 
 fn trim_utun_for_pressure(
     utun: Option<&mut crate::utun_threads::UtunIo>,
     level: crate::admission::PressureLevel,
+    stack: &LwipStack,
 ) {
     let Some(io) = utun else { return };
     match level {
         crate::admission::PressureLevel::Normal => {}
-        crate::admission::PressureLevel::Elevated => io.trim_pools(128, 64),
-        crate::admission::PressureLevel::Critical => io.trim_pools(32, 16),
+        crate::admission::PressureLevel::Elevated => io.trim_pools(128, 64, stack),
+        crate::admission::PressureLevel::Critical => io.trim_pools(32, 16, stack),
     }
 }
 
@@ -984,7 +1116,10 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             "warnings": state.config.warnings.len() + state.scripts.runtime_warning_count(),
             "config_generation": ctx.config_generation.get(),
             "resource_revision": ctx.resource_revision.get(),
-            "loop_perf": crate::perf::snapshot(),
+            "loop_perf": crate::perf::snapshot_with_detail(
+                req.get("detail").and_then(Value::as_bool).unwrap_or(false)
+                    || crate::perf::debug_enabled()
+            ),
             "heap_live": crate::alloc::heap_usage().map(|(live, _)| live),
             "heap_peak": crate::alloc::heap_usage().map(|(_, peak)| peak),
         }),

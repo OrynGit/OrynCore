@@ -124,6 +124,15 @@ static int ip_reass_free_complete_datagram(struct ip_reassdata *ipr, struct ip_r
  *
  * Should be called every 1000 msec (defined by IP_TMR_INTERVAL).
  */
+#ifdef ORYN_ONDEMAND_TIMERS
+int
+oryn_ip4_reass_has_pending(void)
+{
+  return reassdatagrams != NULL;
+}
+extern void oryn_ip4_reass_timer_needed(void);
+#endif /* ORYN_ONDEMAND_TIMERS */
+
 void
 ip_reass_tmr(void)
 {
@@ -303,6 +312,9 @@ ip_reass_enqueue_new_datagram(struct ip_hdr *fraghdr, int clen)
   /* enqueue the new structure to the front of the list */
   ipr->next = reassdatagrams;
   reassdatagrams = ipr;
+#ifdef ORYN_ONDEMAND_TIMERS
+  oryn_ip4_reass_timer_needed();
+#endif /* ORYN_ONDEMAND_TIMERS */
   /* copy the ip header for later tests and input */
   /* @todo: no ip options supported? */
   SMEMCPY(&(ipr->iphdr), fraghdr, IP_HLEN);

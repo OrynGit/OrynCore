@@ -61,6 +61,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         self_loopback(ctx, stream, phase, id, source, destination).await;
         return;
     }
+    #[cfg(any(test, feature = "perf-debug"))]
     if destination.ip() == std::net::IpAddr::V4(crate::virtual_interface::SYNTHETIC_V4) {
         synthetic_endpoint(ctx, stream, phase, id, source, destination).await;
         return;
@@ -152,14 +153,19 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             network: Network::Tcp,
         },
     );
-    let label = sniff::label(&flow, destination);
     let Some(resolved) = resolved else {
-        debug!("TCP #{id} {source} → {label} matched {rule} → rejected by group");
+        if log::log_enabled!(log::Level::Debug) {
+            let label = sniff::label(&flow, destination);
+            debug!("TCP #{id} {source} → {label} matched {rule} → rejected by group");
+        }
         stream.abort();
         return;
     };
-    let chain = resolved.chain.join(" → ");
-    debug!("TCP #{id} {source} → {label} matched {rule} → {chain}");
+    let label = || sniff::label(&flow, destination);
+    let chain = || resolved.chain.join(" → ");
+    if log::log_enabled!(log::Level::Debug) {
+        debug!("TCP #{id} {source} → {} matched {rule} → {}", label(), chain());
+    }
     let conn = Rc::new(ctx.conns.register(&flow, resolved.chain.clone(), rule));
     if first.first() == Some(&22) {
         conn.set_protocol("tls");
@@ -263,7 +269,9 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         if mitm {
             if let Some(h) = tls_host.as_deref() {
                 if ctx.mitm_bypassed(h, destination.port()) {
-                    debug!("TCP #{id} {label} MITM bypassed after an earlier handshake failure");
+                    if log::log_enabled!(log::Level::Debug) {
+                        debug!("TCP #{id} {} MITM bypassed after an earlier handshake failure", label());
+                    }
                     mitm = false;
                 }
             }
@@ -297,7 +305,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             match config {
                 Ok(c) => mitm_config = Some(c),
                 Err(e) => {
-                    warn!("TCP #{id} {label} MITM unavailable, passing through: {e}");
+                    warn!("TCP #{id} {} MITM unavailable, passing through: {e}", label());
                     mitm = false;
                     inspection_permit.take();
                 }
@@ -389,10 +397,12 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             let result = tokio::select! { result = operation => result, _ = conn.cancelled() => Ok(()) };
             if let Err(e) = result {
                 if e.kind() == io::ErrorKind::TimedOut {
-                    debug!("TCP #{id} {label} HTTP inspection idle timeout: {e}");
+                    if log::log_enabled!(log::Level::Debug) {
+                        debug!("TCP #{id} {} HTTP inspection idle timeout: {e}", label());
+                    }
                 } else {
                     conn.set_error(&e);
-                    warn!("TCP #{id} {label} HTTP inspection: {e}");
+                    warn!("TCP #{id} {} HTTP inspection: {e}", label());
                 }
             }
             return;
@@ -400,8 +410,10 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
     }
     drop(state);
     let connect_started = std::time::Instant::now();
+    let leaf = resolved.leaf.clone();
+    let dial_target = target.clone();
     let connected = tokio::select! {
-        result = resolved.leaf.connect_tcp(&target) => result,
+        result = crate::offload::connect_on_workers(async move { leaf.connect_tcp(&dial_target).await }) => result,
         _ = conn.cancelled() => Err(io::Error::other("closed by policy switch")),
     };
     let is_direct = resolved.leaf.kind() == "direct";
@@ -420,7 +432,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                 }
                 .await
                 {
-                    warn!("TCP #{id} {label} via {chain}: {e}");
+                    warn!("TCP #{id} {} via {}: {e}", label(), chain());
                     conn.set_error(&e);
                     stream.abort();
                     return;
@@ -430,22 +442,36 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
             }
             phase.complete();
             let started = std::time::Instant::now();
-            let end = relay::relay_tunnel(stream, crate::offload::Offload::new(remote), &conn, &ctx.stats).await;
-            let ms = |d: Option<u64>| d.map_or_else(|| "-".to_string(), |v| format!("{v} ms"));
-            let summary = format!(
-                "TCP #{id} {label} via {chain} ended: {} (up {} B, down {} B, {:.1}s, connect {}, first byte {})",
-                end.reason,
-                conn.up_bytes(),
-                conn.down_bytes(),
-                started.elapsed().as_secs_f32(),
-                ms(conn.connect_ms()),
-                ms(end.first_down.map(|d| d.as_millis() as u64)),
-            );
+            // 加密代理出站自动开启上行卸载（释放事件循环 CPU）；DIRECT 维持仅下行卸载。
+            let offload = crate::offload::Offload::new_with_up(remote, !is_direct);
+            let end = relay::relay_tunnel(stream, offload, &conn, &ctx.stats).await;
             if end.abnormal {
                 conn.set_error(&end.reason);
-                warn!("{summary}");
-            } else {
-                debug!("{summary}");
+                let ms = |d: Option<u64>| d.map_or_else(|| "-".to_string(), |v| format!("{v} ms"));
+                warn!(
+                    "TCP #{id} {} via {} ended: {} (up {} B, down {} B, {:.1}s, connect {}, first byte {})",
+                    label(),
+                    chain(),
+                    end.reason,
+                    conn.up_bytes(),
+                    conn.down_bytes(),
+                    started.elapsed().as_secs_f32(),
+                    ms(conn.connect_ms()),
+                    ms(end.first_down.map(|d| d.as_millis() as u64)),
+                );
+            } else if log::log_enabled!(log::Level::Debug) {
+                let ms = |d: Option<u64>| d.map_or_else(|| "-".to_string(), |v| format!("{v} ms"));
+                debug!(
+                    "TCP #{id} {} via {} ended: {} (up {} B, down {} B, {:.1}s, connect {}, first byte {})",
+                    label(),
+                    chain(),
+                    end.reason,
+                    conn.up_bytes(),
+                    conn.down_bytes(),
+                    started.elapsed().as_secs_f32(),
+                    ms(conn.connect_ms()),
+                    ms(end.first_down.map(|d| d.as_millis() as u64)),
+                );
             }
         }
         Err(e) => {
@@ -453,7 +479,7 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
                 ctx.local_ipv6
                     .connect_failed(&ctx, destination.ip(), &e, connect_started.elapsed());
             }
-            warn!("TCP #{id} {label} via {chain} failed to connect: {e}");
+            warn!("TCP #{id} {} via {} failed to connect: {e}", label(), chain());
             conn.set_error(&e);
             stream.abort();
         }
@@ -476,9 +502,11 @@ async fn self_loopback(
     let conn = Rc::new(ctx.conns.register(&flow, vec!["DIRECT".into()], "LOOPBACK".into()));
     let connect_started = std::time::Instant::now();
     let connected = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(target)) => {
-            result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "loopback connect timeout")))
-        }
+        result = crate::offload::connect_on_workers(async move {
+            tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(target))
+                .await
+                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "loopback connect timeout")))
+        }) => result,
         _ = conn.cancelled() => Err(io::Error::other("closed by policy switch")),
     };
     match connected {
@@ -524,6 +552,7 @@ async fn dns_over_tcp(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, id: u64, so
 }
 
 /// `SYNTHETIC_V4`：内存里的吞吐源 / 汇，只用来测隧道自身（见 `synthetic.rs`）。
+#[cfg(any(test, feature = "perf-debug"))]
 async fn synthetic_endpoint(
     ctx: Rc<EngineCtx>,
     stream: LwipTcpStream,

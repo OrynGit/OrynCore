@@ -109,6 +109,15 @@ static void ip6_reass_free_complete_datagram(struct ip6_reassdata *ipr);
 static void ip6_reass_remove_oldest_datagram(struct ip6_reassdata *ipr, int pbufs_needed);
 #endif /* IP_REASS_FREE_OLDEST */
 
+#ifdef ORYN_ONDEMAND_TIMERS
+int
+oryn_ip6_reass_has_pending(void)
+{
+  return reassdatagrams != NULL;
+}
+extern void oryn_ip6_reass_timer_needed(void);
+#endif /* ORYN_ONDEMAND_TIMERS */
+
 void
 ip6_reass_tmr(void)
 {
@@ -357,6 +366,9 @@ ip6_reass(struct pbuf *p)
     /* enqueue the new structure to the front of the list */
     ipr->next = reassdatagrams;
     reassdatagrams = ipr;
+#ifdef ORYN_ONDEMAND_TIMERS
+    oryn_ip6_reass_timer_needed();
+#endif /* ORYN_ONDEMAND_TIMERS */
 
     /* Use the current IPv6 header for src/dest address reference.
      * Eventually, we will replace it when we get the first fragment

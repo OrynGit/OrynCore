@@ -26,7 +26,11 @@ pub const TCP_WRITE_FLAG_MORE: u8 = 0x02;
 /// tcp_poll 间隔，单位为粗粒度定时器周期（500ms）。
 pub const TCP_POLL_INTERVAL: u8 = 2;
 
+pub const SYS_TIMEOUTS_SLEEPTIME_INFINITE: u32 = u32::MAX;
+
 pub type OutputFn = Option<unsafe extern "C" fn(ctx: *mut c_void, p: *const pbuf)>;
+pub type OutputZcFn =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, p: *mut pbuf, data: *const u8, len: u16)>;
 pub type TcpAcceptFn = Option<unsafe extern "C" fn(*mut c_void, *mut tcp_pcb, err_t) -> err_t>;
 pub type TcpRecvFn =
     Option<unsafe extern "C" fn(*mut c_void, *mut tcp_pcb, *mut pbuf, err_t) -> err_t>;
@@ -37,11 +41,18 @@ pub type TcpPollFn = Option<unsafe extern "C" fn(*mut c_void, *mut tcp_pcb) -> e
 extern "C" {
     // 胶水层（csrc/oryn_lwip_shim.c）
     pub fn oryn_lwip_setup(mtu: u16, output: OutputFn, ctx: *mut c_void);
+    pub fn oryn_lwip_set_zero_copy_tx(
+        enabled: c_int,
+        zc_cb: OutputZcFn,
+        af_v4_be: u32,
+        af_v6_be: u32,
+    );
     pub fn oryn_lwip_input(data: *const u8, len: usize) -> err_t;
     pub fn oryn_lwip_input_tcp(data: *const u8, len: usize, hdr_len: u16) -> err_t;
     pub fn oryn_pbuf_copy_all(p: *const pbuf, dst: *mut c_void) -> u16;
     pub fn oryn_lwip_check_timeouts();
     pub fn oryn_lwip_flush_acks();
+    pub fn oryn_lwip_has_pending_acks() -> c_int;
     pub fn oryn_lwip_sleeptime() -> u32;
     pub fn oryn_lwip_reset();
     pub fn oryn_lwip_pcb_counts(out: *mut u32);

@@ -414,6 +414,37 @@ extern struct tcp_pcb ** const tcp_pcb_lists[NUM_TCP_PCB_LISTS];
 
 #endif /* LWIP_DEBUG */
 
+#ifdef ORYN_TCP_PCB_HASH
+void oryn_tcp_hash_insert(struct tcp_pcb *pcb);
+void oryn_tcp_hash_remove(struct tcp_pcb *pcb);
+struct tcp_pcb *oryn_tcp_hash_lookup(u16_t remote_port, u16_t local_port,
+                                     const ip_addr_t *remote_ip, const ip_addr_t *local_ip,
+                                     u8_t netif_idx);
+#endif /* ORYN_TCP_PCB_HASH */
+
+#ifdef ORYN_ONDEMAND_TIMERS
+int oryn_tcp_any_pcb_needs_timer(void);
+void oryn_ip4_reass_timer_needed(void);
+void oryn_ip6_reass_timer_needed(void);
+int oryn_ip4_reass_has_pending(void);
+int oryn_ip6_reass_has_pending(void);
+#endif /* ORYN_ONDEMAND_TIMERS */
+
+#ifdef ORYN_TCP_PCB_HASH
+#define TCP_REG_ACTIVE(npcb)                       \
+  do {                                             \
+    TCP_REG(&tcp_active_pcbs, npcb);               \
+    oryn_tcp_hash_insert(npcb);                    \
+    tcp_active_pcbs_changed = 1;                   \
+  } while (0)
+
+#define TCP_RMV_ACTIVE(npcb)                       \
+  do {                                             \
+    oryn_tcp_hash_remove(npcb);                    \
+    TCP_RMV(&tcp_active_pcbs, npcb);               \
+    tcp_active_pcbs_changed = 1;                   \
+  } while (0)
+#else
 #define TCP_REG_ACTIVE(npcb)                       \
   do {                                             \
     TCP_REG(&tcp_active_pcbs, npcb);               \
@@ -425,6 +456,7 @@ extern struct tcp_pcb ** const tcp_pcb_lists[NUM_TCP_PCB_LISTS];
     TCP_RMV(&tcp_active_pcbs, npcb);               \
     tcp_active_pcbs_changed = 1;                   \
   } while (0)
+#endif /* ORYN_TCP_PCB_HASH */
 
 #define TCP_PCB_REMOVE_ACTIVE(pcb)                 \
   do {                                             \
