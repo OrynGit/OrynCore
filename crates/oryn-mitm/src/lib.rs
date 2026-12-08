@@ -5,6 +5,8 @@ use rcgen::{
 };
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    server::{ClientHello, NoServerSessionStorage, ResolvesServerCert},
+    sign::{CertifiedKey, SigningKey},
     ServerConfig,
 };
 use std::{collections::VecDeque, io, sync::Arc};
@@ -27,19 +29,24 @@ impl std::fmt::Debug for CaMaterial {
         f.write_str("CaMaterial { private_key: REDACTED }")
     }
 }
+#[derive(Debug)]
+struct FixedCert(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for FixedCert {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
 pub struct CertificateAuthority {
     material: CaMaterial,
     issuer: Issuer<'static, KeyPair>,
     leaf_key: KeyPair,
-    leaf_key_der: Vec<u8>,
+    /// 所有叶证书共享同一份已解析的签名密钥，免去每次缓存未命中重复解码 PKCS#8 ECDSA 私钥。
+    leaf_signing_key: Arc<dyn SigningKey>,
     not_before: OffsetDateTime,
     expires: OffsetDateTime,
     leaves: VecDeque<Leaf>,
-}
-impl Drop for CertificateAuthority {
-    fn drop(&mut self) {
-        self.leaf_key_der.zeroize();
-    }
 }
 struct Leaf {
     host: String,
@@ -99,12 +106,20 @@ impl CertificateAuthority {
         .map_err(error)?;
         // 每个 CA 复用同一组叶证书密钥对，避免每次缓存未命中都重新生成 ECDSA 密钥且省去缓存内 128 份私钥副本。
         let leaf_key = KeyPair::generate().map_err(error)?;
-        let leaf_key_der = leaf_key.serialize_der();
+        let mut leaf_key_der = leaf_key.serialize_der();
+        let provider = oryn_tls::aws_lc_provider();
+        let leaf_signing_key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                leaf_key_der.clone(),
+            )))
+            .map_err(error)?;
+        leaf_key_der.zeroize();
         Ok(Self {
             material,
             issuer,
             leaf_key,
-            leaf_key_der,
+            leaf_signing_key,
             not_before,
             expires,
             leaves: VecDeque::new(),
@@ -169,16 +184,18 @@ impl CertificateAuthority {
         if let Some(config) = &self.leaves[i].configs[usize::from(http2)] {
             return Ok(config.clone());
         }
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key_der.clone()));
+        let cert_key = Arc::new(CertifiedKey::new(
+            vec![CertificateDer::from(self.leaves[i].certificate_der.clone())],
+            self.leaf_signing_key.clone(),
+        ));
         let mut config = ServerConfig::builder_with_provider(oryn_tls::aws_lc_provider())
             .with_safe_default_protocol_versions()
             .map_err(error)?
             .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(self.leaves[i].certificate_der.clone())],
-                key,
-            )
-            .map_err(error)?;
+            .with_cert_resolver(Arc::new(FixedCert(cert_key)));
+        // MITM 不发 TLS 1.3 票据也不压缩叶证书：禁用每配置 256 槽会话缓存并清空证书压缩器。
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.cert_compressors.clear();
         config.alpn_protocols = if http2 {
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         } else {

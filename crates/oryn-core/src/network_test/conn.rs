@@ -8,9 +8,7 @@ use oryn_http::{read_response, write_head, Connector, Response, Url};
 use oryn_outbound::BoxStream;
 use tokio::io::AsyncWriteExt;
 
-/// 上传正文按这个大小的零块循环写出，内存不随请求大小增长。
-const UPLOAD_CHUNK: usize = 64 * 1024;
-static ZEROS: [u8; UPLOAD_CHUNK] = [0; UPLOAD_CHUNK];
+/// 上传正文复用 `iperf::ZEROS`（16 KiB）循环写出，内存与二进制 `.const` 不随请求大小增长。
 
 #[derive(Clone, Copy)]
 pub(super) enum Body {
@@ -106,8 +104,8 @@ impl SpeedConn {
             write_head(&mut stream, method, url, &all, length).await?;
             if let Body::Zeros(mut left) = body {
                 while left > 0 {
-                    let n = left.min(UPLOAD_CHUNK);
-                    stream.write_all(&ZEROS[..n]).await?;
+                    let n = left.min(crate::iperf::ZEROS.len());
+                    stream.write_all(&crate::iperf::ZEROS[..n]).await?;
                     left -= n;
                 }
             }

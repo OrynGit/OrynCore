@@ -548,7 +548,7 @@ impl StreamProxyOutbound {
                                 let mut endpoint = self.spec.clone();
                                 endpoint.server = d.server.clone();
                                 endpoint.security = d.security.clone();
-                                endpoint.transport = TransportSpec::XHttp(*d.transport.clone());
+                                endpoint.transport = TransportSpec::XHttp(d.transport.clone());
                                 (
                                     pool,
                                     download_authority.as_deref().unwrap(),

@@ -17,6 +17,7 @@ mod hysteria;
 mod hysteria2;
 mod inbox;
 mod mieru;
+mod psl;
 mod smart;
 /// Mieru UDP 会话的诊断统计增量，供设备自测使用。
 pub use mieru::counters as mieru_counters;

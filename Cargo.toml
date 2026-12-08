@@ -41,7 +41,7 @@ yaml-rust2 = { version = "0.13", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 # 与 regex 同一份 regex-automata；直接用 meta 引擎以关闭 onepass DFA（见 oryn-module 的 compile_regex）
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "unicode-case", "unicode-perl", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging", "brotli", "zlib"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging", "brotli-decompress", "zlib"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio", "log"] }
@@ -79,6 +79,54 @@ opt-level = 3
 lto = true
 codegen-units = 1
 debug = false
+
+# 非数据面冷路径 crate 使用 opt-level = "s" 压缩 iOS Extension 代码页体积与冷页缺页开销；
+# 数据面热路径（oryn-core / oryn-netstack / oryn-outbound / oryn-transport / oryn-protocol / oryn-quic /
+# oryn-wireguard / ring / aws-lc-rs / rustls / h2 / quinn-proto / smoltcp / boringtun）保持 opt-level = 3。
+[profile.release.package.oryn-config]
+opt-level = "s"
+[profile.release.package.oryn-module]
+opt-level = "s"
+[profile.release.package.oryn-http-inspect]
+opt-level = "s"
+[profile.release.package.oryn-jq]
+opt-level = "s"
+[profile.release.package.oryn-script]
+opt-level = "s"
+[profile.release.package.oryn-mitm]
+opt-level = "s"
+[profile.release.package.russh]
+opt-level = "s"
+[profile.release.package.jaq-core]
+opt-level = "s"
+[profile.release.package.jaq-json]
+opt-level = "s"
+[profile.release.package.jaq-std]
+opt-level = "s"
+[profile.release.package.jiff]
+opt-level = "s"
+[profile.release.package.regex-automata]
+opt-level = "s"
+[profile.release.package.regex-syntax]
+opt-level = "s"
+[profile.release.package.fancy-regex]
+opt-level = "s"
+[profile.release.package.x509-parser]
+opt-level = "s"
+[profile.release.package.rcgen]
+opt-level = "s"
+[profile.release.package.yaml-rust2]
+opt-level = "s"
+[profile.release.package.rquickjs-core]
+opt-level = "s"
+[profile.release.package.rsa]
+opt-level = "s"
+[profile.release.package.p256]
+opt-level = "s"
+[profile.release.package.p384]
+opt-level = "s"
+[profile.release.package.p521]
+opt-level = "s"
 
 # 构建脚本与过程宏（只在构建机运行）不 strip：Xcode 2026-11 的工具链 strip 后部分过程宏 dylib
 # 被 dyld 拒绝加载（mis-aligned LINKEDIT string pool），表现为 `can't find crate for xxx_derive`。

@@ -7,8 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Smart 站点先验：按公共后缀列表取可注册域名（MIT / Apache-2.0，数据 MPL-2.0），不能截取最后两个标签。
-psl = "2"
 # Sudoku 的密钥规范化与 KIP 握手：已有传递依赖，BSD-3-Clause / MIT / Apache-2.0。
 curve25519-dalek = "4"
 x25519-dalek.workspace = true
@@ -61,7 +59,6 @@ serde_json.workspace = true
 serde.workspace = true
 crypto_box = "0.9"
 url = "2"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 ts_control_noise = { path = "../../vendor/tailscale-rs/ts_control_noise" }
 ts_keys = { path = "../../vendor/tailscale-rs/ts_keys", features = ["serde"] }
 ts_capabilityversion = { path = "../../vendor/tailscale-rs/ts_capabilityversion" }

@@ -29,11 +29,10 @@ pub struct Amnezia {
 }
 
 fn fill_random(buf: &mut [u8]) {
-    let mut chunks = buf.chunks_exact_mut(8);
-    for c in &mut chunks {
-        c.copy_from_slice(&random_u64().to_le_bytes());
+    let (chunks, rem) = buf.as_chunks_mut::<8>();
+    for c in chunks {
+        *c = random_u64().to_le_bytes();
     }
-    let rem = chunks.into_remainder();
     if !rem.is_empty() {
         let tail = random_u64().to_le_bytes();
         rem.copy_from_slice(&tail[..rem.len()]);

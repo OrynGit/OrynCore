@@ -161,7 +161,7 @@ pub struct WsSpec {
 }
 
 /// 代理流的传输层。每一层只负责把字节流转换成下一层看到的字节流。
-#[allow(clippy::large_enum_variant)]
+/// 较大传输体装箱，避免 `OutboundSpec` / `StreamProxySpec` 在千节点配置中按最大变体膨胀。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportSpec {
     Tcp,
@@ -173,11 +173,11 @@ pub enum TransportSpec {
     /// HTTP/1.1 首部伪装：请求与响应首部之后是原始字节。
     Http(HttpSpec),
     /// XHTTP / SplitHTTP：HTTP/2 请求承载原始双向流。
-    XHttp(XHttpSpec),
+    XHttp(Box<XHttpSpec>),
     /// mKCP：KCP 数据报承载原始双向流。
-    Kcp(KcpSpec),
+    Kcp(Box<KcpSpec>),
     /// Mekya：HTTP/1.1 或 HTTP/2 请求承载 mKCP packet bundle。
-    Mekya(MekyaSpec),
+    Mekya(Box<MekyaSpec>),
     /// V2Ray QUIC：共享一条 QUIC 连接，每个 Flow 一个双向流。
     Quic,
 }

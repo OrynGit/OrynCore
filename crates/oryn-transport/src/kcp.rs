@@ -804,8 +804,10 @@ async fn run(
                             selective.clear();
                             selective.extend(
                                 seg.payload
-                                    .chunks_exact(4)
-                                    .map(|c| u32::from_be_bytes(c.try_into().unwrap())),
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|c| u32::from_be_bytes(*c)),
                             );
                             selective.sort_unstable();
                             let now_ms = elapsed_ms(started);
@@ -1255,8 +1257,10 @@ mod tests {
         assert_eq!(
             parsed[0]
                 .payload
-                .chunks_exact(4)
-                .map(|v| u32::from_be_bytes(v.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| u32::from_be_bytes(*v))
                 .collect::<Vec<_>>(),
             vec![0x5566_7788, 0x99aa_bbcc]
         );

@@ -1942,7 +1942,7 @@ pub fn decode_body_cow<'a>(m: &'a Message, max_body: usize) -> io::Result<Cow<'a
                 }
                 Err(_) => read_bounded(flate2::read::DeflateDecoder::new(data), max_body),
             },
-            "br" => read_bounded(brotli::Decompressor::new(data, 4096), max_body),
+            "br" => read_bounded(brotli_decompressor::Decompressor::new(data, 4096), max_body),
             _ => Err(invalid("unsupported content encoding")),
         }
     };

@@ -229,11 +229,11 @@ fn build_syn_with_opts(src: SocketAddr, dst: SocketAddr, seq: u32) -> Vec<u8> {
     tcp.extend_from_slice(&opts);
     let seg_len = tcp.len();
     fn sum_bytes(mut sum: u32, data: &[u8]) -> u32 {
-        let mut c = data.chunks_exact(2);
-        for pair in &mut c {
-            sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+        let (chunks, rem) = data.as_chunks::<2>();
+        for pair in chunks {
+            sum += u16::from_be_bytes(*pair) as u32;
         }
-        if let [b] = c.remainder() {
+        if let [b] = rem {
             sum += (*b as u32) << 8;
         }
         sum

@@ -289,11 +289,11 @@ impl Reassembler {
 
 fn checksum(data: &[u8], initial: u32) -> u16 {
     let mut sum = initial;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let (chunks, rem) = data.as_chunks::<2>();
+    for c in chunks {
+        sum += u32::from(u16::from_be_bytes(*c));
     }
-    if let [b] = chunks.remainder() {
+    if let [b] = rem {
         sum += u32::from(*b) << 8;
     }
     while sum >> 16 != 0 {
@@ -322,8 +322,8 @@ fn pseudo_sum(src: IpAddr, dst: IpAddr, len: usize) -> u32 {
         _ => unreachable!("address families checked by the caller"),
     };
     let mut sum = 0u32;
-    for c in pseudo[..n].chunks_exact(2) {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    for c in pseudo[..n].as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*c));
     }
     sum
 }

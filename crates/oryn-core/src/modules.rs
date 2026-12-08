@@ -327,7 +327,7 @@ fn spawn_module_refresh(
     let generation = ctx.config_generation.get();
     let c = ctx.clone();
     ctx.set_pending_reload_if_idle(async move {
-        let mut base = state.base_config.clone();
+        let mut base = (*state.base_config).clone();
         if let Some(modules) = override_modules {
             base.modules = modules;
         }
@@ -345,7 +345,7 @@ fn spawn_module_refresh(
                 retry_modules,
                 deferred,
             } = prepared;
-            let mut merged = c.state().base_config.clone();
+            let mut merged = (*c.state().base_config).clone();
             merged.modules = ready_cfg.modules;
             merged.warnings.extend(ready_cfg.warnings);
             c.apply_prepared_partial(PreparedConfig {

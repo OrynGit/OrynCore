@@ -26,7 +26,8 @@ const MAX_THREADS: u64 = 8;
 const MAX_SAMPLES: usize = 122;
 const MAX_JSON: usize = 64 * 1024;
 const BLOCK: usize = 64 * 1024;
-static ZEROS: [u8; BLOCK] = [0; BLOCK];
+/// 全零发送块，与 `network_test` 共用，避免二进制中重复嵌入多份 64 KiB 常量零数组。
+pub(crate) static ZEROS: [u8; 16 * 1024] = [0; 16 * 1024];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PARAM_EXCHANGE: u8 = 9;
 const CREATE_STREAMS: u8 = 10;

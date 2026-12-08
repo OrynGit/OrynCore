@@ -141,13 +141,12 @@ impl Layout {
         let pattern = cleaned.as_str();
         let mut encode = [0; 64];
         let mut pads = Vec::new();
-        let marker;
-        if ascii {
+        let marker = if ascii {
             for (group, b) in encode.iter_mut().enumerate() {
                 *b = if group == 63 { 10 } else { 64 + group as u8 };
             }
             pads.extend(32..64);
-            marker = 63;
+            63
         } else if pattern.is_empty() {
             for (group, b) in encode.iter_mut().enumerate() {
                 *b = ((group as u8 & 0x30) << 1) | (group as u8 & 15);
@@ -156,7 +155,7 @@ impl Layout {
                 pads.push(0x80 + n);
                 pads.push(0x10 + n);
             }
-            marker = 0x80;
+            0x80
         } else {
             let bits = |symbol| {
                 pattern
@@ -188,8 +187,8 @@ impl Layout {
                 }
             }
             pads.sort_unstable();
-            marker = pads[0];
-        }
+            pads[0]
+        };
         let mut decode = [None; 256];
         for (group, b) in encode.iter().enumerate() {
             decode[usize::from(*b)] = Some(group as u8);

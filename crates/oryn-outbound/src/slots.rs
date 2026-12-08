@@ -28,7 +28,7 @@ impl Slots {
     }
 
     /// 当前占用的名额数。
-    #[cfg(any(test, feature = "tuic"))]
+    #[allow(dead_code)]
     pub(crate) fn used(&self) -> usize {
         self.0.load(Ordering::Acquire)
     }

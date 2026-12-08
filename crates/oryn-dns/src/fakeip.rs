@@ -17,14 +17,15 @@ const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const RESERVED_START: u32 = (198u32 << 24) | (18u32 << 16);
 const RESERVED_END: u32 = RESERVED_START | 0xff;
 
-// 槽位最多 CAPACITY 个；淘汰时原位复用，命中不分配 LRU 字符串。
-const NO_SLOT: usize = usize::MAX;
+// 槽位最多 CAPACITY（8192）个，使用 u16 索引压缩 Lease 与两个 HashMap（满载立省 ~390 KiB）。
+const NO_SLOT: u16 = u16::MAX;
+const _: () = assert!(CAPACITY < u16::MAX as usize);
 
 struct Lease {
     domain: Arc<str>,
     ip: Ipv4Addr,
-    prev: usize,
-    next: usize,
+    prev: u16,
+    next: u16,
 }
 
 pub struct FakeIpPool {
@@ -32,11 +33,11 @@ pub struct FakeIpPool {
     start: u32,
     end: u32,
     cursor: u32,
-    by_domain: HashMap<Arc<str>, usize>,
-    by_ip: HashMap<Ipv4Addr, usize>,
+    by_domain: HashMap<Arc<str>, u16>,
+    by_ip: HashMap<Ipv4Addr, u16>,
     leases: Vec<Lease>,
-    oldest: usize,
-    newest: usize,
+    oldest: u16,
+    newest: u16,
     path: Option<PathBuf>,
     dirty: bool,
     dirty_gen: u64,
@@ -80,19 +81,21 @@ impl FakeIpPool {
     pub fn lookup_domain(&mut self, ip: &Ipv4Addr) -> Option<String> {
         let slot = *self.by_ip.get(ip)?;
         self.touch(slot);
-        Some(self.leases[slot].domain.to_string())
+        Some(self.leases[usize::from(slot)].domain.to_string())
     }
 
     /// 只读查询，不更新最近使用顺序（诊断用）。
     pub fn peek_ip(&self, domain: &str) -> Option<Ipv4Addr> {
-        self.by_domain.get(domain).map(|&slot| self.leases[slot].ip)
+        self.by_domain
+            .get(domain)
+            .map(|&slot| self.leases[usize::from(slot)].ip)
     }
 
     #[cfg(test)]
     pub fn lookup_ip(&mut self, domain: &str) -> Option<Ipv4Addr> {
         let slot = *self.by_domain.get(domain)?;
         self.touch(slot);
-        Some(self.leases[slot].ip)
+        Some(self.leases[usize::from(slot)].ip)
     }
 
     fn mark_dirty(&mut self) {
@@ -125,7 +128,7 @@ impl FakeIpPool {
     pub fn allocate(&mut self, domain: &str) -> Option<Ipv4Addr> {
         if let Some(&slot) = self.by_domain.get(domain) {
             self.touch(slot);
-            return Some(self.leases[slot].ip);
+            return Some(self.leases[usize::from(slot)].ip);
         }
         // 地址池（最小 /20，4096 个）可能小于租约容量：池满时不再扫描，直接淘汰最旧租约并
         // 复用其地址（与 mihomo 的 LRU 复用一致），否则 /20 用满后会永久分配失败。
@@ -142,14 +145,14 @@ impl FakeIpPool {
         }
         // 身份租约不能在容量压力下被复用给另一身份；仅在淘汰时遍历跳过。
         let mut slot = self.oldest;
-        while slot != NO_SLOT && self.leases[slot].domain.starts_with("@tailscale:") {
-            slot = self.leases[slot].next;
+        while slot != NO_SLOT && self.leases[usize::from(slot)].domain.starts_with("@tailscale:") {
+            slot = self.leases[usize::from(slot)].next;
         }
         if slot == NO_SLOT {
             return None;
         }
         self.detach(slot);
-        let old = &self.leases[slot];
+        let old = &self.leases[usize::from(slot)];
         let old_ip = old.ip;
         self.by_domain.remove(old.domain.as_ref());
         self.by_ip.remove(&old_ip);
@@ -246,33 +249,35 @@ impl FakeIpPool {
         self.newest = NO_SLOT;
     }
 
-    fn detach(&mut self, slot: usize) {
-        let (prev, next) = (self.leases[slot].prev, self.leases[slot].next);
+    fn detach(&mut self, slot: u16) {
+        let idx = usize::from(slot);
+        let (prev, next) = (self.leases[idx].prev, self.leases[idx].next);
         if prev == NO_SLOT {
             self.oldest = next;
         } else {
-            self.leases[prev].next = next;
+            self.leases[usize::from(prev)].next = next;
         }
         if next == NO_SLOT {
             self.newest = prev;
         } else {
-            self.leases[next].prev = prev;
+            self.leases[usize::from(next)].prev = prev;
         }
     }
 
-    fn append(&mut self, slot: usize) {
-        self.leases[slot].prev = self.newest;
-        self.leases[slot].next = NO_SLOT;
+    fn append(&mut self, slot: u16) {
+        let idx = usize::from(slot);
+        self.leases[idx].prev = self.newest;
+        self.leases[idx].next = NO_SLOT;
         if self.newest == NO_SLOT {
             self.oldest = slot;
         } else {
-            self.leases[self.newest].next = slot;
+            self.leases[usize::from(self.newest)].next = slot;
         }
         self.newest = slot;
     }
 
-    fn insert_lease(&mut self, domain: &str, ip: Ipv4Addr, reuse: Option<usize>) {
-        let slot = reuse.unwrap_or(self.leases.len());
+    fn insert_lease(&mut self, domain: &str, ip: Ipv4Addr, reuse: Option<u16>) {
+        let slot = reuse.unwrap_or(self.leases.len() as u16);
         let shared: Arc<str> = Arc::from(domain);
         let lease = Lease {
             domain: shared.clone(),
@@ -281,7 +286,7 @@ impl FakeIpPool {
             next: NO_SLOT,
         };
         if reuse.is_some() {
-            self.leases[slot] = lease;
+            self.leases[usize::from(slot)] = lease;
         } else {
             self.leases.push(lease);
         }
@@ -292,7 +297,7 @@ impl FakeIpPool {
 
     /// 只更新最近使用顺序；不置脏，避免每个发往 Fake-IP 的连接都触发定期重写状态文件
     /// （顺序只影响淘汰先后，映射本身没有变化）。
-    fn touch(&mut self, slot: usize) {
+    fn touch(&mut self, slot: u16) {
         if self.newest != slot {
             self.detach(slot);
             self.append(slot);
@@ -301,9 +306,10 @@ impl FakeIpPool {
 
     fn ordered_leases(&self) -> impl Iterator<Item = &Lease> {
         std::iter::successors((self.oldest != NO_SLOT).then_some(self.oldest), |&slot| {
-            (self.leases[slot].next != NO_SLOT).then_some(self.leases[slot].next)
+            let next = self.leases[usize::from(slot)].next;
+            (next != NO_SLOT).then_some(next)
         })
-        .map(|slot| &self.leases[slot])
+        .map(|slot| &self.leases[usize::from(slot)])
     }
 
     fn load(&mut self) {

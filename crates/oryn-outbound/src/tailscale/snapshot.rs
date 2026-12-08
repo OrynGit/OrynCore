@@ -91,6 +91,76 @@ pub struct Snapshot {
     pub acl: Vec<AclRule>,
     pub generation: u64,
 }
+/// 解析 RFC 3339 时间戳为 Unix 秒数（无外部日期库依赖，兼容 `Z` / `±HH:MM` 与小数秒）。
+fn parse_rfc3339_unix(s: &str) -> Result<i64, &'static str> {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return Err("invalid RFC3339 timestamp");
+    }
+    let digit = |i: usize| -> Result<i64, &'static str> {
+        let c = *b.get(i).ok_or("truncated timestamp")?;
+        if c.is_ascii_digit() {
+            Ok((c - b'0') as i64)
+        } else {
+            Err("invalid digit in timestamp")
+        }
+    };
+    let num2 = |i: usize| -> Result<i64, &'static str> { Ok(digit(i)? * 10 + digit(i + 1)?) };
+    let num4 = |i: usize| -> Result<i64, &'static str> { Ok(num2(i)? * 100 + num2(i + 2)?) };
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return Err("invalid RFC3339 separator");
+    }
+    let year = num4(0)?;
+    let month = num2(5)?;
+    let day = num2(8)?;
+    let hour = num2(11)?;
+    let min = num2(14)?;
+    let sec = num2(17)?;
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => return Err("invalid month"),
+    };
+    if day < 1 || day > max_day || hour > 23 || min > 59 || sec > 60 {
+        return Err("timestamp component out of range");
+    }
+    let mut pos = 19usize;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == start {
+            return Err("empty fractional seconds");
+        }
+    }
+    let offset_secs = match b.get(pos) {
+        Some(b'Z' | b'z') if pos + 1 == b.len() => 0i64,
+        Some(&sign @ (b'+' | b'-')) if pos + 6 == b.len() && b[pos + 3] == b':' => {
+            let oh = num2(pos + 1)?;
+            let om = num2(pos + 4)?;
+            if oh > 23 || om > 59 {
+                return Err("timezone offset out of range");
+            }
+            let secs = oh * 3600 + om * 60;
+            if sign == b'+' { secs } else { -secs }
+        }
+        _ => return Err("invalid RFC3339 timezone"),
+    };
+    // Howard Hinnant 的 days_from_civil 算法：自 1970-01-01 起的天数。
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Ok(days * 86_400 + hour * 3600 + min * 60 + sec.min(59) - offset_secs)
+}
+
 fn expiry(node: &Value) -> io::Result<Option<i64>> {
     let Some(text) = node["KeyExpiry"].as_str() else {
         return Ok(None);
@@ -98,11 +168,7 @@ fn expiry(node: &Value) -> io::Result<Option<i64>> {
     if text.starts_with("0001-") {
         return Ok(None);
     }
-    Ok(Some(
-        chrono::DateTime::parse_from_rfc3339(text)
-            .map_err(io::Error::other)?
-            .timestamp(),
-    ))
+    Ok(Some(parse_rfc3339_unix(text).map_err(io::Error::other)?))
 }
 pub fn now() -> i64 {
     SystemTime::now()

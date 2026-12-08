@@ -66,6 +66,10 @@ brotli = [
     "dep:brotli-decompressor",
     "std",
 ]
+brotli-decompress = [
+    "dep:brotli-decompressor",
+    "std",
+]
 custom-provider = []
 default = [
     "aws_lc_rs",

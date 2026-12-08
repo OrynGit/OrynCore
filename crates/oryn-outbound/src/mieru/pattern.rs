@@ -124,7 +124,7 @@ fn mask_at(half: u32, rotation: u8, index: usize) -> u64 {
 fn deposit(mut bits: u64, mut mask: u64) -> u64 {
     let mut out = 0;
     while mask != 0 {
-        let low = mask & mask.wrapping_neg();
+        let low = mask.isolate_lowest_one();
         if bits & 1 != 0 {
             out |= low;
         }
@@ -137,7 +137,7 @@ fn extract(bits: u64, mut mask: u64) -> u64 {
     let mut out = 0;
     let mut place = 1;
     while mask != 0 {
-        let low = mask & mask.wrapping_neg();
+        let low = mask.isolate_lowest_one();
         if bits & low != 0 {
             out |= place;
         }
@@ -191,11 +191,13 @@ pub fn decode(ciphertext: &[u8], meta: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(len + 16);
     let mut polarity = None;
     for (i, bytes) in ciphertext[..ciphertext.len() - 16]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .enumerate()
     {
         let n = size.min(len - out.len());
-        let word = u64::from_be_bytes(bytes.try_into().unwrap());
+        let word = u64::from_be_bytes(*bytes);
         let mask = mask_at(half, rotation, i);
         let data_mask = deposit((1u64 << (n * 8)) - 1, mask);
         let padding = word & !data_mask;

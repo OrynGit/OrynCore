@@ -101,7 +101,20 @@ impl Inspector {
                 Ok::<_, io::Error>(response)
             }
         });
-        // hyper 的 Upgrade 要求 I/O 为 Send；lwIP 仍留在原线程，通过有界内存流接入。
+        // HTTP/2 不走 HTTP/1.1 Upgrade，不需要 Send 的 I/O；直接在 lwIP 流上驱动 hyper，
+        // 省去每连接 duplex(8192) 与两条 tokio::io::copy 缓冲任务（约 32 KiB 堆与两次内存拷贝）。
+        if http2 {
+            return hyper::server::conn::http2::Builder::new(LocalExecutor)
+                .max_concurrent_streams(16)
+                .initial_stream_window_size(65535)
+                .initial_connection_window_size(262144)
+                .max_header_list_size(32768)
+                .max_send_buf_size(32768)
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .map_err(err);
+        }
+        // hyper 的 HTTP/1.1 Upgrade 要求 I/O 为 Send；lwIP 仍留在原线程，通过有界内存流接入。
         let (http_io, bridge) = tokio::io::duplex(8192);
         let (mut s_read, mut s_write) = tokio::io::split(stream);
         let (mut b_read, mut b_write) = tokio::io::split(bridge);
@@ -119,40 +132,28 @@ impl Inspector {
         };
         let serving = async {
             let io = TokioIo::new(http_io);
-            if http2 {
-                hyper::server::conn::http2::Builder::new(LocalExecutor)
-                    .max_concurrent_streams(16)
-                    .initial_stream_window_size(65535)
-                    .initial_connection_window_size(262144)
-                    .max_header_list_size(32768)
-                    .max_send_buf_size(32768)
-                    .serve_connection(io, service)
-                    .await
-                    .map_err(err)
-            } else {
-                match hyper::server::conn::http1::Builder::new()
-                    .keep_alive(true)
-                    .half_close(true)
-                    .max_buf_size(32768)
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(30))
-                    .serve_connection(io, service)
-                    .with_upgrades()
-                    .await
+            match hyper::server::conn::http1::Builder::new()
+                .keep_alive(true)
+                .half_close(true)
+                .max_buf_size(32768)
+                .timer(TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(30))
+                .serve_connection(io, service)
+                .with_upgrades()
+                .await
+            {
+                Ok(()) => Ok(()),
+                // HTTP/1.1 keep-alive 空闲超时关闭属于正常生命周期，不视为连接错误。
+                Err(e)
+                    if e.is_timeout()
+                        && served.load(std::sync::atomic::Ordering::Relaxed) > 0 =>
                 {
-                    Ok(()) => Ok(()),
-                    // HTTP/1.1 keep-alive 空闲超时关闭属于正常生命周期，不视为连接错误。
-                    Err(e)
-                        if e.is_timeout()
-                            && served.load(std::sync::atomic::Ordering::Relaxed) > 0 =>
-                    {
-                        Ok(())
-                    }
-                    Err(e) if e.is_timeout() => {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, e.to_string()))
-                    }
-                    Err(e) => Err(err(e)),
+                    Ok(())
                 }
+                Err(e) if e.is_timeout() => {
+                    Err(io::Error::new(io::ErrorKind::TimedOut, e.to_string()))
+                }
+                Err(e) => Err(err(e)),
             }
         };
         let serve_with_up = async {

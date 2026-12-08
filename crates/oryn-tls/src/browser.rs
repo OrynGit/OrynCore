@@ -224,10 +224,10 @@ fn is_grease(value: u16) -> bool {
     value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff
 }
 fn grease_words(data: &mut [u8], prng: &mut FastPrng) {
-    for word in data.chunks_exact_mut(2) {
-        if is_grease(u16::from_be_bytes([word[0], word[1]])) {
+    for word in data.as_chunks_mut::<2>().0 {
+        if is_grease(u16::from_be_bytes(*word)) {
             let value = (prng.next_u8() & 0xf0) | 0x0a;
-            word.copy_from_slice(&[value, value]);
+            *word = [value, value];
         }
     }
 }
@@ -346,8 +346,10 @@ impl OrynClientHello for BrowserHello {
                 let mut adapted = Vec::new();
                 let grease_group = hello.ext(10).and_then(|groups| {
                     groups[2..]
-                        .chunks_exact(2)
-                        .map(|g| u16::from_be_bytes([g[0], g[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|g| u16::from_be_bytes(*g))
                         .find(|g| is_grease(*g))
                 });
                 if let Some(old) = hello.ext(51) {
@@ -378,8 +380,8 @@ impl OrynClientHello for BrowserHello {
                 hello.replace(45, None);
                 hello.replace(65037, None);
                 let mut filtered = Vec::with_capacity(hello.ciphers.len());
-                for suite in hello.ciphers.chunks_exact(2) {
-                    let id = u16::from_be_bytes([suite[0], suite[1]]);
+                for suite in hello.ciphers.as_chunks::<2>().0 {
+                    let id = u16::from_be_bytes(*suite);
                     if !(0x1301..=0x1305).contains(&id) {
                         filtered.extend_from_slice(suite);
                     }
@@ -536,9 +538,9 @@ mod tests {
     }
     fn normalize(data: &[u8]) -> Vec<u8> {
         let mut data = data.to_vec();
-        for word in data.chunks_exact_mut(2) {
-            if is_grease(u16::from_be_bytes([word[0], word[1]])) {
-                word.copy_from_slice(&[0x0a, 0x0a]);
+        for word in data.as_chunks_mut::<2>().0 {
+            if is_grease(u16::from_be_bytes(*word)) {
+                *word = [0x0a, 0x0a];
             }
         }
         data
@@ -600,8 +602,10 @@ mod tests {
                     c.v16().unwrap();
                     assert!(
                         groups[2..]
-                            .chunks_exact(2)
-                            .any(|g| g == group.to_be_bytes()),
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .any(|g| *g == group.to_be_bytes()),
                         "key share must be a supported group"
                     );
                 }

@@ -92,12 +92,14 @@ enum Msg {
     Command(Value, std_mpsc::SyncSender<CommandReply>),
 }
 
+type ThreadReturn = Option<RuntimeConfig>;
+
 struct Running {
     stop: tokio::sync::watch::Sender<bool>,
     direct: bool,
     tx: mpsc::Sender<Msg>,
     queued_bytes: Arc<AtomicUsize>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<ThreadReturn>>,
 }
 
 /// 可跨线程共享的轻量句柄，用于输入包与执行命令，不会被 start/stop 阻塞。
@@ -174,9 +176,14 @@ impl EngineHandle {
 }
 
 pub struct Engine {
-    config: RuntimeConfig,
-    /// 配置原文：代理集合更新后重新编译用。
+    /// 启动前持有已编译配置；`start` 时直接移交给事件循环线程（`stop` 时若未重载则交回），
+    /// 避免运行期在 `Engine` 外壳中永久滞留一份死拷贝。
+    config: Option<RuntimeConfig>,
+    /// 初始配置原文（`Arc<str>` 零拷贝共享）；若运行期发生重载后 `stop` 再重启，用它恢复初始配置。
     source: crate::proxy_providers::ConfigSource,
+    fake_ip_range: oryn_config::IpCidr,
+    pending_downloads: usize,
+    warnings: Vec<String>,
     options: EngineOptions,
     output: Option<OutputSink>,
     running: Option<Running>,
@@ -200,15 +207,22 @@ impl Engine {
         .map_err(EngineError::Config)?;
         options.virtual_interface.compile(config.dns.fake_ip_range, options.dns_address)
             .map_err(|e| EngineError::Config(ConfigError(e)))?;
+        let fake_ip_range = config.dns.fake_ip_range;
+        let pending_downloads =
+            crate::proxy_providers::missing_count(&config, options.data_dir.as_deref());
+        let warnings = config.warnings.clone();
         let source = crate::proxy_providers::ConfigSource {
-            text: text.to_string(),
-            inspection: options.inspection_config.clone(),
+            text: Arc::from(text),
+            inspection: options.inspection_config.as_deref().map(Arc::from),
         };
         logging::set_level_override(options.log_level.as_deref());
         logging::set_level(&config.log_level);
         Ok(Engine {
-            config,
+            config: Some(config),
             source,
+            fake_ip_range,
+            pending_downloads,
+            warnings,
             options,
             output: None,
             running: None,
@@ -218,17 +232,22 @@ impl Engine {
 
     /// 启动前可查询的不可变接口计划，不依赖事件循环。
     pub fn virtual_interface_plan(&self) -> crate::virtual_interface::VirtualInterfacePlan {
-        self.options.virtual_interface.compile(self.config.dns.fake_ip_range, self.options.dns_address).expect("validated interface plan")
+        self.options
+            .virtual_interface
+            .compile(self.fake_ip_range, self.options.dns_address)
+            .expect("validated interface plan")
     }
 
     /// 启动前可查询：`start` 就绪前要先下载的代理集合个数，供平台层提示「正在下载」。
     pub fn pending_proxy_provider_downloads(&self) -> usize {
-        crate::proxy_providers::missing_count(&self.config, self.options.data_dir.as_deref())
+        self.config.as_ref().map_or(self.pending_downloads, |cfg| {
+            crate::proxy_providers::missing_count(cfg, self.options.data_dir.as_deref())
+        })
     }
 
     /// 配置中被忽略的内容。
     pub fn warnings(&self) -> &[String] {
-        &self.config.warnings
+        &self.warnings
     }
 
     /// 设置输出回调，必须在 `start` 之前调用。
@@ -294,11 +313,19 @@ impl Engine {
         let thread_queue = queued_bytes.clone();
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
-        let config = self.config.clone();
+        let config = match self.config.take() {
+            Some(cfg) => cfg,
+            None => crate::proxy_providers::compile(
+                &self.source.text,
+                self.source.inspection.as_deref(),
+                self.options.data_dir.as_deref(),
+            )
+            .map_err(EngineError::Config)?,
+        };
         let source = self.source.clone();
         let options = self.options.clone();
         let stats = self.stats.clone();
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("oryn-core".into())
             .spawn(move || {
                 run_thread(
@@ -313,8 +340,14 @@ impl Engine {
                     utun_fd,
                     stop_rx,
                 )
-            })
-            .map_err(|e| EngineError::Internal(format!("failed to spawn thread: {e}")))?;
+            }) {
+            Ok(thread) => thread,
+            Err(e) => {
+                return Err(EngineError::Internal(format!(
+                    "failed to spawn thread: {e}"
+                )));
+            }
+        };
         match ready_rx.recv() {
             Ok(Ok(())) => {
                 self.running = Some(Running {
@@ -328,11 +361,15 @@ impl Engine {
                 Ok(())
             }
             Ok(Err(e)) => {
-                let _ = thread.join();
+                if let Ok(Some(cfg)) = thread.join() {
+                    self.config = Some(cfg);
+                }
                 Err(e)
             }
             Err(_) => {
-                let _ = thread.join();
+                if let Ok(Some(cfg)) = thread.join() {
+                    self.config = Some(cfg);
+                }
                 Err(EngineError::Internal(
                     "event loop thread failed to start".into(),
                 ))
@@ -371,7 +408,9 @@ impl Engine {
             let _ = r.stop.send(true);
             drop(r.tx);
             if let Some(t) = r.thread.take() {
-                let _ = t.join();
+                if let Ok(Some(cfg)) = t.join() {
+                    self.config = Some(cfg);
+                }
             }
             info!("Oryn Core stopped");
         }
@@ -433,7 +472,7 @@ fn run_thread(
     ready: std_mpsc::SyncSender<Result<(), EngineError>>,
     utun_fd: Option<OwnedFd>,
     stop: tokio::sync::watch::Receiver<bool>,
-) {
+) -> ThreadReturn {
     install_panic_log();
     crate::perf::load_markers(options.data_dir.as_deref());
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -451,22 +490,22 @@ fn run_thread(
             let _ = ready.send(Err(EngineError::Internal(format!(
                 "failed to create runtime: {e}"
             ))));
-            return;
+            return Some(config);
         }
     };
     let local = tokio::task::LocalSet::new();
-    local.block_on(&rt, async move {
+    let returned = local.block_on(&rt, async move {
         let mut stack = match LwipStack::new(options.mtu) {
             Ok(s) => s,
             Err(e) => {
                 error!("failed to create the TCP/IP stack: {e}");
                 let _ = ready.send(Err(EngineError::Busy(e.to_string())));
-                return;
+                return Ok(Some(config));
             }
         };
         if let Err(e) = stack.set_loopback(crate::virtual_interface::TUNNEL_V4, options.virtual_interface.loopback_addresses.clone()) {
             let _ = ready.send(Err(EngineError::Internal(e.into())));
-            return;
+            return Ok(Some(config));
         }
         let utun = match utun_fd {
             Some(fd) => match crate::utun_threads::UtunIo::from_fd(fd.as_raw_fd(), options.mtu) {
@@ -475,7 +514,7 @@ fn run_thread(
                     let _ = ready.send(Err(EngineError::Internal(format!(
                         "failed to attach utun fd: {e}"
                     ))));
-                    return;
+                    return Ok(Some(config));
                 }
             },
             None => None,
@@ -503,23 +542,27 @@ fn run_thread(
         if crate::perf::ingest_selftest_enabled() {
             tokio::task::spawn_local(crate::ingest_selftest::run(ctx.clone()));
         }
-        *ctx.config_source.borrow_mut() = Some(source.clone());
+        *ctx.config_source.borrow_mut() = Some(source);
         // 固定最初的 base，下载期间后台 reload 不能改变失败回退的配置。
         let bootstrap_state = ctx.state();
         // 缺少缓存的代理集合先下载，避免引用它们的策略组在首次启动时为空
         let recompiled = if crate::proxy_providers::fetch_missing(&ctx).await {
-            match crate::proxy_providers::compile(&source.text, source.inspection.as_deref(), ctx.data_dir()) {
-                Ok(c) => Some(c),
-                Err(e) => {
+            let src = ctx.config_source.borrow();
+            match src.as_ref().map(|s| {
+                crate::proxy_providers::compile(&s.text, s.inspection.as_deref(), ctx.data_dir())
+            }) {
+                Some(Ok(c)) => Some(c),
+                Some(Err(e)) => {
                     error!("recompiling after downloading proxy providers failed: {e}");
                     None
                 }
+                None => None,
             }
         } else {
             None
         };
         let original = recompiled.unwrap_or_else(|| {
-            let mut original = bootstrap_state.base_config.clone();
+            let mut original = (*bootstrap_state.base_config).clone();
             original.modules = modules;
             original.mitm.enabled = mitm_enabled;
             original
@@ -538,12 +581,27 @@ fn run_thread(
         let shutdown_scripts = ctx.script_host.clone();
         #[cfg(feature = "mimalloc")]
         tokio::task::spawn_local(crate::alloc::trim_loop());
+        let ctx_ref = Rc::clone(&ctx);
+        let initial_gen = ctx_ref.config_generation.get();
+        let initial_rev = ctx_ref.resource_revision.get();
         event_loop(ctx, rx, sink, queued_bytes, utun, stop).await;
         shutdown_scripts.cancel();
+        // 仅当运行期未发生 reload / 资源改写时直接归还已编译配置；否则返回 None，
+        // 重启时按初始 `Engine.source` 重编译以保证语义与未释放副本完全一致。
+        let unchanged = ctx_ref.config_generation.get() == initial_gen
+            && ctx_ref.resource_revision.get() == initial_rev;
+        let final_cfg = unchanged.then(|| Arc::clone(&ctx_ref.state().base_config));
+        drop(ctx_ref);
+        Err(final_cfg)
     });
     // 先结束所有 Flow 任务（关闭各自的 pcb），再释放协议栈与 runtime
     drop(local);
     drop(rt);
+    match returned {
+        Ok(early) => early,
+        Err(Some(cfg_arc)) => Some(Arc::try_unwrap(cfg_arc).unwrap_or_else(|a| (*a).clone())),
+        Err(None) => None,
+    }
 }
 
 fn install_panic_log() {
@@ -1806,7 +1864,7 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                 return json!({ "error": err, "requires_reconnect": true });
             }
             *ctx.config_source.borrow_mut() = Some(crate::proxy_providers::ConfigSource {
-                text: merged,
+                text: Arc::from(merged),
                 inspection: source.inspection,
             });
             logging::set_level(&config.log_level);
@@ -1886,7 +1944,7 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                 }
                 if ctx.maxmind.borrow().as_ref() != Some(&options) {
                     *ctx.maxmind.borrow_mut() = Some(options);
-                    ctx.apply_partial(state.base_config.clone());
+                    ctx.apply_partial((*state.base_config).clone());
                 }
             }
             if let Some(value) = req
@@ -2013,8 +2071,8 @@ fn finish_reload(
                         return json!({ "error": error, "requires_reconnect": true });
                     }
                     *ctx.config_source.borrow_mut() = Some(crate::proxy_providers::ConfigSource {
-                        text,
-                        inspection: overlay,
+                        text: Arc::from(text),
+                        inspection: overlay.map(Arc::from),
                     });
                     ctx.proxy_provider_overrides.borrow_mut().clear();
                     // 切换到另一个配置时，由调用方一并传入该配置保存的选择与模式

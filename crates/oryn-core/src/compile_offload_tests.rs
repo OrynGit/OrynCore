@@ -70,7 +70,7 @@ fn desktop_compile_busy_error_late_and_cancel() {
             assert!(!ctx.reload_provider_dirty.get());
             assert!(!ctx.reload_modules_dirty.get());
             if success {
-                assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text, text);
+                assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text.as_ref(), text);
                 assert_eq!(ctx.mode_override.get(), Some(Mode::Direct));
                 assert!(ctx.pending_reload.borrow().is_some());
             } else {
@@ -125,7 +125,7 @@ fn desktop_compile_busy_error_late_and_cancel() {
     local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let _permit = tokio::time::timeout(Duration::from_secs(3), RELOAD_COMPILE.clone().acquire_owned()).await.unwrap().unwrap();
-        assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text, "rules: ['MATCH,DIRECT']");
+        assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text.as_ref(), "rules: ['MATCH,DIRECT']");
     });
 }
 
@@ -186,7 +186,7 @@ fn desktop_vif_failure_retains_pending_and_replays_dirty_cache() {
         }).await.unwrap();
         assert_eq!(reply["requires_reconnect"], true, "{reply}");
         assert!(reply["error"].is_string());
-        assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text, text);
+        assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text.as_ref(), text);
         assert_eq!(ctx.selections.borrow().get("G").unwrap(), "Before");
         assert_eq!(ctx.mode_override.get(), Some(Mode::Direct));
         assert!(Rc::ptr_eq(&old_state, &ctx.state()));
@@ -209,7 +209,7 @@ fn desktop_vif_failure_retains_pending_and_replays_dirty_cache() {
         let members = group["members"].as_array().unwrap();
         assert!(members.iter().any(|m| m["name"] == "After"), "{groups}");
         assert!(!members.iter().any(|m| m["name"] == "Before"), "{groups}");
-        assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text, text);
+        assert_eq!(ctx.config_source.borrow().as_ref().unwrap().text.as_ref(), text);
     });
     std::fs::remove_file(cache).unwrap();
     std::fs::remove_dir(dir).unwrap();

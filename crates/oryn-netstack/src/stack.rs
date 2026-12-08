@@ -1083,8 +1083,8 @@ mod tests {
             let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
             let tcp_len = total - ihl;
             let mut sum = 0u32;
-            for chunk in pkt[12..20].chunks_exact(2) {
-                sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+            for chunk in pkt[12..20].as_chunks::<2>().0 {
+                sum += u16::from_be_bytes(*chunk) as u32;
             }
             sum += 6u32 + tcp_len as u32;
             (ihl, tcp_len, sum)
@@ -1092,8 +1092,8 @@ mod tests {
             let ihl = 40usize;
             let tcp_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
             let mut sum = 0u32;
-            for chunk in pkt[8..40].chunks_exact(2) {
-                sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+            for chunk in pkt[8..40].as_chunks::<2>().0 {
+                sum += u16::from_be_bytes(*chunk) as u32;
             }
             sum += 6u32 + tcp_len as u32;
             (ihl, tcp_len, sum)

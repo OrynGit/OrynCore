@@ -35,14 +35,14 @@ pub const MAX_CONCURRENT_DNS: usize = 128;
 
 /// 一份运行时配置及其后台任务。重载时整体替换；已建立的 Flow 继续使用旧的。
 pub struct RuntimeState {
-    pub base_config: RuntimeConfig,
+    pub base_config: Arc<RuntimeConfig>,
     pub aux_cancel: tokio::sync::watch::Sender<bool>,
     pub asleep: tokio::sync::watch::Receiver<bool>,
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub compiled_modules_enabled: Vec<bool>,
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub module_compile_warnings: Vec<String>,
-    pub config: RuntimeConfig,
+    pub config: Arc<RuntimeConfig>,
     pub routing: Arc<Routing>,
     pub rule_sets: Arc<RuleSetStore>,
     pub health: Arc<HealthStore>,
@@ -686,22 +686,25 @@ impl EngineCtx {
             #[cfg(feature = "inspection")]
             self.clear_mitm_bypass();
         }
-        let base_config = config.clone();
         let mut config = config;
-        if let Some(settings) = self.maxmind.borrow().as_ref() {
-            config.geoip.url.clone_from(&settings.geoip_db_url);
-            config.geoip.asn_url = Some(settings.asn_db_url.clone());
-            config.geoip.auto_update = true;
-            config.geoip.interval_hours = 168;
-        }
         if let Some(url) = self.options.proxy_test_url.as_deref() {
             // 健康检查 URL 是运行时偏好，不写回订阅文件；所有需要健康检查的组
-            // 统一使用本机设置中的 URL。
+            // 统一使用本机设置中的 URL。因为 `options.proxy_test_url` 在引擎生命周期内不可变，
+            // 提前写入可让 `base_config` 与 `config` 在无 MaxMind / 模块修改时共享同一份 `Arc`。
             for outbound in &mut config.outbounds {
                 if let OutboundKind::Group(group) = &mut outbound.kind {
                     group.health.url = url.to_string();
                 }
             }
+        }
+        let base_config = Arc::new(config);
+        let mut config = Arc::clone(&base_config);
+        if let Some(settings) = self.maxmind.borrow().as_ref() {
+            let cfg = Arc::make_mut(&mut config);
+            cfg.geoip.url.clone_from(&settings.geoip_db_url);
+            cfg.geoip.asn_url = Some(settings.asn_db_url.clone());
+            cfg.geoip.auto_update = true;
+            cfg.geoip.interval_hours = 168;
         }
 
         #[cfg(feature = "inspection")]
@@ -709,24 +712,40 @@ impl EngineCtx {
             let can_reuse_plan =
                 is_reload && plans.is_empty() && base_config.modules == old.base_config.modules;
             if can_reuse_plan {
-                for (spec, &enabled) in config
-                    .modules
-                    .iter_mut()
-                    .zip(&old.compiled_modules_enabled)
-                {
-                    spec.enabled = enabled;
+                let needs_mut = !old.module_compile_warnings.is_empty()
+                    || config
+                        .modules
+                        .iter()
+                        .zip(&old.compiled_modules_enabled)
+                        .any(|(spec, &enabled)| spec.enabled != enabled);
+                if needs_mut {
+                    let cfg = Arc::make_mut(&mut config);
+                    for (spec, &enabled) in cfg
+                        .modules
+                        .iter_mut()
+                        .zip(&old.compiled_modules_enabled)
+                    {
+                        spec.enabled = enabled;
+                    }
+                    cfg.warnings
+                        .extend(old.module_compile_warnings.iter().cloned());
                 }
-                config
-                    .warnings
-                    .extend(old.module_compile_warnings.iter().cloned());
                 (
                     old.http_plan.clone(),
                     old.compiled_modules_enabled.clone(),
                     old.module_compile_warnings.clone(),
                 )
+            } else if config.modules.is_empty() {
+                let limits = self.options.resource_profile.limits();
+                (
+                    Rc::new(HttpPlan::with_max_body(limits.http_max_body)),
+                    Vec::new(),
+                    Vec::new(),
+                )
             } else {
+                let cfg = Arc::make_mut(&mut config);
                 let mut module_compile_warnings = Vec::new();
-                for spec in &mut config.modules {
+                for spec in &mut cfg.modules {
                     let Some(ir) = spec.inline.as_ref().filter(|_| spec.enabled) else {
                         continue;
                     };
@@ -736,7 +755,7 @@ impl EngineCtx {
                             for w in warnings {
                                 let msg = format!("module {label}: {w}");
                                 module_compile_warnings.push(msg.clone());
-                                config.warnings.push(msg);
+                                cfg.warnings.push(msg);
                             }
                         }
                         Err(reason) => {
@@ -746,7 +765,7 @@ impl EngineCtx {
                                 spec.url.as_deref().unwrap_or("inline")
                             );
                             module_compile_warnings.push(msg.clone());
-                            config.warnings.push(msg);
+                            cfg.warnings.push(msg);
                         }
                     }
                 }
@@ -754,7 +773,7 @@ impl EngineCtx {
                 let inspect_limits = limits.inspect_limits();
                 let mut plans = plans.into_iter().peekable();
                 let mut plan = HttpPlan::with_max_body(limits.http_max_body);
-                for (index, spec) in config
+                for (index, spec) in cfg
                     .modules
                     .iter_mut()
                     .enumerate()
@@ -798,13 +817,13 @@ impl EngineCtx {
                                     s
                                 }));
                                 module_compile_warnings.extend(p.warnings.iter().cloned());
-                                config.warnings.extend(p.warnings);
+                                cfg.warnings.extend(p.warnings);
                             }
                             Err(e) => {
                                 spec.enabled = false;
                                 let msg = format!("module disabled; compile failed: {e}");
                                 module_compile_warnings.push(msg.clone());
-                                config.warnings.push(msg);
+                                cfg.warnings.push(msg);
                             }
                         }
                     }
@@ -814,10 +833,10 @@ impl EngineCtx {
                     plan.scripts.truncate(limits.max_scripts);
                     let msg = format!("script count exceeds {}", limits.max_scripts);
                     module_compile_warnings.push(msg.clone());
-                    config.warnings.push(msg);
+                    cfg.warnings.push(msg);
                 }
                 plan.share_jq_programs();
-                let compiled_modules_enabled = config.modules.iter().map(|m| m.enabled).collect();
+                let compiled_modules_enabled = cfg.modules.iter().map(|m| m.enabled).collect();
                 (
                     Rc::new(plan),
                     compiled_modules_enabled,
@@ -828,25 +847,28 @@ impl EngineCtx {
         #[cfg(not(feature = "inspection"))]
         let (compiled_modules_enabled, module_compile_warnings) = {
             if config.mitm.enabled {
-                config.mitm.enabled = false;
-                config
-                    .warnings
+                let cfg = Arc::make_mut(&mut config);
+                cfg.mitm.enabled = false;
+                cfg.warnings
                     .push("MITM is not supported in this build and was ignored".into());
             }
             if config.modules.iter().any(|m| m.enabled) {
-                for m in &mut config.modules {
+                let cfg = Arc::make_mut(&mut config);
+                for m in &mut cfg.modules {
                     m.enabled = false;
                 }
-                config
-                    .warnings
+                cfg.warnings
                     .push("modules are not supported in this build and were ignored".into());
             }
             (vec![false; config.modules.len()], Vec::new())
         };
         #[cfg(feature = "inspection")]
         {
-            if let Err(e) = oryn_config::merge_module_patches(&mut config) {
-                config.warnings.push(e.to_string());
+            if config.modules.iter().any(|m| m.enabled && m.inline.is_some()) {
+                let cfg = Arc::make_mut(&mut config);
+                if let Err(e) = oryn_config::merge_module_patches(cfg) {
+                    cfg.warnings.push(e.to_string());
+                }
             }
             // 模块声明了 MITM 主机却没开 MITM 时，针对 https:// 的重写与脚本不会生效，提示用户。
             if !config.mitm.enabled {
@@ -873,19 +895,26 @@ impl EngineCtx {
                         ));
                     }
                 }
-                config.warnings.extend(needs);
+                if !needs.is_empty() {
+                    Arc::make_mut(&mut config).warnings.extend(needs);
+                }
             }
         }
         #[cfg(feature = "inspection")]
         let mitm_ca = if config.mitm.enabled {
-            self.load_or_reuse_mitm_ca(&mut config.warnings)
+            let mut ca_warnings = Vec::new();
+            let ca = self.load_or_reuse_mitm_ca(&mut ca_warnings);
+            if !ca_warnings.is_empty() {
+                Arc::make_mut(&mut config).warnings.extend(ca_warnings);
+            }
+            ca
         } else {
             None
         };
         for w in &config.warnings {
             warn!("config: {w}");
         }
-        let prev_rules = is_reload.then(|| (&old.config, old.rule_sets.as_ref()));
+        let prev_rules = is_reload.then(|| (old.config.as_ref(), old.rule_sets.as_ref()));
         let store_build = providers::build_store(&config, prev_rules, self.data_dir());
         let store = store_build.store;
         let providers_use_geo = store_build.uses_geoip;
@@ -1134,8 +1163,9 @@ fn empty_state(
     placeholder.dns.fake_ip_range = config.dns.fake_ip_range;
     let store = Arc::new(RuleSetStore::new(&[]));
     let router = Router::new(&placeholder, store.clone(), Arc::new(GeoIp::default()));
+    let placeholder = Arc::new(placeholder);
     RuntimeState {
-        base_config: placeholder.clone(),
+        base_config: Arc::clone(&placeholder),
         aux_cancel: tokio::sync::watch::channel(false).0,
         asleep,
         compiled_modules_enabled: Vec::new(),

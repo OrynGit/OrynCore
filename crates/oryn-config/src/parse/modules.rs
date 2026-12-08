@@ -215,6 +215,9 @@ pub fn mitm(root: &Yaml) -> crate::MitmSpec {
 
 /// 模块规则仍交给同一个配置编译器，不能在 HTTP 数据面新增策略中心。
 pub fn merge(config: &mut crate::RuntimeConfig) -> Result<(), crate::ConfigError> {
+    if !config.modules.iter().any(|m| m.enabled && m.inline.is_some()) {
+        return Ok(());
+    }
     use super::rules;
     use crate::RuleKind;
     let mut b = Builder {

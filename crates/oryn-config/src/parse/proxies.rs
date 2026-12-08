@@ -318,9 +318,9 @@ pub(super) fn parse_one(
                 "grpc" => TransportSpec::Grpc(grpc(p, &name)?),
                 "h2" => TransportSpec::H2(h2_spec(p, &name)?),
                 "http" => TransportSpec::Http(http_spec(p, &name)?),
-                "xhttp" => TransportSpec::XHttp(xhttp_spec(p, &name)?),
-                "kcp" => TransportSpec::Kcp(kcp_spec(p, &name)?),
-                "mekya" => TransportSpec::Mekya(mekya_spec(p, &name)?),
+                "xhttp" => TransportSpec::XHttp(Box::new(xhttp_spec(p, &name)?)),
+                "kcp" => TransportSpec::Kcp(Box::new(kcp_spec(p, &name)?)),
+                "mekya" => TransportSpec::Mekya(Box::new(mekya_spec(p, &name)?)),
                 "quic" => TransportSpec::Quic,
                 _ => unreachable!(),
             };

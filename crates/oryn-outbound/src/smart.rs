@@ -14,8 +14,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-const MAX_RECORDS: usize = 16384;
-const MAX_LEASES: usize = 4096;
+const MAX_RECORDS: usize = 4096;
+const MAX_LEASES: usize = 2048;
 /// 端到端延迟样本上限（毫秒）：长轮询、服务端推送的首字节可能在几十秒后才到，
 /// 不截断会让一次样本长期拖垮滑动平均。与承载拨号超时同量级。
 const MAX_RESPONSE_DELAY_MS: f64 = 3000.0;
@@ -433,7 +433,7 @@ impl Smart {
                 return (format!("service:{id}"), None);
             }
             let site = if self.spec.tuning.site_prior {
-                psl::domain_str(&host)
+                crate::psl::domain_str(&host)
                     .filter(|site| *site != host)
                     .map(|site| format!("site:{site}"))
             } else {
@@ -1169,13 +1169,88 @@ pub fn build(
             .map(|b| format!("{b:02x}"))
             .collect()
     }
-    let deps = crate::LeafDeps {
+    struct SharedLeafDeps {
+        proxy_resolver: Arc<dyn Resolver>,
+        direct_resolver: Arc<dyn Resolver>,
+        direct_dialer: Arc<crate::DirectDialer>,
+        data_dir: Option<std::path::PathBuf>,
+        mieru_sessions: usize,
+    }
+    struct LazyFamilyControl(Arc<std::sync::OnceLock<Arc<dyn Outbound>>>);
+    impl SessionControl for LazyFamilyControl {
+        fn on_config_replaced(&self) {
+            if let Some(c) = self.0.get().and_then(|o| o.session_control()) {
+                c.on_config_replaced();
+            }
+        }
+        fn on_network_changed(&self) {
+            if let Some(c) = self.0.get().and_then(|o| o.session_control()) {
+                c.on_network_changed();
+            }
+        }
+        fn on_sleep(&self) {
+            if let Some(c) = self.0.get().and_then(|o| o.session_control()) {
+                c.on_sleep();
+            }
+        }
+        fn on_wake(&self) {
+            if let Some(c) = self.0.get().and_then(|o| o.session_control()) {
+                c.on_wake();
+            }
+        }
+    }
+    struct LazyFamilyLeaf {
+        tag: String,
+        kind: &'static str,
+        spec: Arc<oryn_config::OutboundSpec>,
+        deps: Arc<SharedLeafDeps>,
+        family: Family,
+        built: Arc<std::sync::OnceLock<Arc<dyn Outbound>>>,
+    }
+    impl LazyFamilyLeaf {
+        fn get_or_init(&self) -> &Arc<dyn Outbound> {
+            self.built.get_or_init(|| {
+                let dialer: Arc<dyn Dialer> = Arc::new(FamilyDialer {
+                    resolver: self.deps.proxy_resolver.clone(),
+                    family: self.family,
+                });
+                let deps = crate::LeafDeps {
+                    proxy_resolver: self.deps.proxy_resolver.clone(),
+                    direct_resolver: self.deps.direct_resolver.clone(),
+                    direct_dialer: self.deps.direct_dialer.clone(),
+                    data_dir: self.deps.data_dir.as_deref(),
+                    mieru_sessions: self.deps.mieru_sessions,
+                };
+                crate::build_leaf(&self.spec, &deps, dialer, Arc::new(oryn_udp::UdpFactory))
+                    .expect("family-capable kinds are leaf outbounds")
+            })
+        }
+    }
+    #[async_trait]
+    impl Outbound for LazyFamilyLeaf {
+        fn tag(&self) -> &str {
+            &self.tag
+        }
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+        fn session_control(&self) -> Option<Arc<dyn SessionControl>> {
+            Some(Arc::new(LazyFamilyControl(self.built.clone())))
+        }
+        async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
+            self.get_or_init().connect_tcp(target).await
+        }
+        async fn bind_udp(&self, first_target: &TargetAddr) -> io::Result<Box<dyn PacketConn>> {
+            self.get_or_init().bind_udp(first_target).await
+        }
+    }
+    let shared_deps = Arc::new(SharedLeafDeps {
         proxy_resolver: ctx.proxy_resolver.clone(),
         direct_resolver: ctx.direct_resolver.clone(),
         direct_dialer: Arc::new(crate::DirectDialer::new(ctx.direct_resolver.clone())),
-        data_dir,
+        data_dir: data_dir.map(std::path::Path::to_path_buf),
         mieru_sessions: ctx.mieru_sessions,
-    };
+    });
     let mut candidates = Vec::new();
     for (&index, outbound) in group.members.iter().zip(members) {
         let spec = &config.outbounds[index];
@@ -1196,6 +1271,9 @@ pub fn build(
             _ => None,
         };
         if precise {
+            // V4/V6 变体共享一份 Arc<OutboundSpec>，按需首次拨号再构造具体叶子出站，
+            // 消除千节点 Smart 组启动时 3× 叶子对象与连接池内存放大。
+            let shared_spec = Arc::new(spec.clone());
             for family in [Family::V4, Family::V6] {
                 if matches!(
                     (group.smart.server_strategy, family),
@@ -1204,14 +1282,14 @@ pub fn build(
                 {
                     continue;
                 }
-                let dialer: Arc<dyn Dialer> = Arc::new(FamilyDialer {
-                    resolver: ctx.proxy_resolver.clone(),
+                let variant: Arc<dyn Outbound> = Arc::new(LazyFamilyLeaf {
+                    tag: outbound.tag().to_string(),
+                    kind: outbound.kind(),
+                    spec: shared_spec.clone(),
+                    deps: shared_deps.clone(),
                     family,
+                    built: Arc::new(std::sync::OnceLock::new()),
                 });
-                // 每个地址族都重新构造一份出站：拨号器限定地址族，连接池 / 复用会话不与其他路径共享。
-                let variant =
-                    crate::build_leaf(spec, &deps, dialer, Arc::new(oryn_udp::UdpFactory))
-                        .expect("family-capable kinds are leaf outbounds");
                 candidates.push(Candidate {
                     node: node.clone(),
                     family,
@@ -1235,20 +1313,18 @@ pub fn build(
             supports_udp: udp_capable(&spec.kind),
         });
     }
-    // 状态键按指纹排序（成员换序仍复用学习状态）；候选本身保持配置顺序，
-    // 分数并列时按配置顺序决胜（OrynCore#55）
+    // 状态键按指纹排序后取 16 字节定长摘要（成员换序仍复用学习状态），
+    // 不在 HealthStore 中常驻整段 ~200 KiB 节点指纹明文串。
     let mut identity_order: Vec<_> = candidates.iter().map(|c| (&c.node, c.family)).collect();
     identity_order.sort_by(|a, b| a.0.cmp(b.0).then((a.1 as u8).cmp(&(b.1 as u8))));
-    let key = format!("{name}:{identity_order:?}");
-    let state = ctx.health.smart.get(key.clone());
+    let key_hash = digest(&[0; 16], &format!("{name}:{identity_order:?}"));
+    let state = ctx.health.smart.get(key_hash.clone());
     state.lock().unwrap().tuning = group.smart.tuning;
     if let Some(dir) = data_dir {
         let mut s = state.lock().unwrap();
         if !s.loaded {
             s.loaded = true;
-            let path = dir
-                .join("smart")
-                .join(format!("{}.json", digest(&[0; 16], &key)));
+            let path = dir.join("smart").join(format!("{key_hash}.json"));
             load(&mut s, &path);
             s.store = Some(path);
         }

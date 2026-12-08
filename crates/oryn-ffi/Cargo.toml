@@ -8,7 +8,7 @@ publish.workspace = true
 
 [lib]
 name = "oryncore"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 oryn-core.workspace = true

@@ -12,9 +12,9 @@ oryn-script.workspace = true
 oryn-jq.workspace = true
 serde_json.workspace = true
 
-fancy-regex = "0.14"
+fancy-regex = { version = "0.14", default-features = false, features = ["std", "perf"] }
 base64.workspace = true
 log.workspace = true
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-brotli = "8"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+brotli-decompressor = "5"
 http.workspace = true

@@ -1970,7 +1970,7 @@ fn xhttp_download_endpoint_inheritance_and_rejections() {
         let TransportSpec::XHttp(x) = stream.transport else {
             panic!()
         };
-        Ok(x)
+        Ok(*x)
     }
     let x = read("server: down.test, port: 8443, servername: cert.test, headers: {}, reuse-settings: {max-connections: 2}").unwrap();
     let d = x.download.unwrap();

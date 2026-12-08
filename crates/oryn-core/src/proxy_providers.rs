@@ -42,10 +42,11 @@ const DEFAULT_USER_AGENT: &str = "clash.meta";
 static DOWNLOAD_LIMIT: Semaphore = Semaphore::const_new(2);
 
 /// 配置原文与检查 overlay：集合更新后用它们重新编译。
+/// 以 `Arc<str>` 共享，避免 `Engine` / `EngineCtx` / 后台刷新任务之间重复拷贝数百 KiB 的原始 YAML。
 #[derive(Clone)]
 pub struct ConfigSource {
-    pub text: String,
-    pub inspection: Option<String>,
+    pub text: std::sync::Arc<str>,
+    pub inspection: Option<std::sync::Arc<str>>,
 }
 
 /// 订阅的流量与到期信息（响应头 `subscription-userinfo`）。
