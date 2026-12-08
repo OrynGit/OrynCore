@@ -345,6 +345,20 @@ impl ConnRegistry {
             .map(|c| view(c))
             .collect()
     }
+
+    /// 按单连接 ID 精确查询（O(log N) 活动表，未命中且 `with_history` 时再查历史队列），
+    /// 避免连接详情页每秒拉取全部 300 条连接。
+    pub fn snapshot_one(&self, id: u64, with_history: bool) -> Option<ConnView> {
+        if let Some(c) = self.map.borrow().get(&id) {
+            return Some(view(c));
+        }
+        if with_history {
+            if let Some(c) = self.history.borrow().iter().rev().find(|c| c.id == id) {
+                return Some(view(c));
+            }
+        }
+        None
+    }
 }
 
 fn unix(t: SystemTime) -> f64 {

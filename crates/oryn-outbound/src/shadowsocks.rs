@@ -101,12 +101,12 @@ impl Outbound for ShadowsocksOutbound {
             return Ok(Box::new(UotConn::new(stream, version, first_target)?));
         }
         let config = self.config()?;
-        let server = with_timeout(
+        let addrs = with_timeout(
             resolve_target(&*self.resolver, &self.server),
             "Shadowsocks UDP resolve",
         )
-        .await?[0];
-        let socket = self.datagrams.bind(server).await?;
+        .await?;
+        let (server, socket) = crate::bind_datagrams_fallback(&*self.datagrams, addrs).await?;
         let mut random = [0; 8];
         SystemRandom::new()
             .fill(&mut random)

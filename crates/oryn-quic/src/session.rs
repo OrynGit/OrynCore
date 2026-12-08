@@ -276,6 +276,35 @@ impl QuicClient {
         (live.epoch == epoch && live.conn.close_reason().is_none()).then(|| live.conn.clone())
     }
 
+    /// 复用现有连接；无可用连接时调用 `resolve` 解析多个候选地址并依次快速回退拨号。
+    pub async fn connection_with_addrs<F, Fut>(
+        &self,
+        resolve: F,
+    ) -> std::io::Result<quinn::Connection>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<(Vec<SocketAddr>, String)>>,
+    {
+        if let Some(conn) = self.live_connection() {
+            return Ok(conn);
+        }
+        let _guard = self.dial.lock().await;
+        if let Some(conn) = self.live_connection() {
+            return Ok(conn);
+        }
+        let (peers, server_name) = resolve().await?;
+        if peers.is_empty() {
+            return Err(std::io::Error::other("no QUIC server address"));
+        }
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        if let Some(live) = self.live.lock().unwrap().as_ref() {
+            if live.epoch == epoch && live.conn.close_reason().is_none() {
+                return Ok(live.conn.clone());
+            }
+        }
+        self.dial_loop(&peers, &server_name, epoch).await
+    }
+
     /// 复用现有连接；只有无可用连接时才调用 `resolve` 解析服务器地址并拨号。
     pub async fn connection_with<F, Fut>(
         &self,
@@ -285,22 +314,11 @@ impl QuicClient {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = std::io::Result<(IpAddr, String, u16)>>,
     {
-        if let Some(conn) = self.live_connection() {
-            return Ok(conn);
-        }
-        let _guard = self.dial.lock().await;
-        if let Some(conn) = self.live_connection() {
-            return Ok(conn);
-        }
-        let (peer_ip, server_name, stable_port) = resolve().await?;
-        let peer = SocketAddr::new(peer_ip, stable_port);
-        let epoch = self.epoch.load(Ordering::Relaxed);
-        if let Some(live) = self.live.lock().unwrap().as_ref() {
-            if live.epoch == epoch && live.conn.close_reason().is_none() {
-                return Ok(live.conn.clone());
-            }
-        }
-        self.dial_loop(peer, &server_name, epoch).await
+        self.connection_with_addrs(|| async {
+            let (ip, name, port) = resolve().await?;
+            Ok((vec![SocketAddr::new(ip, port)], name))
+        })
+        .await
     }
 
     /// 复用现有连接；连接已关闭或经历了网络变化 / 唤醒（epoch 变化）才重新拨号。
@@ -324,22 +342,24 @@ impl QuicClient {
                 return Ok(live.conn.clone());
             }
         }
-        self.dial_loop(peer, server_name, epoch).await
+        self.dial_loop(&[peer], server_name, epoch).await
     }
 
     async fn dial_loop(
         &self,
-        peer: SocketAddr,
+        peers: &[SocketAddr],
         server_name: &str,
         epoch: u64,
     ) -> std::io::Result<quinn::Connection> {
         let mut epoch_rx = self.epoch_tx.subscribe();
         let mut delay = Duration::from_secs(1);
         let mut last = std::io::Error::other("quic connect failed");
-        for attempt in 0..3 {
+        let attempts = peers.len().clamp(3, 4);
+        for attempt in 0..attempts {
             if self.epoch.load(Ordering::Relaxed) != epoch {
                 return Err(std::io::Error::other("quic connect cancelled"));
             }
+            let peer = peers[attempt % peers.len()];
             let dial = self.dial_once(peer, server_name, epoch);
             let outcome = tokio::select! {
                 biased;
@@ -352,8 +372,12 @@ impl QuicClient {
                 Ok(conn) => return Ok(conn),
                 Err(err) => {
                     last = err;
-                    if attempt == 2 {
+                    if attempt + 1 == attempts {
                         break;
+                    }
+                    // 还有未尝试的候选 IP 时立即切换，避免等 1s 退避；回到已试过的地址才退避。
+                    if attempt + 1 < peers.len() {
+                        continue;
                     }
                     tokio::select! {
                         biased;

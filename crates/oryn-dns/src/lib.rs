@@ -1401,13 +1401,41 @@ impl DnsEngine {
         // 这些地址都由本机直接拨号：物理网络没有 IPv6 时 AAAA 结果只会得到 No route to host。
         let local_ipv6 = self.local_ipv6.load(Ordering::Relaxed)
             && self.network.read().unwrap().ipv6 != Some(false);
-        let ((v4, v4_err), (v6, v6_err)) = if policy & 1 != 0 && self.rt().spec.ipv6 && local_ipv6 {
-            tokio::join!(lookup(TYPE_A), lookup(TYPE_AAAA))
-        } else {
-            (lookup(TYPE_A).await, (Vec::new(), None))
-        };
+        let prefer_v6 = policy & 3 == 3;
+        let ((v4, v4_err), (v6, v6_err), timed_out_partial) =
+            if policy & 1 != 0 && self.rt().spec.ipv6 && local_ipv6 {
+                // RFC 8305：并发查 A 与 AAAA；任一族先返回有效 IP 后，最多再等另一族 50ms 宽限期，
+                // 避免慢/丢包的单族响应拖慢整条建连尾延迟。
+                const GRACE: Duration = Duration::from_millis(50);
+                let mut f4 = std::pin::pin!(lookup(TYPE_A));
+                let mut f6 = std::pin::pin!(lookup(TYPE_AAAA));
+                tokio::select! {
+                    r4 = &mut f4 => {
+                        if !r4.0.is_empty() {
+                            match tokio::time::timeout(GRACE, f6).await {
+                                Ok(r6) => (r4, r6, false),
+                                Err(_) => (r4, (Vec::new(), None), true),
+                            }
+                        } else {
+                            (r4, f6.await, false)
+                        }
+                    }
+                    r6 = &mut f6 => {
+                        if !r6.0.is_empty() {
+                            match tokio::time::timeout(GRACE, f4).await {
+                                Ok(r4) => (r4, r6, false),
+                                Err(_) => ((Vec::new(), None), r6, true),
+                            }
+                        } else {
+                            (f4.await, r6, false)
+                        }
+                    }
+                }
+            } else {
+                (lookup(TYPE_A).await, (Vec::new(), None), false)
+            };
         let failure = v4_err.or(v6_err);
-        let ips: Vec<_> = if policy & 3 == 3 {
+        let ips: Vec<_> = if prefer_v6 {
             v6.into_iter().chain(v4).collect()
         } else {
             v4.into_iter().chain(v6).collect()
@@ -1419,15 +1447,16 @@ impl DnsEngine {
                 format!("cannot resolve {host}{}", reason.unwrap_or_default()),
             ));
         }
-        // 只有一个地址族查询失败时结果不完整，不缓存，下次重新查询。
+        // 只有一个地址族查询失败或超时截断时结果不完整，不缓存，下次重新查询。
         // 带设置快照的键防止热更新前的在途查询污染新偏好的缓存。
-        if failure.is_none() {
+        if failure.is_none() && !timed_out_partial {
             self.host_store(cache_key, ips.clone());
         }
         Ok(ips)
     }
 
     /// 只用引导 DNS 解析（加密 DNS 服务器自身的域名）。
+    /// 并发查询全部引导服务器与地址族，优先返回有效 A/AAAA 结果以压缩冷启动尾延迟。
     async fn bootstrap_resolve(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         let host = oryn_config::normalize_domain(host);
         let key = format!("b:{host}");
@@ -1435,8 +1464,6 @@ impl DnsEngine {
             return Ok(ips);
         }
         let rt = self.rt();
-        let mut last = io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"));
-        // 本机没有 IPv6 或配置关闭 IPv6 时不查 AAAA（与本机拨号用的解析一致）。
         let allow_v6 = rt.spec.ipv6
             && self.local_ipv6.load(Ordering::Relaxed)
             && self.network.read().unwrap().ipv6 != Some(false);
@@ -1445,40 +1472,107 @@ impl DnsEngine {
         } else {
             &[TYPE_A]
         };
+        type BootFut<'a> = std::pin::Pin<
+            Box<dyn std::future::Future<Output = (u16, io::Result<Vec<IpAddr>>)> + Send + 'a>,
+        >;
+        let mut futs: Vec<Option<BootFut<'_>>> = Vec::new();
         for &qtype in qtypes {
             for server in &rt.spec.bootstrap {
-                let query = wire::build_query(self.alloc_id(), &host, qtype);
                 let Some(ip) = server.host_ip() else { continue };
-                // 引导服务器必然是 IP，复用连接（DoT / DoH / DoQ 不必每次重新握手）。
                 let client_key = format!("{}|DIRECT", server.raw);
                 let cached = self.clients.lock().unwrap().get(&client_key).cloned();
                 let client = match cached {
                     Some(c) => c,
                     None => self.client_at(client_key, server, Via::Direct, ip, &rt),
                 };
-                match client.exchange(&query).await {
-                    Ok(resp) => {
-                        match wire::parse_answer(&resp) {
-                            Some(a) if !a.ips.is_empty() => {
-                                self.host_store(key, a.ips.clone());
-                                return Ok(a.ips);
+                let query = wire::build_query(self.alloc_id(), &host, qtype);
+                let raw = server.raw.clone();
+                let h = host.clone();
+                futs.push(Some(Box::pin(async move {
+                    let res = match client.exchange(&query).await {
+                        Ok(resp) => match wire::parse_answer(&resp) {
+                            Some(a) if !a.ips.is_empty() => Ok(a.ips),
+                            Some(a) if a.rcode == 0 || a.rcode == wire::RCODE_NXDOMAIN => {
+                                Ok(Vec::new())
                             }
-                            // NOERROR / NXDOMAIN 是确定的「该类型没有记录」，换下一种类型；
-                            // SERVFAIL 等错误码或无法解析的应答换下一台引导服务器。
-                            Some(a) if a.rcode == 0 || a.rcode == 3 => break,
-                            _ => {
-                                last = io::Error::other(format!(
-                                    "bootstrap {} returned an error for {host}",
-                                    server.raw
-                                ))
-                            }
-                        }
-                    }
-                    Err(e) => last = e,
-                }
+                            _ => Err(io::Error::other(format!(
+                                "bootstrap {raw} returned an error for {h}"
+                            ))),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    (qtype, res)
+                })));
             }
         }
-        Err(last)
+        if futs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("cannot resolve {host}"),
+            ));
+        }
+        let mut last = io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"));
+        let mut v6_fallback: Option<Vec<IpAddr>> = None;
+        let mut grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut remaining = futs.len();
+        let mut pending_v4 = futs.len() / qtypes.len();
+        let resolved = std::future::poll_fn(|cx| {
+            for slot in &mut futs {
+                let Some(fut) = slot.as_mut() else { continue };
+                if let std::task::Poll::Ready((qtype, res)) = fut.as_mut().poll(cx) {
+                    *slot = None;
+                    remaining -= 1;
+                    if qtype == TYPE_A {
+                        pending_v4 = pending_v4.saturating_sub(1);
+                    }
+                    match res {
+                        Ok(ips) if !ips.is_empty() => {
+                            if qtype == TYPE_A || pending_v4 == 0 {
+                                let mut out = ips;
+                                if let Some(v6) = v6_fallback.take() {
+                                    out.extend(v6);
+                                }
+                                return std::task::Poll::Ready(Ok(out));
+                            }
+                            // 先拿到 AAAA：最多等 A 50ms，尽量把 IPv4 一并带回。
+                            v6_fallback = Some(ips);
+                            if grace.is_none() {
+                                grace = Some(Box::pin(tokio::time::sleep(
+                                    Duration::from_millis(50),
+                                )));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => last = e,
+                    }
+                }
+            }
+            if let Some(ips) = v6_fallback.as_ref() {
+                if pending_v4 == 0 {
+                    return std::task::Poll::Ready(Ok(ips.clone()));
+                }
+                if let Some(g) = grace.as_mut() {
+                    if std::future::Future::poll(g.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(Ok(ips.clone()));
+                    }
+                }
+            }
+            if remaining == 0 {
+                return std::task::Poll::Ready(Err(std::mem::replace(
+                    &mut last,
+                    io::Error::new(io::ErrorKind::NotFound, "cannot resolve"),
+                )));
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        match resolved {
+            Ok(ips) => {
+                self.host_store(key, ips.clone());
+                Ok(ips)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn host_cached(&self, key: &str) -> Option<Vec<IpAddr>> {

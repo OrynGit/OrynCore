@@ -11,7 +11,7 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
-use crate::{resolve_target, with_timeout, BoxStream, Dialer, Outbound, PacketConn, Resolver};
+use crate::{resolve_target, BoxStream, Dialer, Outbound, PacketConn, Resolver};
 
 /// 系统 TCP socket 拨号器。
 pub struct DirectDialer {
@@ -32,17 +32,8 @@ impl DirectDialer {
 impl Dialer for DirectDialer {
     async fn dial_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
         let addrs = resolve_target(&*self.resolver, target).await?;
-        let mut last = None;
-        for a in addrs {
-            match with_timeout(oryn_udp::iface::connect_tcp(a), "connect").await {
-                Ok(s) => {
-                    let _ = s.set_nodelay(true);
-                    return Ok(Box::new(s));
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| io::Error::other("no usable address")))
+        let s = crate::dial_happy_eyeballs(addrs).await?;
+        Ok(Box::new(s))
     }
 }
 

@@ -9,8 +9,17 @@ use oryn_router::{DomainSource, FlowContext, HttpRequestInfo};
 use oryn_sniff::{sniff_http, sniff_tls, Head, QuicSniffer, Sniff};
 use tokio::io::AsyncBufReadExt;
 
-/// 等待首包的最长时间。
-pub const SNIFF_TIMEOUT: Duration = Duration::from_millis(300);
+/// 等待首包的最长时间（收紧至 150ms，减少非 HTTP/TLS 连接的嗅探尾延迟）。
+pub const SNIFF_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// 已知服务端先发协议端口（SSH / SMTP / POP3 / IMAP / MySQL / PostgreSQL / Redis）：
+/// 客户端在收到服务端 banner 前不会发首包，跳过嗅探可直降 150-300 ms 建连延迟。
+fn is_server_first_port(port: u16) -> bool {
+    matches!(
+        port,
+        22 | 25 | 110 | 143 | 465 | 587 | 993 | 995 | 3306 | 5432 | 6379
+    )
+}
 /// 嗅探最多读取的字节数。
 pub const SNIFF_MAX: usize = 16 * 1024;
 /// QUIC 嗅探最多缓存的数据报个数。
@@ -125,6 +134,9 @@ pub async fn sniff_tcp(
     flow: &FlowContext,
 ) -> (Option<Sniffed>, Vec<u8>) {
     let port = flow.destination.port();
+    if is_server_first_port(port) {
+        return (None, Vec::new());
+    }
     let (tls, http) = (spec.tls.applies(port), spec.http.applies(port));
     if !(tls || http) || !eligible(spec, flow) {
         return (None, Vec::new());

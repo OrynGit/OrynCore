@@ -356,7 +356,7 @@ where
         .await
 }
 
-/// 代理 TLS：带证书固定值的配置不进入全局缓存，避免配置重载积累。
+/// 代理 TLS：带证书固定值的配置使用有界缓存（最多 16 项），兼顾 TLS 1.3 会话复用与内存有界。
 pub async fn connect_pinned<S>(
     stream: S,
     host: &str,
@@ -369,10 +369,27 @@ where
 {
     let config = match fingerprint {
         None => client_config(alpn, skip_verify)?,
-        Some(pin) => Arc::new(
-            build_config(alpn, skip_verify, Versions::Default, Some(pin), None)
-                .map_err(io::Error::other)?,
-        ),
+        Some(pin) => {
+            type PinKey = (Vec<Vec<u8>>, bool, [u8; 32]);
+            static PIN_CACHE: OnceLock<Mutex<HashMap<PinKey, Arc<ClientConfig>>>> = OnceLock::new();
+            let key: PinKey = (alpn.iter().map(|p| p.to_vec()).collect(), skip_verify, pin);
+            let cache = PIN_CACHE.get_or_init(Default::default);
+            let hit = cache.lock().unwrap().get(&key).cloned();
+            if let Some(c) = hit {
+                c
+            } else {
+                let built = Arc::new(
+                    build_config(alpn, skip_verify, Versions::Default, Some(pin), None)
+                        .map_err(io::Error::other)?,
+                );
+                let mut guard = cache.lock().unwrap();
+                if guard.len() >= 16 {
+                    guard.clear();
+                }
+                guard.insert(key, built.clone());
+                built
+            }
+        }
     };
     tokio_rustls::TlsConnector::from(config)
         .connect(server_name(host)?, stream)
@@ -451,31 +468,71 @@ where
         Versions::Default
     };
     let auth: reality::AuthKey = Default::default();
-    let inner: Arc<dyn ServerCertVerifier> = if reality {
-        Arc::new(reality::RealityVerifier {
+    let mut config = if !reality {
+        // 非 Reality 浏览器指纹的基础 ClientConfig（不含单连接 BrowserHello 状态）按参数缓存，
+        // 避免每条代理连接重建 builder 与 verifier。
+        type BrowserKey = (String, bool, Option<[u8; 32]>, Vec<Vec<u8>>);
+        static BROWSER_CACHE: OnceLock<Mutex<HashMap<BrowserKey, ClientConfig>>> = OnceLock::new();
+        let alpn_vec: Vec<Vec<u8>> = if spec.alpn.is_empty() {
+            browser::default_alpn(profile)
+        } else {
+            spec.alpn.iter().map(|a| a.as_bytes().to_vec()).collect()
+        };
+        let key: BrowserKey = (
+            profile.to_string(),
+            spec.skip_cert_verify,
+            spec.fingerprint,
+            alpn_vec.clone(),
+        );
+        let cache = BROWSER_CACHE.get_or_init(Default::default);
+        let hit = cache.lock().unwrap().get(&key).cloned();
+        if let Some(base) = hit {
+            base
+        } else {
+            let inner: Arc<dyn ServerCertVerifier> = if spec.skip_cert_verify {
+                Arc::new(NoVerify(provider.clone()))
+            } else {
+                cached_system_verifier(provider.clone(), false).map_err(io::Error::other)?
+            };
+            let verifier: Arc<dyn ServerCertVerifier> = match spec.fingerprint {
+                Some(fingerprint) => Arc::new(PinnedVerifier { inner, fingerprint }),
+                None => inner,
+            };
+            let mut built = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(protocol_versions(versions))
+                .map_err(io::Error::other)?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            built.cert_compressors.clear();
+            built.resumption = rustls::client::Resumption::disabled();
+            built.alpn_protocols = alpn_vec;
+            let mut guard = cache.lock().unwrap();
+            if guard.len() >= 32 {
+                guard.clear();
+            }
+            guard.insert(key, built.clone());
+            built
+        }
+    } else {
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(reality::RealityVerifier {
             auth: auth.clone(),
             signatures: NoVerify(provider.clone()),
-        })
-    } else if spec.skip_cert_verify {
-        Arc::new(NoVerify(provider.clone()))
-    } else {
-        cached_system_verifier(provider.clone(), false).map_err(io::Error::other)?
-    };
-    let verifier: Arc<dyn ServerCertVerifier> = match spec.fingerprint {
-        Some(fingerprint) => Arc::new(PinnedVerifier { inner, fingerprint }),
-        None => inner,
-    };
-    let mut config = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(protocol_versions(versions))
-        .map_err(io::Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
-    config.alpn_protocols = if spec.alpn.is_empty() {
-        browser::default_alpn(profile)
-    } else {
-        spec.alpn.iter().map(|a| a.as_bytes().to_vec()).collect()
+        });
+        let mut built = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(protocol_versions(versions))
+            .map_err(io::Error::other)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        built.cert_compressors.clear();
+        built.resumption = rustls::client::Resumption::disabled();
+        built.alpn_protocols = if spec.alpn.is_empty() {
+            browser::default_alpn(profile)
+        } else {
+            spec.alpn.iter().map(|a| a.as_bytes().to_vec()).collect()
+        };
+        built
     };
     config.oryn_client_hello = Some(Arc::new(browser::BrowserHello::new(
         profile,

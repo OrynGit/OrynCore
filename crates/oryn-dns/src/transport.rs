@@ -52,6 +52,7 @@ pub struct Client {
     /// 服务器只协商出 HTTP/1.1。
     http1: AtomicBool,
     quic: Mutex<Option<(quinn::Endpoint, quinn::Connection)>>,
+    quic_dial: tokio::sync::Mutex<()>,
     h3: Mutex<Option<H3Send>>,
 }
 
@@ -70,6 +71,7 @@ impl Client {
             h2: Mutex::new(None),
             http1: AtomicBool::new(false),
             quic: Mutex::new(None),
+            quic_dial: tokio::sync::Mutex::new(()),
             h3: Mutex::new(None),
         }
     }
@@ -290,7 +292,7 @@ impl Client {
         Ok(resp.body)
     }
 
-    async fn quic_conn(&self, alpn: &[u8]) -> io::Result<quinn::Connection> {
+    async fn quic_conn_locked(&self, alpn: &[u8]) -> io::Result<quinn::Connection> {
         if let Some((_, c)) = self.quic.lock().unwrap().as_ref() {
             if c.close_reason().is_none() {
                 return Ok(c.clone());
@@ -340,6 +342,17 @@ impl Client {
             old_ep.close(0u32.into(), b"replaced");
         }
         Ok(conn)
+    }
+
+    async fn quic_conn(&self, alpn: &[u8]) -> io::Result<quinn::Connection> {
+        if let Some((_, c)) = self.quic.lock().unwrap().as_ref() {
+            if c.close_reason().is_none() {
+                return Ok(c.clone());
+            }
+        }
+        // 单飞建连锁：并发 A/AAAA 查询共享同一条 QUIC 连接，避免两条并发握手互相 replace/close 杀掉在途流。
+        let _dial = self.quic_dial.lock().await;
+        self.quic_conn_locked(alpn).await
     }
 
     fn clear_quic(&self) {
@@ -409,14 +422,24 @@ impl Client {
             }
             self.clear_quic();
         }
-        let conn = self.quic_conn(oryn_tls::ALPN_H3).await?;
-        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
-            .await
-            .map_err(io_err)?;
-        tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-        *self.h3.lock().unwrap() = Some(send.clone());
+        let send = {
+            // 单飞初始化 HTTP/3 会话：防止并发 A/AAAA 在同一 QUIC 连接上重复开控制流触发 H3_STREAM_CREATION_ERROR。
+            let _dial = self.quic_dial.lock().await;
+            let hit = self.h3.lock().unwrap().clone();
+            if let Some(send) = hit {
+                send
+            } else {
+                let conn = self.quic_conn_locked(oryn_tls::ALPN_H3).await?;
+                let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
+                    .await
+                    .map_err(io_err)?;
+                tokio::spawn(async move {
+                    let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+                });
+                *self.h3.lock().unwrap() = Some(send.clone());
+                send
+            }
+        };
         let r = self.doh3_on(send, query).await;
         if r.is_err() {
             self.clear_quic();

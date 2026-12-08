@@ -320,19 +320,33 @@ async fn open_flow(
         TargetAddr::Domain(_, port) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), *port),
     };
     let mut flow = FlowContext::new(ctx.next_id(), Network::Tcp, source, destination);
+    let mut need_ip = false;
     if let TargetAddr::Domain(domain, _) = target {
         flow.set_domain(domain.clone(), DomainSource::Explicit);
-        if state.router().needs_ip_resolution(&flow) {
-            if let Ok(ips) = ctx.dns.resolve_direct_target(domain).await {
-                if let Some(ip) = ips.into_iter().next() {
-                    flow.destination.set_ip(ip);
+        need_ip = true;
+    }
+    let mut cursor = 0usize;
+    let decision = loop {
+        match state.router().eval_from(&flow, cursor, need_ip, true, true) {
+            oryn_router::RouteStep::Decided(d) => break d,
+            oryn_router::RouteStep::NeedIp(idx) => {
+                cursor = idx;
+                need_ip = false;
+                if let TargetAddr::Domain(domain, _) = target {
+                    if let Ok(ips) = ctx.dns.resolve_direct_target(domain).await {
+                        if let Some(ip) = ips.into_iter().next() {
+                            flow.destination.set_ip(ip);
+                        }
+                    }
                 }
             }
+            oryn_router::RouteStep::NeedPayload(_) | oryn_router::RouteStep::NeedPackage(_) => {
+                unreachable!("local proxy passes has_payload=true, has_package=true")
+            }
         }
-    }
-    let decision = state.router().route(&flow);
+    };
     flow.route = Some(decision);
-    let rule = state.router().rule_text(decision.rule);
+    let rule = state.router().rule_text_for(decision.rule, &flow);
     let start = state.routing.outbounds[decision.outbound].clone();
     let resolved = resolve(
         &start,

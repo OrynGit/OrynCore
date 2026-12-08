@@ -8,7 +8,7 @@
 //! 只有第一条记录带初始填充（256–511 字节），填充按载荷密文的 0/1 比例生成，并与密文按偶数下标交换。
 //! 每次写入的分块上限从约 1400 字节起，31 秒内连续写入时每次增加 1421，直到 0x3fff。
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, BytesMut};
 use rand::RngCore;
@@ -21,14 +21,7 @@ const FIRST_RECORD_OVERHEAD: usize = 55;
 const RESET_RECORD_OVERHEAD: usize = 39;
 const INITIAL_PADDING_MIN: usize = 0x100;
 const INITIAL_PADDING_SPAN: usize = 0x100;
-const RESET_INTERVAL: u64 = 31;
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+const RESET_INTERVAL: Duration = Duration::from_secs(31);
 
 fn fill_random(buf: &mut [u8]) {
     SNELL_RNG.with(|rng| rng.borrow_mut().fill_bytes(buf));
@@ -40,7 +33,7 @@ pub(crate) struct Writer {
     salt_sent: bool,
     initial_padding: usize,
     payload_limit: usize,
-    last_write: u64,
+    last_write: Option<Instant>,
 }
 
 impl Writer {
@@ -53,25 +46,24 @@ impl Writer {
             salt_sent: false,
             initial_padding: INITIAL_PADDING_MIN + (r % INITIAL_PADDING_SPAN),
             payload_limit: 0,
-            last_write: 0,
+            last_write: None,
         })
     }
 
-    fn limit_for(&self, now: u64) -> usize {
+    fn limit_for(&self, now: Instant) -> usize {
         if !self.salt_sent {
             return FRAME_SIZE - FIRST_RECORD_OVERHEAD - self.initial_padding;
         }
-        if self.last_write != 0
-            && now.saturating_sub(self.last_write) < RESET_INTERVAL
-            && self.payload_limit > 0
-        {
-            return self.payload_limit;
+        if let Some(prev) = self.last_write {
+            if now.saturating_duration_since(prev) < RESET_INTERVAL && self.payload_limit > 0 {
+                return self.payload_limit;
+            }
         }
         FRAME_SIZE - RESET_RECORD_OVERHEAD
     }
 
-    fn advance(&mut self, limit: usize, now: u64) {
-        self.last_write = now;
+    fn advance(&mut self, limit: usize, now: Instant) {
+        self.last_write = Some(now);
         self.payload_limit = if limit < MAX_PAYLOAD {
             (limit + FRAME_SIZE - RESET_RECORD_OVERHEAD).min(MAX_PAYLOAD)
         } else {
@@ -88,7 +80,7 @@ impl Writer {
     }
 
     pub(crate) fn stream(&mut self, mut data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        let now = now_unix();
+        let now = Instant::now();
         let limit = self.limit_for(now);
         self.advance(limit, now);
         while !data.is_empty() {
@@ -102,7 +94,7 @@ impl Writer {
 
     /// UDP：整包一条记录；超过当前分块上限的包按 sing-snell 的行为拒绝。
     pub(super) fn packet(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        let now = now_unix();
+        let now = Instant::now();
         let limit = self.limit_for(now);
         if data.len() > limit {
             return Err(io::Error::new(
@@ -116,7 +108,7 @@ impl Writer {
     }
 
     pub(super) fn zero(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        let now = now_unix();
+        let now = Instant::now();
         let limit = self.limit_for(now);
         self.advance(limit, now);
         self.record(&[], 0, out)

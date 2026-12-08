@@ -65,9 +65,31 @@ impl std::fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
+enum CommandReply {
+    Json(String),
+    Value(Value),
+}
+
+impl CommandReply {
+    fn into_json(self) -> String {
+        match self {
+            CommandReply::Json(s) => s,
+            CommandReply::Value(v) => v.to_string(),
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            CommandReply::Value(v) => v,
+            CommandReply::Json(s) => serde_json::from_str(&s)
+                .unwrap_or_else(|e| json!({ "error": format!("command serialize failed: {e}") })),
+        }
+    }
+}
+
 enum Msg {
     Packets(Vec<Vec<u8>>, usize),
-    Command(Value, std_mpsc::SyncSender<Value>),
+    Command(Value, std_mpsc::SyncSender<CommandReply>),
 }
 
 struct Running {
@@ -133,15 +155,21 @@ impl EngineHandle {
         }
     }
 
-    /// 执行一条需要事件循环的控制命令。
-    fn command(&self, req: Value) -> Value {
+    /// 执行一条需要事件循环的控制命令，返回原始回复（支持直出 JSON 字符串）。
+    fn command_reply(&self, req: Value) -> CommandReply {
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         if self.tx.try_send(Msg::Command(req, reply_tx)).is_err() {
-            return json!({ "error": "engine is busy" });
+            return CommandReply::Value(json!({ "error": "engine is busy" }));
         }
         reply_rx
             .recv_timeout(COMMAND_TIMEOUT)
-            .unwrap_or_else(|_| json!({ "error": "command timed out" }))
+            .unwrap_or_else(|_| CommandReply::Value(json!({ "error": "command timed out" })))
+    }
+
+    /// 执行一条需要事件循环的控制命令。
+    #[cfg(test)]
+    fn command(&self, req: Value) -> Value {
+        self.command_reply(req).into_value()
     }
 }
 
@@ -365,18 +393,31 @@ pub fn run_command(handle: Option<&EngineHandle>, request: &[u8]) -> Value {
     run_command_value(handle, req)
 }
 
+/// 执行控制命令并直接返回序列化 JSON 字符串（供 FFI 避免热路径构造 `serde_json::Value` 树）。
+pub fn run_command_json(handle: Option<&EngineHandle>, request: &[u8]) -> String {
+    let req: Value = match serde_json::from_slice(request) {
+        Ok(v) => v,
+        Err(e) => return json!({ "error": format!("invalid command JSON: {e}") }).to_string(),
+    };
+    run_command_reply(handle, req).into_json()
+}
+
 fn run_command_value(handle: Option<&EngineHandle>, req: Value) -> Value {
+    run_command_reply(handle, req).into_value()
+}
+
+fn run_command_reply(handle: Option<&EngineHandle>, req: Value) -> CommandReply {
     match req.get("cmd").and_then(Value::as_str) {
-        Some("version") => return json!({ "version": crate::VERSION }),
+        Some("version") => return CommandReply::Value(json!({ "version": crate::VERSION })),
         Some("logs") => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-            return json!({ "logs": logging::recent(limit) });
+            return CommandReply::Value(json!({ "logs": logging::recent(limit) }));
         }
         _ => {}
     }
     match handle {
-        Some(h) => h.command(req),
-        None => json!({ "error": "engine is not running" }),
+        Some(h) => h.command_reply(req),
+        None => CommandReply::Value(json!({ "error": "engine is not running" })),
     }
 }
 
@@ -592,7 +633,7 @@ async fn event_loop(
                     }
                     Some(Msg::Command(req, reply)) => {
                         let is_pressure = req["cmd"] == "pressure";
-                        dispatch_command(&ctx, req, reply);
+                        dispatch_command_reply(&ctx, req, reply);
                         if is_pressure {
                             trim_utun_for_pressure(utun.as_mut(), ctx.admission.pressure(), &ctx.stack);
                         }
@@ -889,14 +930,188 @@ fn parse_pressure(req: &Value) -> Result<crate::admission::PressureLevel, &'stat
 static RELOAD_COMPILE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
 
+const MAX_RELOAD_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RELOAD_INSPECTION_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_capped_utf8(path: &str, max_bytes: u64, label: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("cannot read {label}: {e}"))?;
+    if meta.len() > max_bytes {
+        return Err(format!("{label} exceeds size limit"));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {label}: {e}"))
+}
+
+enum ReloadInput {
+    Inline(String),
+    Path(String),
+}
+
+impl ReloadInput {
+    fn load(self, max_bytes: u64, label: &str) -> Result<String, String> {
+        match self {
+            ReloadInput::Inline(s) => Ok(s),
+            ReloadInput::Path(p) => read_capped_utf8(&p, max_bytes, label),
+        }
+    }
+}
+
+fn parse_reload_inputs(req: &Value) -> Result<(ReloadInput, Option<ReloadInput>), String> {
+    let config = if let Some(text) = req.get("config").and_then(Value::as_str) {
+        ReloadInput::Inline(text.to_owned())
+    } else if let Some(path) = req.get("config_path").and_then(Value::as_str) {
+        ReloadInput::Path(path.to_owned())
+    } else {
+        return Err("reload requires config (YAML text) or config_path".into());
+    };
+    let overlay = req
+        .get("inspection_config")
+        .and_then(Value::as_str)
+        .map(|text| ReloadInput::Inline(text.to_owned()))
+        .or_else(|| {
+            req.get("inspection_config_path")
+                .and_then(Value::as_str)
+                .map(|path| ReloadInput::Path(path.to_owned()))
+        });
+    Ok((config, overlay))
+}
+
+#[derive(serde::Serialize)]
+struct ConnectionsReply {
+    connections: Vec<crate::stats::ConnView>,
+}
+
+#[derive(serde::Serialize)]
+struct MemberReply {
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    delay: Option<u32>,
+    tested: bool,
+    udp_delay: Option<u32>,
+    udp_tested: bool,
+    checked_at: Option<u64>,
+    udp_checked_at: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct GroupReply {
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    now: Option<String>,
+    test_url: String,
+    members: Vec<MemberReply>,
+}
+
+#[derive(serde::Serialize)]
+struct GroupsReply {
+    groups: Vec<GroupReply>,
+}
+
+fn build_connections_reply(ctx: &Rc<EngineCtx>, req: &Value) -> ConnectionsReply {
+    let state = ctx.state();
+    let with_history = req.get("history").and_then(Value::as_bool).unwrap_or(false);
+    let mut connections = if let Some(id) = req.get("id").and_then(Value::as_u64) {
+        ctx.conns
+            .snapshot_one(id, with_history)
+            .into_iter()
+            .collect()
+    } else {
+        let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+        ctx.conns.snapshot(limit, with_history)
+    };
+    if !connections.is_empty() {
+        let servers: std::collections::HashMap<&str, Option<&oryn_config::TargetAddr>> = state
+            .config
+            .outbounds
+            .iter()
+            .map(|o| (o.name.as_str(), o.kind.server_addr()))
+            .collect();
+        for connection in &mut connections {
+            connection.server = servers
+                .get(connection.outbound.as_str())
+                .copied()
+                .flatten()
+                .map(ToString::to_string);
+        }
+    }
+    ConnectionsReply { connections }
+}
+
+fn build_groups_reply(ctx: &Rc<EngineCtx>) -> GroupsReply {
+    let state = ctx.state();
+    let groups: Vec<GroupReply> = state
+        .routing
+        .outbounds
+        .iter()
+        .filter_map(|o| o.as_group().map(|g| g.status()))
+        .map(|g| GroupReply {
+            name: g.name,
+            kind: g.kind,
+            now: g.now,
+            test_url: g.test_url,
+            members: g
+                .members
+                .into_iter()
+                .map(|m| MemberReply {
+                    name: m.name,
+                    kind: m.kind,
+                    delay: m.delay_ms,
+                    tested: m.tested,
+                    udp_delay: m.udp_delay_ms,
+                    udp_tested: m.udp_tested,
+                    checked_at: m.checked_at_ms,
+                    udp_checked_at: m.udp_checked_at_ms,
+                })
+                .collect(),
+        })
+        .collect();
+    GroupsReply { groups }
+}
+
+#[cfg(test)]
 fn dispatch_command(ctx: &Rc<EngineCtx>, req: Value, reply: std_mpsc::SyncSender<Value>) {
+    let (tx, rx) = std_mpsc::sync_channel(1);
+    dispatch_command_reply(ctx, req, tx);
+    if let Ok(r) = rx.try_recv() {
+        let _ = reply.send(r.into_value());
+    } else {
+        std::thread::spawn(move || {
+            if let Ok(r) = rx.recv() {
+                let _ = reply.send(r.into_value());
+            }
+        });
+    }
+}
+
+fn dispatch_command_reply(ctx: &Rc<EngineCtx>, req: Value, reply: std_mpsc::SyncSender<CommandReply>) {
+    match req.get("cmd").and_then(Value::as_str) {
+        Some("connections") => {
+            let out = serde_json::to_string(&build_connections_reply(ctx, &req))
+                .map(CommandReply::Json)
+                .unwrap_or_else(|e| CommandReply::Value(json!({ "error": e.to_string() })));
+            let _ = reply.send(out);
+            return;
+        }
+        Some("groups") => {
+            let out = serde_json::to_string(&build_groups_reply(ctx))
+                .map(CommandReply::Json)
+                .unwrap_or_else(|e| CommandReply::Value(json!({ "error": e.to_string() })));
+            let _ = reply.send(out);
+            return;
+        }
+        _ => {}
+    }
     if !ctx.desktop_reload_compile() || req["cmd"] != "reload" {
-        let _ = reply.send(handle_command(ctx, &req));
+        let _ = reply.send(CommandReply::Value(handle_command(ctx, &req)));
         return;
     }
-    let Some(text) = req.get("config").and_then(Value::as_str) else {
-        let _ = reply.send(json!({"error": "reload requires config (YAML text)"}));
-        return;
+    let (config_input, overlay_input) = match parse_reload_inputs(&req) {
+        Ok(v) => v,
+        Err(msg) => {
+            let _ = reply.send(CommandReply::Value(json!({"error": msg})));
+            return;
+        }
     };
     let permit = if ctx.reload_compiling.get() {
         None
@@ -904,7 +1119,7 @@ fn dispatch_command(ctx: &Rc<EngineCtx>, req: Value, reply: std_mpsc::SyncSender
         RELOAD_COMPILE.clone().try_acquire_owned().ok()
     };
     let Some(permit) = permit else {
-        let _ = reply.send(json!({"error": "engine is busy"}));
+        let _ = reply.send(CommandReply::Value(json!({"error": "engine is busy"})));
         return;
     };
     struct ReloadCompileGuard(Rc<EngineCtx>);
@@ -916,28 +1131,39 @@ fn dispatch_command(ctx: &Rc<EngineCtx>, req: Value, reply: std_mpsc::SyncSender
     ctx.reload_compiling.set(true);
     let compile_guard = ReloadCompileGuard(ctx.clone());
     let revisions = (ctx.selection_revision.get(), ctx.mode_revision.get());
-    let text = text.to_owned();
-    let overlay = req.get("inspection_config").and_then(Value::as_str).map(str::to_owned);
     let path = ctx.data_dir().map(std::path::Path::to_owned);
     let work = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         #[cfg(test)]
         compile_offload_tests::barrier();
-        crate::proxy_providers::compile(&text, overlay.as_deref(), path.as_deref())
+        let text = match config_input.load(MAX_RELOAD_CONFIG_BYTES, "config_path") {
+            Ok(t) => t,
+            Err(e) => return Err(ConfigError(e)),
+        };
+        let overlay = match overlay_input {
+            Some(inp) => match inp.load(MAX_RELOAD_INSPECTION_BYTES, "inspection_config_path") {
+                Ok(s) => Some(s),
+                Err(e) => return Err(ConfigError(e)),
+            },
+            None => None,
+        };
+        let compiled = crate::proxy_providers::compile(&text, overlay.as_deref(), path.as_deref())?;
+        Ok((text, overlay, compiled))
     });
     let c = ctx.clone();
     tokio::task::spawn_local(async move {
         let compile_guard = compile_guard;
         let mut req = req;
         let result = match work.await {
-            Ok(result) => {
+            Ok(Ok((text, overlay, config))) => {
                 if c.selection_revision.get() != revisions.0 { req.as_object_mut().unwrap().remove("selections"); }
                 if c.mode_revision.get() != revisions.1 { req.as_object_mut().unwrap().remove("mode"); }
-                finish_reload(&c, &req, result)
-            },
+                finish_reload(&c, &req, text, overlay, Ok(config))
+            }
+            Ok(Err(e)) => finish_reload(&c, &req, String::new(), None, Err(e)),
             Err(e) => json!({"error": format!("configuration compile failed: {e}")}),
         };
-        let _ = reply.send(result);
+        let _ = reply.send(CommandReply::Value(result));
         // 有维护事件时保留本地单飞槽，等待有效 prepare 完成后合并一次补偿。
         if c.reload_provider_dirty.get() || c.reload_modules_dirty.get() {
             while c.pending_reload.borrow().as_ref().is_some_and(|p| !p.is_finished()) {
@@ -1131,27 +1357,8 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             "heap_live": crate::alloc::heap_usage().map(|(live, _)| live),
             "heap_peak": crate::alloc::heap_usage().map(|(_, peak)| peak),
         }),
-        "connections" => {
-            let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
-            let with_history = req.get("history").and_then(Value::as_bool).unwrap_or(false);
-            let mut connections = ctx.conns.snapshot(limit, with_history);
-            if !connections.is_empty() {
-                let servers: std::collections::HashMap<&str, Option<&oryn_config::TargetAddr>> = state
-                    .config
-                    .outbounds
-                    .iter()
-                    .map(|o| (o.name.as_str(), o.kind.server_addr()))
-                    .collect();
-                for connection in &mut connections {
-                    connection.server = servers
-                        .get(connection.outbound.as_str())
-                        .copied()
-                        .flatten()
-                        .map(ToString::to_string);
-                }
-            }
-            json!({ "connections": connections })
-        }
+        "connections" => serde_json::to_value(build_connections_reply(ctx, req))
+            .unwrap_or_else(|e| json!({ "error": e.to_string() })),
         "clear_connection_history" => {
             ctx.conns.clear_history();
             json!({ "ok": true })
@@ -1226,33 +1433,8 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
                 })
                 .unwrap_or_else(|| json!({"error":"unknown Smart group"}))
         }
-        "groups" => {
-            let groups: Vec<Value> = state
-                .routing
-                .outbounds
-                .iter()
-                .filter_map(|o| o.as_group().map(|g| g.status()))
-                .map(|g| {
-                    json!({
-                        "name": g.name,
-                        "type": g.kind,
-                        "now": g.now,
-                        "test_url": g.test_url,
-                        "members": g.members.iter().map(|m| json!({
-                            "name": m.name,
-                            "type": m.kind,
-                            "delay": m.delay_ms,
-                            "tested": m.tested,
-                            "udp_delay": m.udp_delay_ms,
-                            "udp_tested": m.udp_tested,
-                            "checked_at": m.checked_at_ms,
-                            "udp_checked_at": m.udp_checked_at_ms,
-                        })).collect::<Vec<_>>(),
-                    })
-                })
-                .collect();
-            json!({ "groups": groups })
-        }
+        "groups" => serde_json::to_value(build_groups_reply(ctx))
+            .unwrap_or_else(|e| json!({ "error": e.to_string() })),
         "select" => {
             let (Some(group), Some(name)) = (str_arg(req, "group"), str_arg(req, "name")) else {
                 return json!({ "error": "select requires group and name" });
@@ -1795,28 +1977,44 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             json!({ "reflected": reflected, "dropped": dropped, "output_dropped": ctx.stack.output_dropped(), "ipv6_rejected": ctx.stack.ipv6_rejected() })
         }
         "reload" => {
-            let Some(text) = req.get("config").and_then(Value::as_str) else {
-                return json!({ "error": "reload requires config (YAML text)" });
+            let (config_input, overlay_input) = match parse_reload_inputs(req) {
+                Ok(v) => v,
+                Err(msg) => return json!({ "error": msg }),
             };
             drop(state);
-            let overlay = req.get("inspection_config").and_then(Value::as_str);
-            finish_reload(ctx, req, crate::proxy_providers::compile(text, overlay, ctx.data_dir()))
+            let text = match config_input.load(MAX_RELOAD_CONFIG_BYTES, "config_path") {
+                Ok(t) => t,
+                Err(e) => return json!({ "error": e }),
+            };
+            let overlay = match overlay_input {
+                Some(inp) => match inp.load(MAX_RELOAD_INSPECTION_BYTES, "inspection_config_path") {
+                    Ok(s) => Some(s),
+                    Err(e) => return json!({ "error": e }),
+                },
+                None => None,
+            };
+            let compiled = crate::proxy_providers::compile(&text, overlay.as_deref(), ctx.data_dir());
+            finish_reload(ctx, req, text, overlay, compiled)
         }
         other => json!({ "error": format!("unknown command `{other}`") }),
     }
 }
 
-fn finish_reload(ctx: &Rc<EngineCtx>, req: &Value, result: Result<RuntimeConfig, ConfigError>) -> Value {
-    let text = req["config"].as_str().expect("validated reload text");
-    let overlay = req.get("inspection_config").and_then(Value::as_str);
+fn finish_reload(
+    ctx: &Rc<EngineCtx>,
+    req: &Value,
+    text: String,
+    overlay: Option<String>,
+    result: Result<RuntimeConfig, ConfigError>,
+) -> Value {
     match result {
                 Ok(config) => {
                     if let Err(error) = ctx.validate_virtual_interface(&config) {
                         return json!({ "error": error, "requires_reconnect": true });
                     }
                     *ctx.config_source.borrow_mut() = Some(crate::proxy_providers::ConfigSource {
-                        text: text.to_string(),
-                        inspection: overlay.map(str::to_string),
+                        text,
+                        inspection: overlay,
                     });
                     ctx.proxy_provider_overrides.borrow_mut().clear();
                     // 切换到另一个配置时，由调用方一并传入该配置保存的选择与模式

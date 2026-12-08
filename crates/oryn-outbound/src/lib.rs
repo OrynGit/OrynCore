@@ -724,7 +724,7 @@ pub(crate) const QUIC_FRAG_WAIT: Duration = Duration::from_secs(3);
 #[cfg(feature = "quic")]
 pub(crate) const QUIC_PENDING_PER_SESSION: usize = 4;
 
-/// 复用已有 QUIC 连接；仅需新拨号时才解析代理服务器域名。
+/// 复用已有 QUIC 连接；仅需新拨号时才解析代理服务器域名并按 RFC 8305 交错回退多地址。
 #[cfg(feature = "quic")]
 pub(crate) async fn quic_connection(
     quic: &oryn_quic::QuicClient,
@@ -733,12 +733,12 @@ pub(crate) async fn quic_connection(
     sni: Option<&str>,
     err_msg: &str,
 ) -> io::Result<quinn::Connection> {
-    quic.connection_with(|| async {
-        let addrs = resolve_target(resolver, server).await?;
-        let addr = *addrs
-            .first()
-            .ok_or_else(|| io::Error::other(err_msg.to_string()))?;
-        Ok((addr.ip(), server_host(server, sni), addr.port()))
+    quic.connection_with_addrs(|| async {
+        let addrs = interleave_addrs(resolve_target(resolver, server).await?);
+        if addrs.is_empty() {
+            return Err(io::Error::other(err_msg.to_string()));
+        }
+        Ok((addrs, server_host(server, sni)))
     })
     .await
 }
@@ -1041,6 +1041,123 @@ pub(crate) async fn with_timeout<T>(
     }
 }
 
+/// RFC 8305 地址族交错：保留首位地址所属族优先，随后严格在两个地址族间交替排列。
+pub(crate) fn interleave_addrs(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    if addrs.len() <= 1 {
+        return addrs;
+    }
+    let first_v6 = addrs[0].is_ipv6();
+    let mut primary = Vec::with_capacity(addrs.len());
+    let mut secondary = Vec::new();
+    for a in addrs {
+        if a.is_ipv6() == first_v6 {
+            primary.push(a);
+        } else {
+            secondary.push(a);
+        }
+    }
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let (mut p, mut s) = (primary.into_iter(), secondary.into_iter());
+    loop {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// Happy Eyeballs (RFC 8305) TCP 拨号：按交错地址顺序 250 ms 错峰并发竞速，
+/// 任一连接胜出即取消其余；若当前候选快速报错则不等 250 ms 立即拉起下一候选。
+pub(crate) async fn dial_happy_eyeballs(
+    addrs: Vec<std::net::SocketAddr>,
+) -> io::Result<tokio::net::TcpStream> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    const STAGGER: Duration = Duration::from_millis(250);
+    const MAX_CANDIDATES: usize = 8;
+
+    let addrs = interleave_addrs(addrs);
+    if addrs.is_empty() {
+        return Err(io::Error::other("no usable address"));
+    }
+    if addrs.len() == 1 {
+        let s = with_timeout(oryn_udp::iface::connect_tcp(addrs[0]), "connect").await?;
+        let _ = s.set_nodelay(true);
+        return Ok(s);
+    }
+
+    with_timeout(
+        async {
+            let mut iter = addrs.into_iter().take(MAX_CANDIDATES);
+            let mut in_flight = FuturesUnordered::new();
+            let mut last_err = None;
+            if let Some(first) = iter.next() {
+                in_flight.push(oryn_udp::iface::connect_tcp(first));
+            }
+            let delay = tokio::time::sleep(STAGGER);
+            tokio::pin!(delay);
+            let mut has_more = true;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    res = in_flight.next(), if !in_flight.is_empty() => match res {
+                        Some(Ok(s)) => {
+                            let _ = s.set_nodelay(true);
+                            return Ok(s);
+                        }
+                        Some(Err(e)) => {
+                            last_err = Some(e);
+                            // 当前所有在途尝试均已失败时不等 250ms，立即拉起下一候选。
+                            if in_flight.is_empty() {
+                                if let Some(next) = iter.next() {
+                                    in_flight.push(oryn_udp::iface::connect_tcp(next));
+                                    delay.as_mut().reset(tokio::time::Instant::now() + STAGGER);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = &mut delay, if has_more => {
+                        if let Some(next) = iter.next() {
+                            in_flight.push(oryn_udp::iface::connect_tcp(next));
+                            delay.as_mut().reset(tokio::time::Instant::now() + STAGGER);
+                        } else {
+                            has_more = false;
+                        }
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| io::Error::other("no usable address")))
+        },
+        "connect",
+    )
+    .await
+}
+
+/// 依次尝试多个已交错解析地址绑定 UDP 数据报通道，避免 `addrs[0]` 不可达时整条代理失败。
+pub(crate) async fn bind_datagrams_fallback(
+    factory: &dyn oryn_udp::DatagramFactory,
+    addrs: Vec<std::net::SocketAddr>,
+) -> io::Result<(std::net::SocketAddr, Arc<dyn oryn_udp::Datagrams>)> {
+    let addrs = interleave_addrs(addrs);
+    let mut last = None;
+    for addr in addrs.into_iter().take(4) {
+        match factory.bind(addr).await {
+            Ok(sock) => return Ok((addr, sock)),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("no usable address")))
+}
+
 /// 把目标解析为 IP 列表。
 pub(crate) async fn resolve_target(
     resolver: &dyn Resolver,
@@ -1243,5 +1360,42 @@ rules:
         assert!(!dropped.load(Ordering::SeqCst));
         drop(stream);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn interleave_addrs_alternates_families_keeping_first_preferred() {
+        let a = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let out = crate::interleave_addrs(vec![
+            a("[2001:db8::1]:443"),
+            a("[2001:db8::2]:443"),
+            a("192.0.2.1:443"),
+            a("192.0.2.2:443"),
+            a("192.0.2.3:443"),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                a("[2001:db8::1]:443"),
+                a("192.0.2.1:443"),
+                a("[2001:db8::2]:443"),
+                a("192.0.2.2:443"),
+                a("192.0.2.3:443"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_falls_back_fast_past_refused_port() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let t0 = std::time::Instant::now();
+        let conn = crate::dial_happy_eyeballs(vec![dead_addr, live_addr])
+            .await
+            .unwrap();
+        assert_eq!(conn.peer_addr().unwrap(), live_addr);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
     }
 }

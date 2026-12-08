@@ -10,7 +10,7 @@ use log::{debug, info, warn};
 use oryn_config::TargetAddr;
 use oryn_netstack::LwipTcpStream;
 use oryn_outbound::{resolve, PickMeta};
-use oryn_router::{DomainSource, FlowContext, Network};
+use oryn_router::{DomainSource, FlowContext, Network, RouteStep};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::context::EngineCtx;
@@ -104,42 +104,61 @@ async fn handle(ctx: Rc<EngineCtx>, mut stream: LwipTcpStream, phase: &crate::ad
         return;
     }
 
-    // 仅在当前规则表确实会走到 IP 类规则时解析一次真实地址。
-    // Fake-IP 只是本机占位地址，路由阶段不能作为真实 IP 参与匹配；未解析或解析失败时置为未指定地址，
-    // 防止 198.18.0.0/15 误命中 GEOIP,LAN 或含私网段的规则集。
-    let mut resolved_ip = None;
-    if fake_ip && state.router().needs_ip_resolution(&flow) {
-        if let Some(domain) = flow.domain.clone() {
-            if let Ok(ips) = ctx.dns.resolve_direct_target(&domain).await {
-                resolved_ip = ips.into_iter().next();
-            }
-        }
-    }
-    if fake_ip {
-        let route_ip = resolved_ip.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
-        flow.destination = SocketAddr::new(route_ip, destination.port());
-    }
     let mut override_destination = false;
     if let Some(s) = sniffed {
         flow.set_domain(s.domain, DomainSource::Sniffed);
         override_destination = s.override_destination;
     }
 
-    // PROTOCOL / USER-AGENT / URL-REGEX 等规则看首包；前面的规则已能决定时不读
-    if state.router().needs_payload(&flow) {
-        sniff::read_payload(&mut stream, &mut first, &mut flow).await;
+    // 单遍渐进求值：每条规则最多评估一次，仅在确实走到需要真实 IP / 首包 / 包名的规则时才按需获取。
+    // Fake-IP 在解析出真实地址前不能作为真实 IP 参与匹配；置为未指定地址防止误命中 GEOIP,LAN。
+    let mut resolved_ip = None;
+    let mut need_ip = fake_ip;
+    if fake_ip {
+        flow.destination = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            destination.port(),
+        );
     }
-
-    // 一个 Flow 只匹配一次。只在规则确实需要 `PROCESS-NAME` 时才跨平台查包名（按原始 TUN 五元组反查）。
-    if state.router().needs_package(&flow) {
-        flow.package = crate::android_package::lookup(flow.network, flow.source, destination);
-    }
-    let decision = state.router().route(&flow);
+    let mut has_payload = false;
+    let mut has_package = false;
+    let mut cursor = 0usize;
+    let decision = loop {
+        match state
+            .router()
+            .eval_from(&flow, cursor, need_ip, has_payload, has_package)
+        {
+            RouteStep::Decided(d) => break d,
+            RouteStep::NeedIp(idx) => {
+                cursor = idx;
+                need_ip = false;
+                if let Some(domain) = flow.domain.clone() {
+                    if let Ok(ips) = ctx.dns.resolve_direct_target(&domain).await {
+                        resolved_ip = ips.into_iter().next();
+                    }
+                }
+                let route_ip = resolved_ip
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                flow.destination = SocketAddr::new(route_ip, destination.port());
+            }
+            RouteStep::NeedPayload(idx) => {
+                cursor = idx;
+                has_payload = true;
+                sniff::read_payload(&mut stream, &mut first, &mut flow).await;
+            }
+            RouteStep::NeedPackage(idx) => {
+                cursor = idx;
+                has_package = true;
+                flow.package =
+                    crate::android_package::lookup(flow.network, flow.source, destination);
+            }
+        }
+    };
     flow.route = Some(decision);
     if fake_ip && resolved_ip.is_none() {
         flow.destination = destination;
     }
-    let rule = state.router().rule_text(decision.rule);
+    let rule = state.router().rule_text_for(decision.rule, &flow);
     let target = match (&flow.domain, fake_ip || override_destination) {
         (Some(d), true) => TargetAddr::Domain(d.clone(), destination.port()),
         _ => TargetAddr::Ip(destination),

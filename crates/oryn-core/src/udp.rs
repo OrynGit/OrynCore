@@ -474,7 +474,7 @@ async fn run_session_io(
     if fake_ip && resolved_ip.is_none() {
         flow.destination = destination;
     }
-    let rule = state.router().rule_text(decision.rule);
+    let rule = state.router().rule_text_for(decision.rule, &flow);
     let target = match (&flow.domain, fake_ip || override_destination) {
         (Some(d), true) => TargetAddr::Domain(d.clone(), destination.port()),
         _ => TargetAddr::Ip(destination),

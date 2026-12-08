@@ -85,15 +85,23 @@ impl Outbound for Socks5Outbound {
         if !self.udp {
             return Err(unsupported("UDP is not enabled for this SOCKS5 proxy"));
         }
-        // 先自行解析服务器地址，UDP ASSOCIATE 回复未指定地址时需要用到服务器 IP
+        // 先自行解析服务器地址，UDP ASSOCIATE 回复未指定地址时需要用到服务器 IP；多地址依次回退。
         let (control, relay) = with_timeout(
             async {
-                let server = resolve_target(&*self.resolver, &self.server).await?[0];
-                let control = self.dialer.dial_tcp(&TargetAddr::Ip(server)).await?;
-                let mut control = wrap_tls(control, &self.tls, &self.server).await?;
-                socks5::handshake(&mut control, self.auth()).await?;
-                let relay = socks5::udp_associate(&mut control, server.ip()).await?;
-                Ok((control, relay))
+                let addrs = crate::interleave_addrs(resolve_target(&*self.resolver, &self.server).await?);
+                let mut last = None;
+                for server in addrs.into_iter().take(4) {
+                    match self.dialer.dial_tcp(&TargetAddr::Ip(server)).await {
+                        Ok(control) => {
+                            let mut control = wrap_tls(control, &self.tls, &self.server).await?;
+                            socks5::handshake(&mut control, self.auth()).await?;
+                            let relay = socks5::udp_associate(&mut control, server.ip()).await?;
+                            return Ok((control, relay));
+                        }
+                        Err(e) => last = Some(e),
+                    }
+                }
+                Err(last.unwrap_or_else(|| io::Error::other("no usable SOCKS5 address")))
             },
             "SOCKS5 UDP handshake",
         )

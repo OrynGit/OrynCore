@@ -14,7 +14,7 @@ use std::ptr;
 use std::sync::{Mutex, RwLock};
 
 use oryn_core::{
-    run_command, Engine, EngineError, EngineHandle,
+    run_command_json, Engine, EngineError, EngineHandle,
 };
 
 /// 系统分配器外包一层计数，`stats` 命令据此报告 Core 堆的实际用量（`heap_live` / `heap_peak`），
@@ -97,10 +97,11 @@ fn to_c_string(s: &str) -> *mut c_char {
 }
 
 fn peek_prestart_cmd(req: &[u8]) -> Option<&'static str> {
-    if req.len() > 256
-        && !req.windows(22).any(|w| w == b"virtual_interface_plan")
-        && !req.windows(17).any(|w| w == b"startup_downloads")
-    {
+    // 先做零分配子串快检：99.9% 的常规命令（stats / groups / connections / pressure 等）
+    // 直接短路返回 None，消除每条 FFI 命令在 oryn-ffi 与 oryn-core 的两次 JSON 解析。
+    let has_vip = req.windows(22).any(|w| w == b"virtual_interface_plan");
+    let has_sd = req.windows(17).any(|w| w == b"startup_downloads");
+    if !has_vip && !has_sd {
         return None;
     }
     let v = serde_json::from_slice::<serde_json::Value>(req).ok()?;
@@ -351,7 +352,7 @@ pub unsafe extern "C" fn oryn_engine_command(
         let handle = engine
             .as_ref()
             .and_then(|e| e.handle.read().unwrap_or_else(|p| p.into_inner()).clone());
-        to_c_string(&run_command(handle.as_ref(), req).to_string())
+        to_c_string(&run_command_json(handle.as_ref(), req))
     })
 }
 

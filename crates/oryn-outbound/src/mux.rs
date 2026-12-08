@@ -142,7 +142,7 @@ impl Session {
                 let (send, connection) = h2::client::Builder::new()
                     .initial_window_size(first)
                     .initial_connection_window_size(oryn_transport::H2_WINDOW_BUDGET)
-                    .max_send_buffer_size(128 * 1024)
+                    .max_send_buffer_size(512 * 1024)
                     .max_header_list_size(16 * 1024)
                     .handshake(carrier)
                     .await

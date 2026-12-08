@@ -129,6 +129,27 @@ impl DomainSet {
         }
         false
     }
+
+    /// 返回首个命中的精确域名或后缀（供合并后的主规则还原可读规则文本）。
+    pub fn find_match<'a>(&self, domain: &'a str) -> Option<(&'static str, &'a str)> {
+        if domain.is_empty() {
+            return None;
+        }
+        if self.exact.contains(domain) {
+            return Some(("DOMAIN", domain));
+        }
+        if self.suffix.contains(domain) {
+            return Some(("DOMAIN-SUFFIX", domain));
+        }
+        let mut rest = domain;
+        while let Some(i) = rest.find('.') {
+            rest = &rest[i + 1..];
+            if self.suffix.contains(rest) {
+                return Some(("DOMAIN-SUFFIX", rest));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Default, Clone)]

@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+#[cfg(test)]
 use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -140,17 +142,24 @@ impl Hysteria2Outbound {
         })
     }
 
-    async fn peer(&self) -> io::Result<(IpAddr, u16, String)> {
+    #[cfg(test)]
+    async fn peer(&self) -> io::Result<(std::net::IpAddr, u16, String)> {
+        let (addrs, name) = self.peers().await?;
+        let first = addrs[0];
+        Ok((first.ip(), first.port(), name))
+    }
+
+    async fn peers(&self) -> io::Result<(Vec<SocketAddr>, String)> {
         let name = server_host(&self.spec.server, self.spec.tls.sni.as_deref());
         if self.spec.realm.is_some() {
             // 实际对端由打洞决定；这里的地址只用来判断是否复用现有连接
-            return Ok((IpAddr::from([0, 0, 0, 0]), 0, name));
+            return Ok((vec![SocketAddr::from(([0, 0, 0, 0], 0))], name));
         }
-        let addrs = resolve_target(self.resolver.as_ref(), &self.spec.server).await?;
-        let addr = *addrs
-            .first()
-            .ok_or_else(|| io::Error::other("cannot resolve hysteria2 server"))?;
-        Ok((addr.ip(), addr.port(), name))
+        let addrs = crate::interleave_addrs(resolve_target(self.resolver.as_ref(), &self.spec.server).await?);
+        if addrs.is_empty() {
+            return Err(io::Error::other("cannot resolve hysteria2 server"));
+        }
+        Ok((addrs, name))
     }
 
     async fn ready(&self) -> io::Result<(quinn::Connection, bool, Arc<AuthCache>)> {
@@ -159,10 +168,7 @@ impl Hysteria2Outbound {
         for _ in 0..2 {
             let conn = self
                 .quic
-                .connection_with(|| async {
-                    let (ip, port, name) = self.peer().await?;
-                    Ok((ip, name, port))
-                })
+                .connection_with_addrs(|| self.peers())
                 .await?;
             let (udp, auth) = self.authenticate(&conn).await?;
             if conn.close_reason().is_none() {

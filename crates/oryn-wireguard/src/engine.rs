@@ -145,6 +145,8 @@ struct Shared {
     /// 连接被重置或握手失败；读到结尾时返回错误而不是 EOF。
     reset: AtomicBool,
     write_waker: Mutex<Option<Waker>>,
+    /// 单流写缓冲复用池（上限 USER_QUEUE 块），稳态免每 16 KiB `.to_vec()` 堆分配。
+    free_tx: Mutex<Vec<Vec<u8>>>,
     notify: Arc<Notify>,
 }
 
@@ -152,6 +154,28 @@ impl Shared {
     fn wake_writer(&self) {
         if let Some(waker) = self.write_waker.lock().unwrap().take() {
             waker.wake();
+        }
+    }
+
+    fn take_tx(&self, cap: usize) -> Vec<u8> {
+        let mut buf = self
+            .free_tx
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(cap));
+        buf.clear();
+        buf
+    }
+
+    fn recycle_tx(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > CHUNK * 2 {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.free_tx.lock().unwrap();
+        if pool.len() < USER_QUEUE {
+            pool.push(buf);
         }
     }
 }
@@ -222,7 +246,9 @@ impl AsyncWrite for IoStream {
         if n == 0 {
             return Poll::Ready(Ok(0));
         }
-        let chunk = match tx.try_send(buf[..n].to_vec()) {
+        let mut chunk = self.shared.take_tx(n);
+        chunk.extend_from_slice(&buf[..n]);
+        let chunk = match tx.try_send(chunk) {
             Ok(()) => {
                 self.shared.notify.notify_one();
                 return Poll::Ready(Ok(n));
@@ -238,7 +264,10 @@ impl AsyncWrite for IoStream {
                 Poll::Ready(Ok(n))
             }
             Err(mpsc::error::TrySendError::Closed(_)) => closed(),
-            Err(mpsc::error::TrySendError::Full(_)) => Poll::Pending,
+            Err(mpsc::error::TrySendError::Full(chunk)) => {
+                self.shared.recycle_tx(chunk);
+                Poll::Pending
+            }
         }
     }
 
@@ -1142,6 +1171,7 @@ impl Engine {
         let shared = Arc::new(Shared {
             reset: AtomicBool::new(false),
             write_waker: Mutex::new(None),
+            free_tx: Mutex::new(Vec::new()),
             notify: self.notify.clone(),
         });
         let flow = TcpFlow {
@@ -1506,6 +1536,10 @@ impl Engine {
             let socket = self.sockets.get_mut::<tcp::Socket>(flow.handle);
             while !flow.write_done {
                 if flow.pos >= flow.pending.len() {
+                    if !flow.pending.is_empty() {
+                        let old = std::mem::take(&mut flow.pending);
+                        flow.shared.recycle_tx(old);
+                    }
                     match flow.from_user.try_recv() {
                         Ok(chunk) => {
                             flow.pending = chunk;

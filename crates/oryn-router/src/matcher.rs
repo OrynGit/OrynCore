@@ -88,10 +88,14 @@ impl<'a> Env<'a> {
 pub(crate) enum Matcher {
     Domain(String),
     DomainSuffix(String),
+    /// 编译期归并的连续同策略 `DOMAIN` / `DOMAIN-SUFFIX` 规则集合（二分查找，省堆内存与线性扫描）。
+    DomainGroup(Box<crate::sets::DomainSet>),
     DomainKeyword(String),
     DomainWildcard(String),
     DomainRegex(Option<CompactRegex>),
     IpCidr(IpCidr),
+    /// 编译期归并的连续同策略同 `no-resolve` `IP-CIDR` / `IP-CIDR6` 规则集合。
+    IpGroup(Box<crate::sets::IpSet>),
     GeoIp(String),
     IpAsn(u32),
     DstPort(Vec<PortRange>),
@@ -139,7 +143,11 @@ impl Matcher {
     pub fn is_ip(&self) -> bool {
         matches!(
             self,
-            Matcher::IpCidr(_) | Matcher::GeoIp(_) | Matcher::IpAsn(_) | Matcher::RuleSet(_)
+            Matcher::IpCidr(_)
+                | Matcher::IpGroup(_)
+                | Matcher::GeoIp(_)
+                | Matcher::IpAsn(_)
+                | Matcher::RuleSet(_)
         )
     }
 
@@ -149,7 +157,7 @@ impl Matcher {
             return false;
         }
         match self {
-            Matcher::IpCidr(_) | Matcher::GeoIp(_) | Matcher::IpAsn(_) => true,
+            Matcher::IpCidr(_) | Matcher::IpGroup(_) | Matcher::GeoIp(_) | Matcher::IpAsn(_) => true,
             Matcher::RuleSet(i) => rule_sets
                 .and_then(|s| s.slot(*i))
                 .and_then(|s| s.get())
@@ -179,6 +187,7 @@ impl Matcher {
         match self {
             Matcher::Domain(d) => domain == Some(d.as_str()),
             Matcher::DomainSuffix(s) => domain.is_some_and(|d| suffix_match(d, s)),
+            Matcher::DomainGroup(set) => domain.is_some_and(|d| set.contains(d)),
             Matcher::DomainKeyword(k) => domain.is_some_and(|d| d.contains(k.as_str())),
             Matcher::DomainWildcard(w) => domain.is_some_and(|d| glob_match(w, d)),
             Matcher::DomainRegex(r) => {
@@ -186,6 +195,7 @@ impl Matcher {
             }
             // 未指定地址（0.0.0.0 / :: / ::ffff:0.0.0.0）表示「还不知道 IP」，IP 类规则不应据此命中。
             Matcher::IpCidr(c) => !is_unspecified_ip(dst.ip()) && c.contains(dst.ip()),
+            Matcher::IpGroup(set) => !is_unspecified_ip(dst.ip()) && set.contains(dst.ip()),
             Matcher::GeoIp(code) => {
                 !is_unspecified_ip(dst.ip()) && env.matches_geoip(code, dst.ip())
             }

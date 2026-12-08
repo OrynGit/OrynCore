@@ -146,8 +146,8 @@ mod udp;
 pub mod virtual_interface;
 
 pub use engine::{
-    run_command, Engine, EngineError, EngineHandle, OutputSink, INPUT_MAX_BATCH_BYTES,
-    INPUT_MAX_BATCH_PACKETS, INPUT_MAX_PACKET_BYTES,
+    run_command, run_command_json, Engine, EngineError, EngineHandle, OutputSink,
+    INPUT_MAX_BATCH_BYTES, INPUT_MAX_BATCH_PACKETS, INPUT_MAX_PACKET_BYTES,
 };
 pub use options::{EngineOptions, NetworkOptions, ResourceProfile};
 

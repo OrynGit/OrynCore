@@ -190,12 +190,12 @@ impl Outbound for SsrOutbound {
             ));
         }
         let _ = first_target;
-        let server = with_timeout(
+        let addrs = with_timeout(
             resolve_target(&*self.resolver, &self.server),
             "ShadowsocksR UDP resolve",
         )
-        .await?[0];
-        let socket = self.datagrams.bind(server).await?;
+        .await?;
+        let (server, socket) = crate::bind_datagrams_fallback(&*self.datagrams, addrs).await?;
         Ok(Box::new(SsrPacket {
             socket,
             server,

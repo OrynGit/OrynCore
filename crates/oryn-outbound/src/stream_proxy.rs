@@ -47,6 +47,155 @@ impl AsyncWrite for MekyaStreamAdapter {
     }
 }
 
+/// 延迟合包首部流：将协议首部（Trojan/VLESS/VMess）与首帧应用写入合并成单次 `poll_write`
+/// （单条 TLS 记录 / 单个 TCP 段），消除握手拆包；若为服务端先发协议（2 ms 内无应用写入），
+/// 则在 `poll_read` 中自动刷出首部并 flush 底层流，保持完全兼容。
+struct CoalescingHeadStream {
+    inner: BoxStream,
+    head: Vec<u8>,
+    pos: usize,
+    need_flush: bool,
+    read_timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl CoalescingHeadStream {
+    fn new(inner: BoxStream, head: Vec<u8>) -> Self {
+        Self {
+            inner,
+            head,
+            pos: 0,
+            need_flush: false,
+            read_timer: None,
+        }
+    }
+
+    fn poll_drain_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.pos < self.head.len() {
+            match Pin::new(&mut *self.inner).poll_write(cx, &self.head[self.pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)))
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.pos += n;
+                    self.need_flush = true;
+                }
+            }
+        }
+        self.head = Vec::new();
+        self.pos = 0;
+        self.read_timer = None;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for CoalescingHeadStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.head.is_empty() {
+            if self.pos == 0 {
+                let timer = self.read_timer.get_or_insert_with(|| {
+                    Box::pin(tokio::time::sleep(std::time::Duration::from_millis(2)))
+                });
+                if std::future::Future::poll(timer.as_mut(), cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+            match self.poll_drain_head(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if self.need_flush {
+            match Pin::new(&mut *self.inner).poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => self.need_flush = false,
+            }
+        }
+        Pin::new(&mut *self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CoalescingHeadStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.head.is_empty() {
+            const COALESCE_MAX: usize = 4096;
+            if self.pos == 0 && !data.is_empty() && self.head.len() < COALESCE_MAX {
+                let head_len = self.head.len();
+                let take = data.len().min(COALESCE_MAX - head_len);
+                let mut combined = [0u8; COALESCE_MAX];
+                combined[..head_len].copy_from_slice(&self.head);
+                combined[head_len..head_len + take].copy_from_slice(&data[..take]);
+                match Pin::new(&mut *self.inner).poll_write(cx, &combined[..head_len + take]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)))
+                    }
+                    Poll::Ready(Ok(n)) if n > head_len => {
+                        self.head = Vec::new();
+                        self.pos = 0;
+                        self.read_timer = None;
+                        self.need_flush = false;
+                        return Poll::Ready(Ok(n - head_len));
+                    }
+                    Poll::Ready(Ok(n)) if n == head_len => {
+                        self.head = Vec::new();
+                        self.pos = 0;
+                        self.read_timer = None;
+                        self.need_flush = false;
+                        return Pin::new(&mut *self.inner).poll_write(cx, data);
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.pos = n;
+                        self.need_flush = true;
+                    }
+                }
+            }
+            match self.poll_drain_head(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        Pin::new(&mut *self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.head.is_empty() {
+            match self.poll_drain_head(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        self.need_flush = false;
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.head.is_empty() {
+            match self.poll_drain_head(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        self.need_flush = false;
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
 /// 裸 mKCP 也使用配置后的数据报工厂，确保链式代理与普通直连语义一致。
 struct KcpPackets {
     packets: Arc<dyn oryn_udp::Datagrams>,
@@ -191,11 +340,8 @@ impl StreamProxyOutbound {
         if !matches!(self.spec.security, SecuritySpec::None) {
             return Err(unsupported("mKCP does not support an additional TLS layer"));
         }
-        let addr = *crate::resolve_target(self.resolver.as_ref(), &self.spec.server)
-            .await?
-            .first()
-            .ok_or_else(|| io::Error::other("cannot resolve mKCP server"))?;
-        let packets = self.datagrams.bind(addr).await?;
+        let addrs = crate::resolve_target(self.resolver.as_ref(), &self.spec.server).await?;
+        let (addr, packets) = crate::bind_datagrams_fallback(&*self.datagrams, addrs).await?;
         let mut stream = oryn_transport::KcpStream::connect_io(
             KcpPackets {
                 packets,
@@ -537,14 +683,18 @@ impl StreamProxyOutbound {
     /// Transport 层把初始协议首部放到 TCP、WebSocket 或 HTTPUpgrade 中；gRPC 经连接池。
     async fn apply_transport(
         &self,
-        mut stream: BoxStream,
+        stream: BoxStream,
         initial: &[u8],
     ) -> io::Result<BoxStream> {
         match &self.spec.transport {
             TransportSpec::Tcp => {
-                stream.write_all(initial).await?;
-                stream.flush().await?;
-                Ok(stream)
+                if initial.is_empty() {
+                    Ok(stream)
+                } else {
+                    // 延迟合并协议首部与首帧应用载荷为单次 write/TLS 记录，减少首包小包拆包；
+                    // 若服务端先发协议在 2ms 内未见应用写，则自动刷出协议首部保持完全兼容。
+                    Ok(Box::new(CoalescingHeadStream::new(stream, initial.to_vec())))
+                }
             }
             TransportSpec::Ws(ws) => {
                 let authority = self.authority();

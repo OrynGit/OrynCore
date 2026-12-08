@@ -24,9 +24,8 @@ pub const BRUTAL_SEND_WINDOW: u64 = 4 * 1024 * 1024;
 /// 连接接收窗口，也是一条连接缓存未读数据的上限。
 pub const RECEIVE_WINDOW: u32 = 6 * 1024 * 1024;
 /// 每流接收窗口。QUIC 在窗口用掉一半后才补发额度，单流吞吐约等于「窗口的一半 ÷ 往返时延」：
-/// 64 KiB 在真机 5.5 ms 往返下只有 45–50 Mbit/s（TCP 同条件 350 Mbit/s）。
-/// 连接窗口 6 MiB，所以不超过 5 条读者停滞的流不会占满它、拖住同一连接上的其它流。
-pub const STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
+/// 2 MiB 可在 50 ms RTT 广域网上支撑 ~160+ Mbit/s 单流吞吐；连接总接收窗口仍固定 6 MiB 有界。
+pub const STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 /// 数据报接收缓冲。
 pub const DATAGRAM_RECEIVE: usize = 128 * 1024;
 /// 数据报发送缓冲。

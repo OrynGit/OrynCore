@@ -126,15 +126,26 @@ pub struct RouteDecision {
     pub rule: Option<usize>,
 }
 
+/// 单遍渐进求值结果：遇到缺少前置信息的规则时暂停并返回当前规则下标，补齐后从该下标续扫。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteStep {
+    Decided(RouteDecision),
+    NeedIp(usize),
+    NeedPayload(usize),
+    NeedPackage(usize),
+}
+
 struct CompiledRule {
     matcher: Matcher,
     policy: Policy,
     no_resolve: bool,
-    text: String,
+    /// 合并后的规则组不单独存规则原文，按命中项动态还原（大幅降低万条规则内存）。
+    text: Option<String>,
 }
 
 pub struct Router {
     outbound_count: usize,
+    outbound_names: Vec<String>,
     mitm: oryn_config::MitmSpec,
     force_http_hosts: Vec<String>,
     reject: usize,
@@ -164,16 +175,79 @@ fn mode_code(m: Mode) -> u8 {
 
 impl Router {
     pub fn new(config: &RuntimeConfig, rule_sets: Arc<RuleSetStore>, geoip: Arc<GeoIp>) -> Self {
-        let rules = config
-            .rules
-            .iter()
-            .map(|r| CompiledRule {
+        use oryn_config::{DomainPattern, RuleKind};
+        let mut rules: Vec<CompiledRule> = Vec::with_capacity(config.rules.len().min(256));
+        let src = &config.rules;
+        let mut i = 0;
+        while i < src.len() {
+            let r = &src[i];
+            // 归并连续 >= 2 条同策略的 DOMAIN / DOMAIN-SUFFIX 为紧凑二分 DomainSet，严格保持 first-match 顺序。
+            if matches!(r.kind, RuleKind::Domain(_) | RuleKind::DomainSuffix(_)) {
+                let mut end = i + 1;
+                while end < src.len()
+                    && src[end].policy == r.policy
+                    && matches!(src[end].kind, RuleKind::Domain(_) | RuleKind::DomainSuffix(_))
+                {
+                    end += 1;
+                }
+                if end - i >= 2 {
+                    let mut builder = sets::DomainSetBuilder::default();
+                    for item in &src[i..end] {
+                        match &item.kind {
+                            RuleKind::Domain(d) => builder.add(DomainPattern::Exact(d.clone())),
+                            RuleKind::DomainSuffix(s) => {
+                                builder.add(DomainPattern::Suffix(s.clone()))
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    rules.push(CompiledRule {
+                        matcher: Matcher::DomainGroup(Box::new(builder.build())),
+                        policy: r.policy,
+                        no_resolve: false,
+                        text: None,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            // 归并连续 >= 2 条同策略同 no_resolve 的 IP-CIDR / IP-CIDR6 为紧凑区间 IpSet。
+            if matches!(r.kind, RuleKind::IpCidr(_)) {
+                let mut end = i + 1;
+                while end < src.len()
+                    && src[end].policy == r.policy
+                    && src[end].no_resolve == r.no_resolve
+                    && matches!(src[end].kind, RuleKind::IpCidr(_))
+                {
+                    end += 1;
+                }
+                if end - i >= 2 {
+                    let cidrs: Vec<_> = src[i..end]
+                        .iter()
+                        .filter_map(|item| match item.kind {
+                            RuleKind::IpCidr(c) => Some(c),
+                            _ => None,
+                        })
+                        .collect();
+                    rules.push(CompiledRule {
+                        matcher: Matcher::IpGroup(Box::new(sets::IpSet::build(&cidrs))),
+                        policy: r.policy,
+                        no_resolve: r.no_resolve,
+                        text: None,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            rules.push(CompiledRule {
                 matcher: Matcher::compile(&r.kind),
                 policy: r.policy,
                 no_resolve: r.no_resolve,
-                text: r.text.clone(),
-            })
-            .collect::<Vec<CompiledRule>>();
+                text: Some(r.text.clone()),
+            });
+            i += 1;
+        }
+        rules.shrink_to_fit();
         let static_payload_mask = rules
             .iter()
             .fold(0u8, |acc, r| acc | r.matcher.payload_mask(None));
@@ -186,6 +260,7 @@ impl Router {
         referenced_rule_sets.dedup();
         Router {
             outbound_count: config.outbounds.len(),
+            outbound_names: config.outbounds.iter().map(|o| o.name.clone()).collect(),
             static_payload_mask,
             static_package_rules,
             referenced_rule_sets,
@@ -326,18 +401,169 @@ impl Router {
         }
     }
 
+    fn policy_name(&self, policy: Policy) -> &str {
+        match policy {
+            Policy::Pass => "PASS",
+            Policy::Outbound(o) => self.outbound_names.get(o).map(String::as_str).unwrap_or(""),
+        }
+    }
+
     pub fn rule_text(&self, rule: Option<usize>) -> String {
         if rule == Some(self.rules.len()) {
             return "MITM,QUIC,REJECT".into();
         }
         match rule {
-            Some(i) => self.rules.get(i).map_or(String::new(), |r| r.text.clone()),
+            Some(i) => self.rules.get(i).map_or(String::new(), |r| {
+                if let Some(t) = &r.text {
+                    t.clone()
+                } else {
+                    let p = self.policy_name(r.policy);
+                    match &r.matcher {
+                        Matcher::DomainGroup(_) => format!("DOMAIN-GROUP,{p}"),
+                        Matcher::IpGroup(_) => format!("IP-CIDR-GROUP,{p}"),
+                        _ => String::new(),
+                    }
+                }
+            }),
             None => match self.mode() {
                 Mode::Global => "Global mode".into(),
                 Mode::Direct => "Direct mode".into(),
                 Mode::Rule => "MATCH,DIRECT".into(),
             },
         }
+    }
+
+    /// 携带 `FlowContext` 还原可读规则文本：对归并后的 `DomainGroup`/`IpGroup` 给出具体命中项。
+    pub fn rule_text_for(&self, rule: Option<usize>, ctx: &FlowContext) -> String {
+        if let Some(i) = rule {
+            if let Some(r) = self.rules.get(i) {
+                if let Some(t) = &r.text {
+                    return t.clone();
+                }
+                let p = self.policy_name(r.policy);
+                match &r.matcher {
+                    Matcher::DomainGroup(set) => {
+                        if let Some((kind, item)) =
+                            ctx.domain.as_deref().and_then(|d| set.find_match(d))
+                        {
+                            return format!("{kind},{item},{p}");
+                        }
+                        return format!("DOMAIN-GROUP,{p}");
+                    }
+                    Matcher::IpGroup(_) => {
+                        let ip = ctx.destination.ip();
+                        let kind = if ip.is_ipv6() { "IP-CIDR6" } else { "IP-CIDR" };
+                        return format!("{kind},{ip},{p}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.rule_text(rule)
+    }
+
+    /// 单遍渐进求值：从规则下标 `start` 起扫描，遇到需要尚未获取的前置信息
+    /// （真实 IP、首包载荷或应用包名）时暂停并返回对应 `RouteStep`，避免对同一条 Flow 扫描 4 遍。
+    pub fn eval_from(
+        &self,
+        ctx: &FlowContext,
+        start: usize,
+        need_ip_if_rule_uses: bool,
+        has_payload: bool,
+        has_package: bool,
+    ) -> RouteStep {
+        if start == 0 {
+            if self.blocks_ipv6(ctx) {
+                return RouteStep::Decided(RouteDecision {
+                    outbound: self.reject,
+                    rule: None,
+                });
+            }
+            if self.mitm.auto_quic_block
+                && ctx.is_quic
+                && ctx.domain.as_deref().is_some_and(|d| {
+                    let port = ctx.destination.port();
+                    let force_http = self.force_http_hosts.iter().any(|s| {
+                        oryn_config::listed_host_matches(
+                            s,
+                            Some(d),
+                            port,
+                            oryn_config::ListedPort::Connection,
+                        )
+                    });
+                    self.mitm.matches_with_force_http(d, port, force_http)
+                })
+            {
+                return RouteStep::Decided(RouteDecision {
+                    outbound: self.reject,
+                    rule: Some(self.rules.len()),
+                });
+            }
+            match self.mode() {
+                Mode::Direct => {
+                    return RouteStep::Decided(RouteDecision {
+                        outbound: self.direct,
+                        rule: None,
+                    });
+                }
+                Mode::Global => {
+                    return RouteStep::Decided(RouteDecision {
+                        outbound: self.global,
+                        rule: None,
+                    });
+                }
+                Mode::Rule => {}
+            }
+        }
+        let bit = payload_bit(ctx.network);
+        let check_payload = !has_payload && {
+            let dynamic_mask = self.referenced_rule_sets.iter().fold(0u8, |acc, &i| {
+                acc | self
+                    .rule_sets
+                    .slot(i)
+                    .map_or(0, |slot| slot.payload_mask())
+            });
+            (self.static_payload_mask | dynamic_mask) & bit != 0
+        };
+        let check_package = !has_package
+            && (self.static_package_rules
+                || self.referenced_rule_sets.iter().any(|&i| {
+                    self.rule_sets
+                        .slot(i)
+                        .is_some_and(|slot| slot.needs_package())
+                }));
+        let env = self.env();
+        let fake = ctx.domain_source == DomainSource::FakeIp;
+        for (i, rule) in self.rules.iter().enumerate().skip(start) {
+            if need_ip_if_rule_uses && rule.matcher.needs_ip(rule.no_resolve, Some(&self.rule_sets))
+            {
+                return RouteStep::NeedIp(i);
+            }
+            if check_payload && rule.matcher.payload_mask(Some(&self.rule_sets)) & bit != 0 {
+                return RouteStep::NeedPayload(i);
+            }
+            if check_package && rule.matcher.needs_package(Some(&self.rule_sets)) {
+                return RouteStep::NeedPackage(i);
+            }
+            if rule
+                .matcher
+                .eval(&env, ctx, ctx.destination, rule.no_resolve, fake)
+            {
+                match rule.policy {
+                    Policy::Pass => continue,
+                    Policy::Outbound(o) => {
+                        return RouteStep::Decided(RouteDecision {
+                            outbound: o,
+                            rule: Some(i),
+                        });
+                    }
+                }
+            }
+        }
+        RouteStep::Decided(RouteDecision {
+            outbound: self.direct,
+            rule: None,
+        })
     }
 
     /// 扫描规则链：遇到第一条依赖缺失信息（`requires`）的规则返回 `true`；
@@ -822,5 +1048,49 @@ rules:
         assert!(r.needs_payload(&ctx("1.1.1.1:443", None, Network::Udp)));
         // ::ffff:0.0.0.0 视同未指定地址，不得误命中 GEOIP,LAN
         assert_eq!(tag(&r, &cfg, &ctx("[::ffff:0.0.0.0]:443", None, Network::Tcp)), "P");
+    }
+
+    #[test]
+    fn merges_contiguous_domain_and_ip_rules_and_evaluates_in_single_pass() {
+        let yaml = r#"
+proxies: [{name: P, type: socks5, server: 1.2.3.4, port: 1080}]
+rules:
+  - DOMAIN,a.example,P
+  - DOMAIN-SUFFIX,b.example,P
+  - DOMAIN,c.example,P
+  - DOMAIN,blocked.example,REJECT
+  - IP-CIDR,10.10.0.0/16,DIRECT
+  - IP-CIDR,10.20.0.0/16,DIRECT
+  - MATCH,P
+"#;
+        let cfg = parse_config(yaml).unwrap();
+        let r = Router::new(
+            &cfg,
+            Arc::new(RuleSetStore::new(&cfg.providers)),
+            Arc::new(GeoIp::default()),
+        );
+        // 3 条 P 域名归并为 1 条，2 条 DIRECT CIDR 归并为 1 条：总规则 7 → 4
+        assert_eq!(r.rules.len(), 4);
+
+        let f1 = ctx("8.8.8.8:443", Some("sub.b.example"), Network::Tcp);
+        let RouteStep::Decided(d1) = r.eval_from(&f1, 0, true, false, false) else {
+            panic!("domain match should decide before IP rule");
+        };
+        assert_eq!(cfg.outbounds[d1.outbound].name, "P");
+        assert_eq!(r.rule_text_for(d1.rule, &f1), "DOMAIN-SUFFIX,b.example,P");
+
+        // 未命中域名组：遇到合并后的 IP 组时在单遍中暂停请求 IP 解析，续扫命中 DIRECT
+        let mut f2 = ctx("0.0.0.0:443", Some("other.example"), Network::Tcp);
+        f2.domain_source = DomainSource::FakeIp;
+        let RouteStep::NeedIp(cursor) = r.eval_from(&f2, 0, true, false, false) else {
+            panic!("must pause for IP resolution at merged IpGroup");
+        };
+        assert_eq!(cursor, 2);
+        f2.destination = "10.20.1.5:443".parse().unwrap();
+        let RouteStep::Decided(d2) = r.eval_from(&f2, cursor, false, false, false) else {
+            panic!("must decide after IP resolution");
+        };
+        assert_eq!(cfg.outbounds[d2.outbound].name, "DIRECT");
+        assert_eq!(r.rule_text_for(d2.rule, &f2), "IP-CIDR,10.20.1.5,DIRECT");
     }
 }

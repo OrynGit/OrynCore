@@ -8,8 +8,8 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use tokio::sync::Semaphore;
 
-/// 单流接收缓冲上限。
-const STREAM_BUDGET: usize = 128 * 1024;
+/// 单流接收缓冲上限（512 KiB，在 50ms RTT 广域网下支撑 80+ Mbps 单流）。
+const STREAM_BUDGET: usize = 512 * 1024;
 /// 写任务一次合并写出的字节上限（两条满帧）。
 const BATCH: usize = 32 * 1024;
 /// 单流缓冲满且同一会话还有其他流时，读取任务最多等待这么久；超时视为这条流已停止读取。
@@ -189,6 +189,7 @@ impl Session {
         let controls = tx.clone();
         let read_driver = tokio::spawn(async move {
             let result: io::Result<()> = async {
+                let mut rx_slab = bytes::BytesMut::with_capacity(64 * 1024);
                 loop {
                     let mut h = [0; 8];
                     tokio::select! {r = read.read_exact(&mut h[..if any {7}else{8}]) => {r?;}, _ = read_failure.notified()=>return Err(err("session writer failed"))}
@@ -222,8 +223,26 @@ impl Session {
                         }
                         continue;
                     }
-                    let mut data = vec![0;len];
-                    tokio::select! {r=read.read_exact(&mut data)=>{r?;},_=read_failure.notified()=>return Err(err("session writer failed"))}
+                    let data: Bytes = if len == 0 {
+                        Bytes::new()
+                    } else {
+                        if rx_slab.capacity() < len {
+                            rx_slab.reserve(len.max(64 * 1024));
+                        }
+                        let mut left = len;
+                        while left > 0 {
+                            let mut limited = (&mut read).take(left as u64);
+                            let n = tokio::select! {
+                                r = limited.read_buf(&mut rx_slab) => r?,
+                                _ = read_failure.notified() => return Err(err("session writer failed")),
+                            };
+                            if n == 0 {
+                                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                            }
+                            left -= n;
+                        }
+                        rx_slab.split_to(len).freeze()
+                    };
                     if any {
                         if kind==5 {return Err(err("AnyTLS server alert"));}
                         if kind==6 {
@@ -273,7 +292,7 @@ impl Session {
                             // 信号量关闭表示流已被丢弃，数据直接丢弃
                             let Ok(permit) = budget.acquire_many(n).await else { return };
                             permit.forget();
-                            let _ = tx.send(data.into()).await;
+                            let _ = tx.send(data).await;
                         };
                         if deliver_or_stall(deliver, id, &output, &read_failure).await? {
                             log::debug!("multiplex stream {id} stopped reading for {}s while other streams wait, closing it", STALL_TIMEOUT.as_secs());
@@ -602,8 +621,8 @@ mod tests {
                 let mut fast = session.open().await.unwrap();
                 let begin = std::time::Instant::now();
                 if stalled {
-                    for _ in 0..33 {
-                        frame(&mut peer, 1, &[1; 4096]).await;
+                    for _ in 0..(STREAM_BUDGET / 8192 + 1) {
+                        frame(&mut peer, 1, &[1; 8192]).await;
                     }
                 }
                 frame(&mut peer, 3, b"fast").await;
@@ -632,12 +651,12 @@ mod tests {
     #[tokio::test]
     async fn stalled_stream_is_bounded_and_other_stream_survives() {
         tokio::time::timeout(Duration::from_secs(3), async {
-            let (carrier, mut peer) = tokio::io::duplex(256 * 1024);
+            let (carrier, mut peer) = tokio::io::duplex(STREAM_BUDGET + 128 * 1024);
             let session = Session::new(Box::new(carrier));
             let mut slow = session.open().await.unwrap();
             let mut fast = session.open().await.unwrap();
-            for _ in 0..33 {
-                frame(&mut peer, 1, &[1; 4096]).await;
+            for _ in 0..(STREAM_BUDGET / 8192 + 1) {
+                frame(&mut peer, 1, &[1; 8192]).await;
             }
             frame(&mut peer, 3, b"fast").await;
             let mut b = [0; 4];
