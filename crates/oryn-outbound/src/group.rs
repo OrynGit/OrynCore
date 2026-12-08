@@ -226,11 +226,39 @@ impl GroupOutbound {
         store: Arc<HealthStore>,
         selected: Option<&str>,
     ) -> GroupOutbound {
+        let smart = if kind == GroupKind::Smart {
+            Some(crate::smart::Smart::from_members(&members))
+        } else {
+            None
+        };
+        Self::new_with_smart(
+            name,
+            kind,
+            members,
+            health_spec,
+            disable_udp,
+            store,
+            selected,
+            smart,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_smart(
+        name: String,
+        kind: GroupKind,
+        members: Vec<Arc<dyn Outbound>>,
+        health_spec: HealthSpec,
+        disable_udp: bool,
+        store: Arc<HealthStore>,
+        selected: Option<&str>,
+        smart: Option<Arc<crate::smart::Smart>>,
+    ) -> GroupOutbound {
         let initial = selected
             .and_then(|s| members.iter().position(|m| m.tag() == s))
             .unwrap_or(0);
         GroupOutbound {
-            smart: None,
+            smart,
             name,
             kind,
             members,
@@ -274,6 +302,16 @@ impl GroupOutbound {
     /// Smart 组的使用状态；非 Smart 组为 `None`。
     pub fn smart_usage(&self) -> Option<serde_json::Value> {
         self.smart.as_ref().map(|s| s.usage())
+    }
+
+    /// Smart 组近期使用频率最高的成员；非 Smart 组或近期无有效使用时返回 `None`。
+    pub fn smart_most_used_member(&self) -> Option<Arc<dyn Outbound>> {
+        let tag = self.smart.as_ref()?.most_used_tag()?;
+        self.members.iter().find(|m| m.tag() == tag).cloned()
+    }
+
+    pub fn udp_disabled(&self) -> bool {
+        self.disable_udp
     }
 
     pub fn kind(&self) -> GroupKind {

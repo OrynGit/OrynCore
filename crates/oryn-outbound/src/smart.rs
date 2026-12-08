@@ -28,6 +28,8 @@ const JITTER_FLOOR_MS: f64 = 5.0;
 const MOST_USED_SHARE: f64 = 0.4;
 const MOST_USED_MIN: f64 = 8.0;
 const OCCASIONAL_MIN: f64 = 2.0;
+/// 判定 Smart 组「有近期使用」的衰减尝试量下限，避免长久衰减后的极小浮点残余误判为活跃使用。
+const MIN_USAGE_ATTEMPTS: f64 = 1e-3;
 
 /// 评分用的延迟：端到端（首次写出到首个响应字节，池化协议热池命中也有）优先，
 /// 其次承载拨号、探针；都没有时为 `None`（按 300 ms 计）。返回值与来源。
@@ -1588,6 +1590,63 @@ impl Smart {
             }).collect::<Vec<_>>(),
         })
     }
+
+    /// 近期使用频率最高的成员标签；近期无有效使用（衰减后尝试量低于阈值）时返回 `None`。
+    /// 排名口径与 `smart_usage` 一致（同节点各地址族衰减尝试量之和，并列保持配置顺序）。
+    pub fn most_used_tag(&self) -> Option<String> {
+        let now = Instant::now();
+        let s = self.state.lock().unwrap();
+        let mut totals: Vec<(&str, &str, f64)> = Vec::new();
+        for c in &self.candidates {
+            let attempts = s
+                .usage
+                .get(&PathRef(&c.node, c.family) as &dyn PathLookup)
+                .map_or(0.0, |e| {
+                    let (a, b) = e.values(now, &s.tuning);
+                    a + b
+                });
+            if let Some(entry) = totals
+                .iter_mut()
+                .find(|(node, _, _)| *node == c.node.as_str())
+            {
+                entry.2 += attempts;
+            } else {
+                totals.push((c.node.as_str(), c.outbound.tag(), attempts));
+            }
+        }
+        totals
+            .into_iter()
+            .filter(|(_, _, attempts)| *attempts >= MIN_USAGE_ATTEMPTS)
+            .fold(None::<(&str, f64)>, |best, (_, tag, attempts)| match best {
+                Some((_, best_attempts)) if attempts <= best_attempts => best,
+                _ => Some((tag, attempts)),
+            })
+            .map(|(tag, _)| tag.to_string())
+    }
+
+    /// 按成员列表直接构造默认 Smart 实例（仅 `Unknown` 地址族，用于不经完整配置表构造的策略组）。
+    pub(crate) fn from_members(members: &[Arc<dyn Outbound>]) -> Arc<Self> {
+        let candidates = members
+            .iter()
+            .filter(|m| !m.is_reject())
+            .map(|m| Candidate {
+                node: m.tag().to_string(),
+                family: Family::Unknown,
+                outbound: m.clone(),
+                factor: 1.0,
+                tcp_only: false,
+                server: None,
+                udp_only: false,
+                supports_udp: true,
+            })
+            .collect();
+        Arc::new(Self {
+            resolver: None,
+            state: Arc::new(Mutex::new(State::default())),
+            candidates,
+            spec: SmartSpec::default(),
+        })
+    }
 }
 
 const RETENTION_SECS: u64 = 7 * 24 * 3600;
@@ -2607,6 +2666,64 @@ mod tests {
             .unwrap()
             .iter()
             .all(|n| n["attempts"] == 0.0));
+    }
+
+    #[test]
+    fn smart_most_used_tag_picks_highest_respects_ties_and_decays() {
+        let smart = nodes(vec![("a", mock("a")), ("b", mock("b")), ("c", mock("c"))]);
+        assert_eq!(smart.most_used_tag(), None);
+
+        // b 有更高使用量时返回 b
+        usage_event(&smart, PathKey("a".into(), Family::V4), 0, true);
+        usage_event(&smart, PathKey("b".into(), Family::V4), 0, true);
+        usage_event(&smart, PathKey("b".into(), Family::V4), 0, false);
+        assert_eq!(smart.most_used_tag().as_deref(), Some("b"));
+
+        // 并列时按配置顺序返回排在前面的 a
+        {
+            let mut s = smart.state.lock().unwrap();
+            let now = Instant::now();
+            s.usage.clear();
+            s.usage.insert(
+                PathKey("a".into(), Family::V4),
+                Evidence {
+                    success: 3.0,
+                    at: now,
+                    ..Evidence::default()
+                },
+            );
+            s.usage.insert(
+                PathKey("b".into(), Family::V4),
+                Evidence {
+                    success: 3.0,
+                    at: now,
+                    ..Evidence::default()
+                },
+            );
+        }
+        assert_eq!(smart.most_used_tag().as_deref(), Some("a"));
+
+        // 衰减到低于有效下限时按未使用处理
+        {
+            let mut s = smart.state.lock().unwrap();
+            let now = Instant::now();
+            s.usage.clear();
+            s.usage.insert(
+                PathKey("a".into(), Family::V4),
+                Evidence {
+                    success: MIN_USAGE_ATTEMPTS * 0.5,
+                    at: now,
+                    ..Evidence::default()
+                },
+            );
+        }
+        assert_eq!(smart.most_used_tag(), None);
+
+        // 换网清空后返回 None
+        usage_event(&smart, PathKey("c".into(), Family::V4), 0, true);
+        assert_eq!(smart.most_used_tag().as_deref(), Some("c"));
+        smart.on_network_changed();
+        assert_eq!(smart.most_used_tag(), None);
     }
 }
 
