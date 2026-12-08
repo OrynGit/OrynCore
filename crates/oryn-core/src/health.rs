@@ -63,6 +63,10 @@ async fn provider_loop(state: Weak<RuntimeState>, index: usize) {
     let mut first = true;
     loop {
         let Some(st) = state.upgrade() else { return };
+        let mut asleep = st.asleep.clone();
+        drop(st);
+        crate::context::wait_awake(&mut asleep).await;
+        let Some(st) = state.upgrade() else { return };
         let Some(provider) = st.config.proxy_providers.get(index) else {
             return;
         };
@@ -95,6 +99,10 @@ async fn group_loop(state: Weak<RuntimeState>, index: usize) {
     tokio::time::sleep(INITIAL_DELAY).await;
     let mut first = true;
     loop {
+        let Some(st) = state.upgrade() else { return };
+        let mut asleep = st.asleep.clone();
+        drop(st);
+        crate::context::wait_awake(&mut asleep).await;
         let Some(st) = state.upgrade() else { return };
         let group = st.routing.outbounds[index].clone();
         let Some(g) = group.as_group() else { return };
@@ -439,10 +447,25 @@ async fn udp_probe(
 }
 
 /// 一个 Engine 共用每 5 秒一次的探针预算，最多 12 次/分钟、并发 1；同一循环负责定期保存学习状态。
+/// - 休眠期间完全暂停，0 射频发包；
+/// - 清醒期若最近 60 秒无活跃流量且无待恢复熔断路径，跳过主动 TCP 拨号并退避至 30 秒，
+///   避免空闲时 5 秒周期拨号锁死蜂窝 RRC 基带高功耗；
+/// - 学习状态落盘放宽至 5 分钟（`sleep` / `stop` 时同步立即落盘）。
 async fn smart_loop(state: Weak<RuntimeState>) {
+    const ACTIVE_INTERVAL: Duration = Duration::from_secs(5);
+    const IDLE_INTERVAL: Duration = Duration::from_secs(30);
+    const SAVE_INTERVAL: Duration = Duration::from_secs(300);
     let mut round = 0usize;
+    let mut last_save = Instant::now();
+    let mut next_sleep = ACTIVE_INTERVAL;
     loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(next_sleep).await;
+        let Some(st) = state.upgrade() else {
+            return;
+        };
+        let mut asleep = st.asleep.clone();
+        drop(st);
+        crate::context::wait_awake(&mut asleep).await;
         let Some(st) = state.upgrade() else {
             return;
         };
@@ -459,16 +482,30 @@ async fn smart_loop(state: Weak<RuntimeState>) {
         if groups.is_empty() {
             return;
         }
-        // 每分钟把有新证据的 Smart 学习状态落盘一次（热路径不碰磁盘）。
-        if round % 12 == 11 {
+        if last_save.elapsed() >= SAVE_INTERVAL {
             for group in groups.iter().filter_map(|g| g.as_group()) {
                 group.smart_save();
             }
+            last_save = Instant::now();
         }
-        let selected = groups[round % groups.len()].clone();
-        let path = round / groups.len();
-        round = round.wrapping_add(1);
+        // 只探测近 60 秒内被使用或存在熔断/半开恢复路径的 Smart 组。
+        let active_groups: Vec<_> = groups
+            .into_iter()
+            .filter(|o| {
+                o.as_group().is_some_and(|g| {
+                    g.idle_secs().is_some_and(|s| s < 60) || g.smart_needs_probe()
+                })
+            })
+            .collect();
         drop(st);
+        if active_groups.is_empty() {
+            next_sleep = IDLE_INTERVAL;
+            continue;
+        }
+        next_sleep = ACTIVE_INTERVAL;
+        let selected = active_groups[round % active_groups.len()].clone();
+        let path = round / active_groups.len();
+        round = round.wrapping_add(1);
         if let Some(group) = selected.as_group() {
             group.smart_probe(path).await;
         }

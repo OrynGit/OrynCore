@@ -81,8 +81,29 @@ impl Session {
                 let mut ticker = tokio::time::interval(Duration::from_secs(15));
                 ticker.tick().await;
                 let mut wire = Vec::with_capacity(4096);
+                let mut idle_ticks = 0u8;
                 loop {
-                    let command = tokio::select! {command=rx.recv()=>match command{Some(c)=>c,None=>break},_=ticker.tick()=>Command::Frame(Frame{kind:2,id:0,data:vec![]})};
+                    let command = tokio::select! {
+                        command = rx.recv() => match command {
+                            Some(c) => { idle_ticks = 0; c }
+                            None => break,
+                        },
+                        _ = ticker.tick() => {
+                            let has_streams = write_weak
+                                .upgrade()
+                                .is_some_and(|s| !s.streams.lock().unwrap().is_empty());
+                            if !has_streams {
+                                idle_ticks = idle_ticks.saturating_add(1);
+                                // 0 活跃流持续 90s 自动断开共享 mux，避免每 15s 保活唤醒蜂窝射频。
+                                if idle_ticks >= 6 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            idle_ticks = 0;
+                            Command::Frame(Frame { kind: 2, id: 0, data: vec![] })
+                        }
+                    };
                     match command {
                         Command::Frame(f) => {
                             // 9 字节头与载荷合并为一次写出，配合 4087 字节分块恰好落进单条 Sudoku AEAD 记录。

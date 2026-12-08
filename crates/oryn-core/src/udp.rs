@@ -37,7 +37,10 @@ struct Session {
     tx: mpsc::Sender<Vec<u8>>,
     queued_bytes: Rc<Cell<usize>>,
     generation: u64,
+    #[cfg(test)]
     last_active: Rc<Cell<Instant>>,
+    /// 布尔活跃位：热路径每包仅置位，不调用 `Instant::now()`，空闲定时器到期再消费。
+    activity: Rc<Cell<bool>>,
 }
 
 impl Drop for Session {
@@ -184,7 +187,7 @@ pub fn handle_datagram(ctx: &Rc<EngineCtx>, dg: UdpDatagram) {
     {
         let sessions = ctx.udp.sessions.borrow();
         if let Some(s) = sessions.get(&key) {
-            s.last_active.set(Instant::now());
+            s.activity.set(true);
             // 队列满时丢弃：UDP 本身允许丢包
             let payload_len = dg.payload.len();
             if s.queued_bytes
@@ -225,6 +228,7 @@ pub fn handle_datagram(ctx: &Rc<EngineCtx>, dg: UdpDatagram) {
     let generation = ctx.udp.generation.get() + 1;
     ctx.udp.generation.set(generation);
     let last_active = Rc::new(Cell::new(Instant::now()));
+    let activity = Rc::new(Cell::new(false));
     sessions.insert(
         key,
         Session {
@@ -232,7 +236,9 @@ pub fn handle_datagram(ctx: &Rc<EngineCtx>, dg: UdpDatagram) {
             tx,
             queued_bytes: queued_bytes.clone(),
             generation,
+            #[cfg(test)]
             last_active: last_active.clone(),
+            activity: activity.clone(),
         },
     );
     drop(sessions);
@@ -247,7 +253,7 @@ pub fn handle_datagram(ctx: &Rc<EngineCtx>, dg: UdpDatagram) {
         key,
         generation,
     };
-    tokio::task::spawn_local(run_session(ctx.clone(), key, queue, last_active));
+    tokio::task::spawn_local(run_session(ctx.clone(), key, queue, last_active, activity));
 }
 
 async fn run_session(
@@ -255,6 +261,7 @@ async fn run_session(
     key: Key,
     mut rx: SessionQueue,
     last_active: Rc<Cell<Instant>>,
+    activity: Rc<Cell<bool>>,
 ) {
     let Some(mut close) = ctx
         .udp
@@ -267,6 +274,8 @@ async fn run_session(
         return;
     };
     let idle = Cell::new(IDLE_TIMEOUT);
+    // 清除首次调度前已入队初始包置下的活跃位，后续新包或回包才会延长空闲窗口。
+    activity.set(false);
     // 整条处理链只创建一次；取消后丢弃 PacketConn，不重试部分完成的 send。
     // 共享协议既有的 fail-closed 边界仍可能关闭共享承载。
     tokio::select! {
@@ -276,9 +285,13 @@ async fn run_session(
         }} => {},
         _ = async { loop {
             tokio::time::sleep_until(tokio::time::Instant::from_std(last_active.get() + idle.get())).await;
-            if last_active.get().elapsed() >= idle.get() { break; }
+            if activity.replace(false) {
+                last_active.set(Instant::now());
+            } else if last_active.get().elapsed() >= idle.get() {
+                break;
+            }
         }} => {},
-        _ = run_session_io(&ctx, key, &mut rx, &last_active, &idle) => {},
+        _ = run_session_io(&ctx, key, &mut rx, &last_active, &activity, &idle) => {},
     }
 }
 
@@ -287,6 +300,7 @@ async fn run_session_io(
     key: Key,
     rx: &mut SessionQueue,
     last_active: &Rc<Cell<Instant>>,
+    activity: &Rc<Cell<bool>>,
     idle_limit: &Cell<Duration>,
 ) {
     let (source, destination) = key;
@@ -547,7 +561,9 @@ async fn run_session_io(
                             None => break,
                         },
                         _ = &mut sleep => {
-                            if last_active.get().elapsed() >= idle {
+                            if activity.replace(false) {
+                                last_active.set(Instant::now());
+                            } else if last_active.get().elapsed() >= idle {
                                 break;
                             }
                             sleep.as_mut().reset(tokio::time::Instant::from_std(
@@ -580,7 +596,7 @@ async fn run_session_io(
                                 // 改写了目标（或返回域名）时，回包以应用原本的目的地址作为来源
                                 _ => destination,
                             };
-                            last_active.set(Instant::now());
+                            activity.set(true);
                             ctx.stack.send_udp(from, source, &buf[..n]);
                             conn.add_down(n as u64);
                             ctx.stats.add_down(n as u64);

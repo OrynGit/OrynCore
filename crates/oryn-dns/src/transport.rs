@@ -79,6 +79,17 @@ impl Client {
         *self.via.lock().unwrap() = via;
     }
 
+    /// 休眠时主动释放全部空闲长连接（DoT / DoH H2 / DoQ / DoH3），避免后台射频保活与唤醒。
+    pub fn clear_idle(&self) {
+        self.tls_idle.lock().unwrap().clear();
+        self.h2.lock().unwrap().take();
+        if let Some((endpoint, conn)) = self.quic.lock().unwrap().take() {
+            conn.close(0u32.into(), b"sleep");
+            endpoint.close(0u32.into(), b"sleep");
+        }
+        self.h3.lock().unwrap().take();
+    }
+
     fn via(&self) -> Via {
         self.via.lock().unwrap().clone()
     }

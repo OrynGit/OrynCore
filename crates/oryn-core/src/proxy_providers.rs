@@ -37,8 +37,6 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// 启动时等待缺少缓存的集合下载完成的总时长。
 const STARTUP_BUDGET: Duration = Duration::from_secs(15);
-/// 从未成功下载时的重试间隔。
-const RETRY: Duration = Duration::from_secs(60);
 /// 多数订阅服务据此返回 mihomo YAML。
 const DEFAULT_USER_AGENT: &str = "clash.meta";
 static DOWNLOAD_LIMIT: Semaphore = Semaphore::const_new(2);
@@ -245,8 +243,18 @@ async fn update_loop(
     interval: Option<Duration>,
 ) {
     let mut wait = first;
+    let mut failures: u32 = 0;
+    let mut asleep = ctx.asleep.subscribe();
+    let mut net_epoch = ctx.network_epoch.subscribe();
     loop {
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            res = net_epoch.changed(), if failures > 0 => {
+                if res.is_err() { return; }
+                failures = 0;
+            }
+        }
+        crate::context::wait_awake(&mut asleep).await;
         let Some(st) = state.upgrade() else { return };
         let result = download(&ctx, &st, i).await;
         // 当前配置编译时还没有这个集合的内容（例如启动时下载超时后才写入缓存），同样需要重新编译
@@ -254,18 +262,25 @@ async fn update_loop(
         drop(st);
         match result {
             // 内容变化：重新编译后整个运行状态被替换，本任务随旧状态结束；
-            // 编译失败时保留循环并退避重试，避免永久停更。
+            // 编译失败时保留循环并指数退避重试，避免永久停更或 60s 死循环耗电。
             Ok(changed) if changed || !loaded => {
                 if schedule_reload(&ctx) {
                     return;
                 }
-                wait = interval.map_or(RETRY, |iv| iv.min(RETRY * 10));
+                failures = failures.saturating_add(1);
+                wait = crate::context::retry_backoff(failures, interval);
             }
-            Ok(_) => match interval {
-                Some(iv) => wait = iv,
-                None => return,
-            },
-            Err(_) => wait = interval.map_or(RETRY, |iv| iv.min(RETRY * 10)),
+            Ok(_) => {
+                failures = 0;
+                match interval {
+                    Some(iv) => wait = iv,
+                    None => return,
+                }
+            }
+            Err(_) => {
+                failures = failures.saturating_add(1);
+                wait = crate::context::retry_backoff(failures, interval);
+            }
         }
     }
 }
@@ -402,7 +417,10 @@ pub async fn download(
             }
         }
         if let Some(raw) = &traffic {
-            let _ = crate::providers::write_atomic(&userinfo_path(&path), raw.as_bytes());
+            let ui_path = userinfo_path(&path);
+            if !crate::cache_compare::matches(&ui_path, raw.as_bytes()).unwrap_or(false) {
+                let _ = crate::providers::write_atomic(&ui_path, raw.as_bytes());
+            }
         }
         Ok((
             changed,

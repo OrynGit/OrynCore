@@ -275,6 +275,40 @@ impl SshOutbound {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ssh handshake timed out"))??;
         let handle = Arc::new(handle);
         *self.session.lock().unwrap() = Some(handle.clone());
+        // 空闲断开监控：连续 120s 无活跃 TCP/UDP 通道时关闭共享 SSH 连接，避免 30s keepalive 永久唤醒射频。
+        let session_slot = self.session.clone();
+        let tcp_slots = self.tcp_slots.clone();
+        let udp_slots = self.udp_slots.clone();
+        let watched = handle.clone();
+        tokio::spawn(async move {
+            let mut idle_checks = 0u8;
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if watched.is_closed() {
+                    break;
+                }
+                let still_current = session_slot
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &watched));
+                if !still_current {
+                    break;
+                }
+                if tcp_slots.used() == 0 && udp_slots.available_permits() == 32 {
+                    idle_checks += 1;
+                    if idle_checks >= 2 {
+                        let mut guard = session_slot.lock().unwrap();
+                        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &watched)) {
+                            guard.take();
+                        }
+                        break;
+                    }
+                } else {
+                    idle_checks = 0;
+                }
+            }
+        });
         Ok(handle)
     }
 
@@ -316,7 +350,9 @@ impl SessionControl for SshControl {
     fn on_network_changed(&self) {
         self.clear();
     }
-    fn on_sleep(&self) {}
+    fn on_sleep(&self) {
+        self.clear();
+    }
     fn on_wake(&self) {
         self.clear();
     }

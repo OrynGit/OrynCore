@@ -256,6 +256,13 @@ impl GroupOutbound {
         }
     }
 
+    /// Smart 组是否存在熔断/半开恢复路径需要主动探活。
+    pub fn smart_needs_probe(&self) -> bool {
+        self.smart
+            .as_ref()
+            .is_some_and(|s| s.needs_recovery_probe())
+    }
+
     pub fn smart_explain(
         &self,
         target: &TargetAddr,

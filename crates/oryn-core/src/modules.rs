@@ -182,7 +182,9 @@ fn write_validated_snapshot(dir: &Path, spec: &oryn_config::ModuleSpec) -> Resul
         return Err("validated module exceeds cache limit".into());
     }
     let file = dir.join(snapshot_key(spec));
-    crate::providers::write_atomic(&file, &bytes).map_err(|e| e.to_string())?;
+    if !crate::cache_compare::matches(&file, &bytes).unwrap_or(false) {
+        crate::providers::write_atomic(&file, &bytes).map_err(|e| e.to_string())?;
+    }
     trim_cache(dir, &file)?;
     Ok(())
 }
@@ -869,7 +871,12 @@ async fn fetch_resource_with(
     };
     let out = match fetch(&connector, request, &options).await {
         Ok(r) if r.is_success() => {
-            if let Err(e) = crate::providers::write_atomic(&file, &r.body) {
+            let write_res = if crate::cache_compare::matches(&file, &r.body).unwrap_or(false) {
+                Ok(())
+            } else {
+                crate::providers::write_atomic(&file, &r.body)
+            };
+            if let Err(e) = write_res {
                 Err(e.to_string())
             } else if let Err(e) = trim_cache(&dir, &file) {
                 Err(e)
@@ -896,8 +903,10 @@ pub fn schedule(ctx: &Rc<EngineCtx>, state: &Rc<crate::context::RuntimeState>) {
             let delay = MODULE_RETRY_BACKOFF_SECS[attempt];
             let weak = Rc::downgrade(ctx);
             let state_weak = Rc::downgrade(state);
+            let mut asleep = ctx.asleep.subscribe();
             state.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
+                crate::context::wait_awake(&mut asleep).await;
                 let (Some(ctx), Some(state)) = (weak.upgrade(), state_weak.upgrade()) else {
                     return;
                 };
@@ -928,8 +937,10 @@ pub fn schedule(ctx: &Rc<EngineCtx>, state: &Rc<crate::context::RuntimeState>) {
     };
     let weak = Rc::downgrade(ctx);
     let state_weak = Rc::downgrade(state);
+    let mut asleep = ctx.asleep.subscribe();
     state.spawn(async move {
         tokio::time::sleep(Duration::from_secs(interval.max(60))).await;
+        crate::context::wait_awake(&mut asleep).await;
         let (Some(ctx), Some(state)) = (weak.upgrade(), state_weak.upgrade()) else {
             return;
         };

@@ -42,7 +42,7 @@ pub struct Hysteria2Outbound {
     #[cfg(test)]
     auth_driver: Mutex<Option<tokio::task::AbortHandle>>,
     streams: Slots,
-    udp: Mutex<Option<Arc<UdpHub>>>,
+    udp: Arc<Mutex<Option<Arc<UdpHub>>>>,
 }
 
 struct AuthCache {
@@ -136,7 +136,7 @@ impl Hysteria2Outbound {
             #[cfg(test)]
             auth_driver: Mutex::new(None),
             streams: Slots::default(),
-            udp: Mutex::new(None),
+            udp: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -259,7 +259,40 @@ impl Hysteria2Outbound {
         *self.auth.lock().unwrap() = Some(keep.clone());
         attempt.disarm();
         self.udp.lock().unwrap().take();
+        self.spawn_idle_reaper(conn.clone());
         Ok((udp, keep))
+    }
+
+    /// 按需保活回收：无活跃 TCP/UDP 流持续 30 秒后关闭空闲 QUIC 连接，
+    /// 避免 10 秒 QUIC PING 24 小时锁死蜂窝射频；有活跃流期间保持正常保活。
+    fn spawn_idle_reaper(&self, conn: quinn::Connection) {
+        let streams = self.streams.clone();
+        let udp = self.udp.clone();
+        tokio::spawn(async move {
+            let id = conn.stable_id();
+            let mut idle_rounds = 0u8;
+            loop {
+                tokio::select! {
+                    _ = conn.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                if conn.close_reason().is_some() {
+                    break;
+                }
+                let udp_active = udp.lock().unwrap().as_ref().is_some_and(|hub| {
+                    hub.conn.stable_id() == id && !hub.sessions.lock().unwrap().is_empty()
+                });
+                if streams.used() == 0 && !udp_active {
+                    idle_rounds += 1;
+                    if idle_rounds >= 1 {
+                        conn.close(0u32.into(), b"idle");
+                        break;
+                    }
+                } else {
+                    idle_rounds = 0;
+                }
+            }
+        });
     }
 
     fn apply_server_rate(&self, value: &str) {

@@ -240,7 +240,7 @@ pub struct MuxOutbound {
     connecting: Arc<AtomicUsize>,
     /// 握手结束（成功或失败）时通知。
     ready: Arc<Notify>,
-    cleaner: StdMutex<Option<Driver>>,
+    cleaner: Arc<StdMutex<Option<Driver>>>,
     any: Option<oryn_config::AnyTlsSpec>,
     udp: bool,
 }
@@ -252,7 +252,7 @@ impl MuxOutbound {
             pool: Arc::new(StdMutex::new(Vec::new())),
             connecting: Arc::new(AtomicUsize::new(0)),
             ready: Arc::new(Notify::new()),
-            cleaner: StdMutex::new(None),
+            cleaner: Arc::new(StdMutex::new(None)),
             any: None,
             udp: true,
         }
@@ -282,16 +282,18 @@ impl MuxOutbound {
     }
     fn start_cleaner(&self) {
         let mut cleaner = self.cleaner.lock().unwrap();
-        if cleaner.is_some() {
+        if cleaner.as_ref().is_some_and(|d| !d.0.is_finished()) {
             return;
         }
         let pool = Arc::downgrade(&self.pool);
+        let cleaner_slot = Arc::downgrade(&self.cleaner);
         // 0 秒间隔会让 tokio::time::interval panic；不依赖配置层兜底
         let check = self.any.as_ref().map_or(5, |s| s.idle_check_secs).max(1);
         let timeout = Duration::from_secs(self.any.as_ref().map_or(30, |s| s.idle_timeout_secs));
         let min = self.any.as_ref().map_or(0, |s| s.min_idle_sessions);
         *cleaner = Some(Driver(tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(check));
+            tick.tick().await;
             loop {
                 tick.tick().await;
                 let Some(pool) = pool.upgrade() else {
@@ -316,6 +318,13 @@ impl MuxOutbound {
                         true
                     }
                 });
+                // 池空时自动退出清理任务（清除槽位），避免测速/闲置后留下永久 5s/30s 僵尸定时器。
+                if pool.is_empty() {
+                    if let Some(slot) = cleaner_slot.upgrade() {
+                        *slot.lock().unwrap() = None;
+                    }
+                    break;
+                }
             }
         })));
     }
@@ -550,12 +559,14 @@ impl AsyncWrite for MuxStream {
 }
 struct MuxControl {
     pool: Arc<StdMutex<Vec<Entry>>>,
+    cleaner: Arc<StdMutex<Option<Driver>>>,
     ready: Arc<Notify>,
     inner: Option<Arc<dyn SessionControl>>,
 }
 impl MuxControl {
     fn clear(&self) {
         self.pool.lock().unwrap().clear();
+        self.cleaner.lock().unwrap().take();
         self.ready.notify_waiters();
     }
 }
@@ -567,6 +578,7 @@ impl SessionControl for MuxControl {
         }
     }
     fn on_sleep(&self) {
+        self.clear();
         if let Some(inner) = &self.inner {
             inner.on_sleep();
         }
@@ -595,6 +607,7 @@ impl Outbound for MuxOutbound {
     fn session_control(&self) -> Option<Arc<dyn SessionControl>> {
         Some(Arc::new(MuxControl {
             pool: self.pool.clone(),
+            cleaner: self.cleaner.clone(),
             ready: self.ready.clone(),
             inner: self.inner.session_control(),
         }))

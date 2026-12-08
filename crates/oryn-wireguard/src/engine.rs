@@ -1812,16 +1812,24 @@ impl Engine {
             .iface
             .poll_delay(now_smol(), &self.sockets)
             .map(|d| Duration::from_micros(d.total_micros()));
-        // 逐对端 keepalive（如 Tailscale 仅对有直连端点的对端开 25 s 保活）同样需要驱动空闲定时器（OrynCore#43）。
-        let keepalive = !self.asleep
-            && self.peers.iter().any(|p| {
-                !p.dormant
-                    && p.has_session()
-                    && p.effective_keepalive(self.spec.keepalive_secs) > 0
-            });
+        if self.asleep {
+            // 休眠期间禁止因静默 TCP 流或保活每秒唤醒（0 Hz 休眠），仅保留 smoltcp 实际挂起的协议定时器。
+            return wait;
+        }
         let handshaking = self.peers.iter().any(|p| p.handshake.is_some());
-        if !self.tcp.is_empty() || handshaking || keepalive {
+        if !self.tcp.is_empty() || handshaking {
             wait = Some(wait.map_or(TICK, |w| w.min(TICK)));
+        } else if let Some(min_ka) = self
+            .peers
+            .iter()
+            .filter(|p| !p.dormant && p.has_session())
+            .map(|p| p.effective_keepalive(self.spec.keepalive_secs))
+            .filter(|&k| k > 0)
+            .min()
+        {
+            // 空闲仅有保活对端时，放宽至 min(keepalive/2, 5s) 而非 1 Hz 空醒。
+            let ka_tick = Duration::from_secs(u64::from(min_ka / 2).clamp(1, 5));
+            wait = Some(wait.map_or(ka_tick, |w| w.min(ka_tick)));
         }
         wait
     }

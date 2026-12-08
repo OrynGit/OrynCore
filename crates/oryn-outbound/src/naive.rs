@@ -221,14 +221,46 @@ impl Outbound for NaiveOutbound {
         "naive"
     }
     fn session_control(&self) -> Option<Arc<dyn crate::SessionControl>> {
-        #[cfg(feature = "hysteria2")]
-        {
-            self.quic
-                .as_ref()
-                .map(|q| Arc::new(crate::QuicControl(q.clone())) as Arc<dyn crate::SessionControl>)
+        struct NaiveControl {
+            pool: oryn_transport::GrpcPool,
+            #[cfg(feature = "hysteria2")]
+            quic: Option<Arc<QuicClient>>,
         }
-        #[cfg(not(feature = "hysteria2"))]
-        None
+        impl crate::SessionControl for NaiveControl {
+            fn on_network_changed(&self) {
+                self.pool.clear();
+                #[cfg(feature = "hysteria2")]
+                if let Some(q) = &self.quic {
+                    q.on_network_changed();
+                }
+            }
+            fn on_sleep(&self) {
+                self.pool.clear();
+                #[cfg(feature = "hysteria2")]
+                if let Some(q) = &self.quic {
+                    q.on_sleep();
+                }
+            }
+            fn on_wake(&self) {
+                self.pool.clear();
+                #[cfg(feature = "hysteria2")]
+                if let Some(q) = &self.quic {
+                    q.on_wake();
+                }
+            }
+            fn on_config_replaced(&self) {
+                self.pool.clear();
+                #[cfg(feature = "hysteria2")]
+                if let Some(q) = &self.quic {
+                    q.on_network_changed();
+                }
+            }
+        }
+        Some(Arc::new(NaiveControl {
+            pool: self.pool.clone(),
+            #[cfg(feature = "hysteria2")]
+            quic: self.quic.clone(),
+        }))
     }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
         let authority = match target {

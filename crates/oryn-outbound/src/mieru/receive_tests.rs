@@ -226,17 +226,19 @@ async fn outside_window_drop_is_acked_immediately_and_merged() {
             .unwrap();
     }
     let last = first_dropped + 5;
-    loop {
+    let last_window = loop {
         let ack = peer.next_ack().await;
         if ack.ack >= last {
-            break;
+            break ack.window;
         }
-    }
+    };
     peer.read_range(first_dropped, last).await;
-    // 应用排空后窗口重新打开。
-    loop {
-        if peer.next_ack().await.window > 0 {
-            break;
+    // 若最后一次确认时窗口仍为 0，应用排空后窗口应立即重新打开。
+    if last_window == 0 {
+        loop {
+            if peer.next_ack().await.window > 0 {
+                break;
+            }
         }
     }
     let ack = peer.data(last).await;

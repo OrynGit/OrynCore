@@ -24,6 +24,8 @@ struct Inner {
     /// `refresh-server-ip-interval`：解析结果的缓存（解析时刻，各对端端点）。
     resolved: Mutex<Option<(Instant, Endpoints)>>,
     resolve_generation: std::sync::atomic::AtomicU64,
+    /// 该节点是否实际建立过流量；未启用的沉睡 WireGuard 配置在换网时不做主动解析。
+    started: std::sync::atomic::AtomicBool,
     runtime: OnceLock<tokio::runtime::Handle>,
 }
 
@@ -48,6 +50,7 @@ impl WireGuardOutbound {
                 tunnel,
                 resolved: Mutex::new(None),
                 resolve_generation: std::sync::atomic::AtomicU64::new(0),
+                started: std::sync::atomic::AtomicBool::new(false),
                 runtime,
             }),
         })
@@ -160,14 +163,17 @@ impl SessionControl for Control {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             resolved.take();
         }
-        if let Some(runtime) = tokio::runtime::Handle::try_current()
-            .ok()
-            .or_else(|| self.0.runtime.get().cloned())
-        {
-            let inner = self.0.clone();
-            runtime.spawn(async move {
-                let _ = inner.endpoints().await;
-            });
+        // 仅对已实际启用过的节点做换网重解析，避免唤醒从未使用的沉睡配置节点。
+        if self.0.started.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(runtime) = tokio::runtime::Handle::try_current()
+                .ok()
+                .or_else(|| self.0.runtime.get().cloned())
+            {
+                let inner = self.0.clone();
+                runtime.spawn(async move {
+                    let _ = inner.endpoints().await;
+                });
+            }
         }
     }
     fn on_sleep(&self) {
@@ -190,6 +196,9 @@ impl Outbound for WireGuardOutbound {
         Some(Arc::new(Control(self.inner.clone())))
     }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {
+        self.inner
+            .started
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let endpoints = self.inner.endpoints().await?;
         let dest = self.inner.destination(&endpoints, target).await?;
         let stream = self.inner.tunnel.connect_tcp(&endpoints, dest).await?;
@@ -205,6 +214,9 @@ impl Outbound for WireGuardOutbound {
                 "wireguard udp is disabled",
             ));
         }
+        self.inner
+            .started
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let endpoints = self.inner.endpoints().await?;
         let session = self.inner.tunnel.bind_udp(&endpoints).await?;
         Ok(Box::new(WireGuardPacket {
@@ -341,6 +353,7 @@ mod tests {
             tunnel: inner.tunnel.clone(),
             resolved: Mutex::new(inner.resolved.lock().unwrap().clone()),
             resolve_generation: std::sync::atomic::AtomicU64::new(0),
+            started: std::sync::atomic::AtomicBool::new(false),
             runtime: OnceLock::new(),
         };
         let second = flaky.endpoints().await.unwrap();

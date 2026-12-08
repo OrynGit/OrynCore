@@ -19,7 +19,6 @@ use crate::download::{get_via, get_via_file};
 
 // 响应串行且限制为 16 MiB，避免两份数据库同时挤占 Extension 内存。
 const MAX_DB: usize = 16 * 1024 * 1024;
-const RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -200,8 +199,18 @@ async fn update_loop(
     interval: Option<Duration>,
 ) {
     let mut wait = first;
+    let mut failures: u32 = 0;
+    let mut asleep = ctx.asleep.subscribe();
+    let mut net_epoch = ctx.network_epoch.subscribe();
     loop {
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            res = net_epoch.changed(), if failures > 0 => {
+                if res.is_err() { return; }
+                failures = 0;
+            }
+        }
+        crate::context::wait_awake(&mut asleep).await;
         let Some(st) = state.upgrade() else { return };
         if !Rc::ptr_eq(&st, &ctx.state()) {
             return;
@@ -238,8 +247,13 @@ async fn update_loop(
                 }
             }
         };
+        if ok {
+            failures = 0;
+        } else {
+            failures = failures.saturating_add(1);
+        }
         wait = match (ok, interval) {
-            (false, _) => RETRY,
+            (false, _) => crate::context::retry_backoff(failures.saturating_add(1), interval),
             (true, Some(iv)) => iv,
             (true, None) => return,
         };

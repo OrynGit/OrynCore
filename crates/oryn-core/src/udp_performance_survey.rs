@@ -142,6 +142,7 @@ fn udp_blocked_quic_refunds_budget_and_preserves_generation() {
                 queued_bytes: bounded.bytes.clone(),
                 generation: bounded.generation,
                 last_active: Rc::new(Cell::new(Instant::now())),
+                activity: Rc::new(Cell::new(false)),
             },
         );
         for size in [2, 1, 1] {
@@ -230,6 +231,7 @@ fn udp_blocked_quic_refunds_budget_and_preserves_generation() {
                 queued_bytes: old.bytes.clone(),
                 generation: 1,
                 last_active: Rc::new(Cell::new(Instant::now())),
+                activity: Rc::new(Cell::new(false)),
             },
         );
         ctx.udp.clear();
@@ -245,6 +247,7 @@ fn udp_blocked_quic_refunds_budget_and_preserves_generation() {
                 queued_bytes: new.bytes.clone(),
                 generation: 2,
                 last_active: Rc::new(Cell::new(Instant::now())),
+                activity: Rc::new(Cell::new(false)),
             },
         );
         drop(old);
@@ -260,6 +263,7 @@ fn udp_blocked_quic_refunds_budget_and_preserves_generation() {
             pending.ctx = Rc::downgrade(&ctx);
             let key = pending.key;
             let last_active = Rc::new(Cell::new(Instant::now()));
+            let activity = Rc::new(Cell::new(false));
             ctx.udp.sessions.borrow_mut().insert(
                 key,
                 Session {
@@ -268,10 +272,16 @@ fn udp_blocked_quic_refunds_budget_and_preserves_generation() {
                     queued_bytes: pending.bytes.clone(),
                     generation: pending.generation,
                     last_active: last_active.clone(),
+                    activity: activity.clone(),
                 },
             );
-            let task =
-                tokio::task::spawn_local(run_session(ctx.clone(), key, pending, last_active));
+            let task = tokio::task::spawn_local(run_session(
+                ctx.clone(),
+                key,
+                pending,
+                last_active,
+                activity,
+            ));
             if started {
                 tokio::task::yield_now().await;
             }

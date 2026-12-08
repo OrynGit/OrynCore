@@ -380,7 +380,8 @@ impl DnsEngine {
         self.target_ip_policy.load(Ordering::Relaxed) & 2 != 0
     }
 
-    /// 新租约异步防抖落盘（500 ms 合并突发解析），不阻塞事件循环线程；`Drop` 与 `persist()` 仍同步落盘。
+    /// 新租约异步防抖落盘（30 秒合并突发解析，避免 500 ms 级 NAND 写放大）；
+    /// `on_sleep()`、`persist()` 与 `Drop` 仍会立即同步落盘。
     fn schedule_fakeip_save(&self) {
         if self.fakeip_save_pending.swap(true, Ordering::AcqRel) {
             return;
@@ -389,7 +390,7 @@ impl DnsEngine {
         let pending = self.fakeip_save_pending.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
                 pending.store(false, Ordering::Release);
                 let snapshot = pool.lock().unwrap().take_snapshot();
                 if let Some((path, bytes, gen)) = snapshot {
@@ -413,6 +414,15 @@ impl DnsEngine {
 
     pub fn persist(&self) {
         self.fakeip.lock().unwrap().save_if_due(true);
+    }
+
+    /// 休眠前刷盘脏 Fake-IP 租约并释放所有空闲上游长连接（DoT / DoH / DoQ / DoH3）。
+    pub fn on_sleep(&self) {
+        self.persist();
+        let clients: Vec<Arc<Client>> = self.clients.lock().unwrap().values().cloned().collect();
+        for client in clients {
+            client.clear_idle();
+        }
     }
 
     pub fn set_routing(&self, routing: Weak<Routing>) {

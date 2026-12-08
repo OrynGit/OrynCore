@@ -3005,6 +3005,15 @@ rules:
 }
 
 impl Smart {
+    /// 是否有熔断/恢复中的路径需要探活（用于空闲时决定是否跳过 5 秒主动 TCP 拨号）。
+    pub fn needs_recovery_probe(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .paths
+            .values()
+            .any(|p| p.open_until.is_some() || p.recovering)
+    }
+
     /// 只探测显式配置的代理服务器 TCP 承载，不访问任意网站、不发送业务数据。
     pub async fn probe(&self, index: usize) {
         let Some(resolver) = &self.resolver else {

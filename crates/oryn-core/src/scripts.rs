@@ -38,12 +38,19 @@ pub struct ScriptHost {
     http_pending: Arc<Semaphore>,
     bg_pending: Arc<Semaphore>,
     store: Arc<Mutex<Arc<BTreeMap<String, String>>>>,
+    store_dirty: Arc<std::sync::atomic::AtomicBool>,
+    store_save_pending: Arc<std::sync::atomic::AtomicBool>,
     persist_lock: Arc<Mutex<()>>,
     path: Option<std::path::PathBuf>,
     max_heap: usize,
     bg_max_heap: usize,
     max_body: usize,
     max_scripts: usize,
+}
+impl Drop for ScriptHost {
+    fn drop(&mut self) {
+        self.flush_store();
+    }
 }
 impl ScriptHost {
     pub fn new(dir: Option<&std::path::Path>) -> Self {
@@ -91,6 +98,8 @@ impl ScriptHost {
             http_pending: Arc::new(Semaphore::new(64)),
             bg_pending: Arc::new(Semaphore::new(32)),
             store: Arc::new(Mutex::new(Arc::new(store))),
+            store_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            store_save_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persist_lock: Arc::new(Mutex::new(())),
             path,
             max_heap,
@@ -156,6 +165,71 @@ impl ScriptHost {
     pub fn cancel(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.flush_store();
+    }
+    /// 把防抖缓存中的脚本持久存储立即同步落盘（`sleep` / `stop` / `Drop` 调用）。
+    pub fn flush_store(&self) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        if !self.store_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let _serial = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = Arc::clone(&*self.store.lock().unwrap_or_else(|e| e.into_inner()));
+        match serde_json::to_vec(&*snapshot)
+            .map_err(io::Error::other)
+            .and_then(|bytes| crate::providers::write_atomic(path, &bytes))
+        {
+            Ok(()) => {}
+            Err(e) => {
+                self.store_dirty.store(true, std::sync::atomic::Ordering::Release);
+                log::warn!("script store persist failed: {e}");
+            }
+        }
+    }
+    fn schedule_store_save(&self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.store_dirty.store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .store_save_pending
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let dirty = Arc::clone(&self.store_dirty);
+        let pending = Arc::clone(&self.store_save_pending);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                pending.store(false, std::sync::atomic::Ordering::Release);
+                if !dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    return;
+                }
+                let ok = tokio::task::spawn_blocking(move || {
+                    let _serial = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let snapshot = Arc::clone(&*store.lock().unwrap_or_else(|e| e.into_inner()));
+                    serde_json::to_vec(&*snapshot)
+                        .map_err(io::Error::other)
+                        .and_then(|bytes| crate::providers::write_atomic(&path, &bytes))
+                })
+                .await
+                .map_err(io::Error::other)
+                .and_then(|r| r);
+                if let Err(e) = ok {
+                    dirty.store(true, std::sync::atomic::Ordering::Release);
+                    log::warn!("script store persist failed: {e}");
+                }
+            });
+        } else {
+            self.store_save_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.flush_store();
+        }
     }
     pub fn set_network(&self, routing: Arc<oryn_dns::Routing>, dns: Arc<oryn_dns::DnsEngine>) {
         *self.network.write().unwrap_or_else(|e| e.into_inner()) = Some((routing, dns));
@@ -413,23 +487,7 @@ impl ScriptHost {
                 }
             };
             if changed {
-                if let Some(path) = self.path.clone() {
-                    let store = Arc::clone(&self.store);
-                    let persist_lock = Arc::clone(&self.persist_lock);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _serial = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let snapshot =
-                            Arc::clone(&*store.lock().unwrap_or_else(|e| e.into_inner()));
-                        match serde_json::to_vec(&*snapshot)
-                            .map_err(io::Error::other)
-                            .and_then(|bytes| crate::providers::write_atomic(&path, &bytes))
-                        {
-                            Ok(()) => {}
-                            Err(e) => log::warn!("script store persist failed: {e}"),
-                        }
-                    })
-                    .await;
-                }
+                self.schedule_store_save();
             }
         }
         for line in output.logs {
@@ -739,10 +797,12 @@ pub fn schedule(state: &std::rc::Rc<crate::context::RuntimeState>) {
             }
         };
         let weak = std::rc::Rc::downgrade(state);
+        let mut asleep = state.asleep.clone();
         let spec = spec.clone();
         state.spawn(async move {
             let mut last_fire: Option<chrono::DateTime<chrono::Local>> = None;
             loop {
+                crate::context::wait_awake(&mut asleep).await;
                 let now = chrono::Local::now();
                 let after = last_fire.map_or(now, |prev| prev.max(now));
                 let Some(next) = schedule.after(&after).next() else {
@@ -753,6 +813,9 @@ pub fn schedule(state: &std::rc::Rc<crate::context::RuntimeState>) {
                     .unwrap_or(Duration::ZERO)
                     .max(Duration::from_secs(1));
                 tokio::time::sleep(delay).await;
+                if *asleep.borrow_and_update() {
+                    continue;
+                }
                 last_fire = Some(next);
                 let Some(state) = weak.upgrade() else { break };
                 auxiliary(state, spec.clone()).await;

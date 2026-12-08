@@ -125,6 +125,8 @@ mod scripts {
         }
 
         pub fn cancel(&self) {}
+
+        pub fn flush_store(&self) {}
     }
 
     pub fn event(_state: &Rc<crate::context::RuntimeState>, _kind: &str) {}

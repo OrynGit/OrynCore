@@ -19,8 +19,6 @@ use crate::download::get_via;
 /// 未设置 `size-limit` 时的下载上限，防止异常文件耗尽内存。
 const DEFAULT_MAX_BODY: usize = 32 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
-/// 从未成功下载时的重试间隔。
-const RETRY: Duration = Duration::from_secs(60);
 static DOWNLOAD_LIMIT: Semaphore = Semaphore::const_new(2);
 
 struct SlotUpdateGuard(Arc<RuleSetSlot>);
@@ -224,14 +222,29 @@ async fn update_loop(
     interval: Option<Duration>,
 ) {
     let mut wait = first;
+    let mut failures: u32 = 0;
+    let mut asleep = ctx.asleep.subscribe();
+    let mut net_epoch = ctx.network_epoch.subscribe();
     loop {
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            res = net_epoch.changed(), if failures > 0 => {
+                if res.is_err() { return; }
+                failures = 0;
+            }
+        }
+        crate::context::wait_awake(&mut asleep).await;
         let Some(st) = state.upgrade() else { return };
         let ok = download(&ctx, &st, i).await.is_ok();
         let loaded = st.rule_sets.slot(i).is_some_and(|s| s.get().is_some());
         drop(st);
+        if ok {
+            failures = 0;
+        } else {
+            failures = failures.saturating_add(1);
+        }
         wait = match (ok, loaded, interval) {
-            (_, false, _) => RETRY,
+            (_, false, _) => crate::context::retry_backoff(failures, interval),
             (_, true, Some(iv)) => iv,
             (_, true, None) => return,
         };
@@ -426,7 +439,16 @@ pub async fn download(
             return Err("rule provider configuration changed".into());
         }
         if let Some(path) = cache_file(ctx.data_dir(), spec) {
-            if let Err(e) = write_atomic(&path, &resp.body) {
+            let unchanged = crate::cache_compare::matches(&path, &resp.body).unwrap_or(false);
+            if unchanged {
+                let touched = std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.set_modified(SystemTime::now()));
+                if touched.is_err() {
+                    let _ = write_atomic(&path, &resp.body);
+                }
+            } else if let Err(e) = write_atomic(&path, &resp.body) {
                 warn!("rule provider `{}`: cannot write cache: {e}", spec.name);
             }
         }

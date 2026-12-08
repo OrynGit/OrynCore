@@ -100,13 +100,13 @@ struct Live {
 pub struct QuicClient {
     params: QuicParams,
     dial: AsyncMutex<()>,
-    live: Mutex<Option<Live>>,
+    live: Arc<Mutex<Option<Live>>>,
     epoch: AtomicU64,
     epoch_tx: watch::Sender<u64>,
     asleep: Arc<AtomicBool>,
     use_brutal: AtomicBool,
     hop_port: Arc<HopPort>,
-    hop_task: Mutex<Option<JoinHandle<()>>>,
+    hop_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// TLS 配置跨连接复用，会话票据才能留到下一次拨号。
     tls: OnceLock<quinn::ClientConfig>,
     transport_override: Option<Arc<quinn::TransportConfig>>,
@@ -141,13 +141,13 @@ impl QuicClient {
         let client = Arc::new(Self {
             params,
             dial: AsyncMutex::new(()),
-            live: Mutex::new(None),
+            live: Arc::new(Mutex::new(None)),
             epoch: AtomicU64::new(0),
             epoch_tx,
             asleep: Arc::new(AtomicBool::new(false)),
             use_brutal: AtomicBool::new(use_brutal),
             hop_port: Arc::new(HopPort(std::sync::atomic::AtomicU16::new(initial))),
-            hop_task: Mutex::new(None),
+            hop_task: Arc::new(Mutex::new(None)),
             tls: OnceLock::new(),
             transport_override,
         });
@@ -157,17 +157,19 @@ impl QuicClient {
         client
     }
 
-    /// 惰性启动端口跳跃任务（首次真正拨号时才启，不后台空转；休眠期间暂停换端口）。
+    /// 惰性启动端口跳跃任务（首次拨号启动；休眠或连接已空闲关闭时自动退出，下次建连再按需拉起）。
     fn ensure_hop_task(&self) {
         let Some(hop) = self.params.hop.as_ref().filter(|h| h.count > 1) else {
             return;
         };
         let mut slot = self.hop_task.lock().unwrap();
-        if slot.is_some() {
+        if slot.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
         let port = self.hop_port.clone();
         let asleep = self.asleep.clone();
+        let live = Arc::downgrade(&self.live);
+        let hop_slot = Arc::downgrade(&self.hop_task);
         let ranges = hop.ranges.clone();
         let count = hop.count;
         let min = hop.min;
@@ -176,8 +178,18 @@ impl QuicClient {
             loop {
                 let wait = hop_delay(min, max, rand::random());
                 tokio::time::sleep(wait).await;
-                if asleep.load(Ordering::Relaxed) {
-                    continue;
+                let alive = !asleep.load(Ordering::Relaxed)
+                    && live.upgrade().is_some_and(|l| {
+                        l.lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|cur| cur.conn.close_reason().is_none())
+                    });
+                if !alive {
+                    if let Some(s) = hop_slot.upgrade() {
+                        *s.lock().unwrap() = None;
+                    }
+                    break;
                 }
                 let current = port.0.load(Ordering::Relaxed);
                 let mut next = pick(&ranges, count, rand::random());
@@ -196,6 +208,9 @@ impl QuicClient {
 
     pub fn on_sleep(&self) {
         self.asleep.store(true, Ordering::Relaxed);
+        if let Some(task) = self.hop_task.lock().unwrap().take() {
+            task.abort();
+        }
         // 启用了 QUIC keep-alive 的连接若不关闭，quinn 在休眠期间会持续发 PING 唤醒射频
         if self.params.keep_alive.is_some() {
             self.bump_and_close(b"sleep");

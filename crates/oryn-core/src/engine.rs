@@ -762,6 +762,14 @@ async fn event_loop(
             }
         }
     }
+    // 停机前刷盘 Smart 学习状态、Fake-IP 租约与脚本持久存储，确保防抖写盘不丢数据。
+    for outbound in &ctx.state().routing.outbounds {
+        if let Some(group) = outbound.as_group() {
+            group.smart_save();
+        }
+    }
+    ctx.dns.persist();
+    ctx.script_host.flush_store();
     if zc_tx {
         ctx.stack.enable_zero_copy_tx(false, 0, 0);
         let leftover = ctx.stack.take_output_frames();
@@ -1740,6 +1748,8 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             if path_changed {
                 ctx.udp.clear();
                 ctx.public_ip_refresh.notify_one();
+                let next_epoch = ctx.network_epoch.borrow().wrapping_add(1);
+                let _ = ctx.network_epoch.send(next_epoch);
                 for session in &ctx.state().sessions {
                     session.on_network_changed();
                 }
@@ -1753,15 +1763,28 @@ fn handle_command(ctx: &Rc<EngineCtx>, req: &Value) -> Value {
             json!({ "ok": true })
         }
         "sleep" => {
+            let _ = ctx.asleep.send(true);
             ctx.iperf.cancel("tunnel sleeping");
             ctx.network_test.cancel("tunnel sleeping");
             ctx.selftest.cancel("tunnel sleeping");
+            ctx.dns.on_sleep();
+            for outbound in &ctx.state().routing.outbounds {
+                if let Some(group) = outbound.as_group() {
+                    group.smart_save();
+                }
+            }
+            ctx.script_host.flush_store();
             for session in &ctx.state().sessions {
                 session.on_sleep();
             }
+            // 休眠前归还突发期空闲 slab 与块池，降低后台挂起态常驻脏页。
+            ctx.stack.trim_memory(1, 32);
+            crate::offload::trim_pool(2);
+            crate::alloc::trim();
             json!({ "ok": true })
         }
         "wake" => {
+            let _ = ctx.asleep.send(false);
             for session in &ctx.state().sessions {
                 session.on_wake();
             }

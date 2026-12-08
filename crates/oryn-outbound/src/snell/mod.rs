@@ -835,7 +835,9 @@ impl crate::SessionControl for PoolControl {
     fn on_network_changed(&self) {
         self.clear();
     }
-    fn on_sleep(&self) {}
+    fn on_sleep(&self) {
+        self.clear();
+    }
     fn on_wake(&self) {
         self.clear();
     }

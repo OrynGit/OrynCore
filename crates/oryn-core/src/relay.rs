@@ -23,7 +23,6 @@ const MAX_BYTES_PER_POLL: usize = 512 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// 一个方向已结束（半关闭）后，另一方向的空闲超时。
 const HALF_CLOSED_TIMEOUT: Duration = Duration::from_secs(60);
-const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 enum Dir {
@@ -249,25 +248,24 @@ where
     RW: AsyncWrite + Unpin,
 {
     let started = Instant::now();
-    let mut last_active = started;
     let activity = Cell::new(false);
     let first_down = Cell::new(None);
 
     let up = CopyBuf::new(lr, rw, Dir::Up, conn, stats, &activity, &first_down);
     let down = CopyBuf::new(rr, lw, Dir::Down, conn, stats, &activity, &first_down);
     let cancelled = conn.cancelled();
-    tokio::pin!(up, down, cancelled);
+    // 单次 sleep_until 到完整空闲期限再检脏位：静默长连接从 60 次/10 分钟降至 1 次/10 分钟（降 60× 唤醒）。
+    let idle_sleep = tokio::time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(up, down, cancelled, idle_sleep);
 
     let mut up_done = false;
     let mut down_done = false;
-    let mut ticker = tokio::time::interval(CHECK_INTERVAL);
-    ticker.tick().await;
     loop {
         tokio::select! {
             r = &mut up, if !up_done => {
                 up_done = true;
-                last_active = Instant::now();
                 activity.set(false);
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + HALF_CLOSED_TIMEOUT);
                 if let Err(e) = r {
                     return RelayEnd {
                         first_down: first_down.get().map(|t| t.duration_since(started)),
@@ -278,8 +276,8 @@ where
             }
             r = &mut down, if !down_done => {
                 down_done = true;
-                last_active = Instant::now();
                 activity.set(false);
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + HALF_CLOSED_TIMEOUT);
                 if let Err(e) = r {
                     return RelayEnd {
                         first_down: first_down.get().map(|t| t.duration_since(started)),
@@ -295,26 +293,24 @@ where
                     abnormal: false,
                 };
             }
-            _ = ticker.tick() => {
-                // 数据面仅置位布尔标记，每 10 秒检查一次再读时钟，避免热路径每块调用 Instant::now()。
+            _ = &mut idle_sleep => {
+                // 数据面仅置位布尔标记，整段空闲窗口到期才检查一次，零热路径时钟读取与零 10s 周期唤醒。
                 if activity.replace(false) {
-                    last_active = Instant::now();
+                    let next = if up_done || down_done { HALF_CLOSED_TIMEOUT } else { IDLE_TIMEOUT };
+                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + next);
                 } else {
-                    let limit = if up_done || down_done { HALF_CLOSED_TIMEOUT } else { IDLE_TIMEOUT };
-                    if last_active.elapsed() > limit {
-                        let which = if up_done {
-                            "upload finished, download idle"
-                        } else if down_done {
-                            "download finished, upload idle"
-                        } else {
-                            "both directions idle"
-                        };
-                        return RelayEnd {
-                            first_down: first_down.get().map(|t| t.duration_since(started)),
-                            reason: format!("idle timeout: {which}"),
-                            abnormal: true,
-                        };
-                    }
+                    let which = if up_done {
+                        "upload finished, download idle"
+                    } else if down_done {
+                        "download finished, upload idle"
+                    } else {
+                        "both directions idle"
+                    };
+                    return RelayEnd {
+                        first_down: first_down.get().map(|t| t.duration_since(started)),
+                        reason: format!("idle timeout: {which}"),
+                        abnormal: true,
+                    };
                 }
             }
         }

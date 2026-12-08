@@ -266,6 +266,28 @@ impl HysteriaOutbound {
         });
         *self.auth.lock().unwrap() = Some(keep.clone());
         guard.disarm();
+        // 按需保活回收：无活跃 TCP/UDP 流持续 30 秒后关闭空闲 QUIC 连接，停止 10 秒 QUIC PING 唤醒射频。
+        let streams = self.streams.clone();
+        let watched_hub = Arc::downgrade(&hub);
+        let watched_conn = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = watched_conn.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                if watched_conn.close_reason().is_some() {
+                    break;
+                }
+                let udp_active = watched_hub
+                    .upgrade()
+                    .is_some_and(|h| !h.sessions.lock().unwrap().is_empty());
+                if streams.used() == 0 && !udp_active {
+                    watched_conn.close(0u32.into(), b"idle");
+                    break;
+                }
+            }
+        });
         Ok((conn, hub, keep))
     }
 }

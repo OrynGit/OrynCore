@@ -37,6 +37,7 @@ pub const MAX_CONCURRENT_DNS: usize = 128;
 pub struct RuntimeState {
     pub base_config: RuntimeConfig,
     pub aux_cancel: tokio::sync::watch::Sender<bool>,
+    pub asleep: tokio::sync::watch::Receiver<bool>,
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
     pub compiled_modules_enabled: Vec<bool>,
     #[cfg_attr(not(feature = "inspection"), allow(dead_code))]
@@ -159,6 +160,10 @@ pub struct EngineCtx {
     pub selections: RefCell<HashMap<String, String>>,
     pub mode_override: Cell<Option<Mode>>,
     pub public_ip_refresh: Rc<Notify>,
+    /// 全局休眠闸门：收到 `sleep` 时置为 `true`，暂停全部后台探测、拉取与定时任务；`wake` 置为 `false`。
+    pub asleep: tokio::sync::watch::Sender<bool>,
+    /// 网络路径切换代际：每次真实换网递增，用于重置规则集 / 代理集合 / GeoIP 失败指数退避。
+    pub network_epoch: tokio::sync::watch::Sender<u64>,
     pub local_proxy_abort: RefCell<Option<tokio::task::AbortHandle>>,
     /// 配置原文：代理集合更新后用它重新编译。
     pub config_source: RefCell<Option<crate::proxy_providers::ConfigSource>>,
@@ -374,6 +379,8 @@ impl EngineCtx {
             oryn_outbound::wireguard_resources::Pressure::Normal,
         );
         let health = Arc::new(HealthStore::default());
+        let (asleep_tx, asleep_rx) = tokio::sync::watch::channel(false);
+        let (network_epoch_tx, _) = tokio::sync::watch::channel(0u64);
         let ctx = EngineCtx {
             admission: crate::admission::Admission::new(options.resource_profile),
             iperf: Rc::new(crate::iperf::Manager::default()),
@@ -431,7 +438,7 @@ impl EngineCtx {
             databases: Default::default(),
             database_download: Arc::new(tokio::sync::Mutex::new(())),
             maxmind: RefCell::new(options.maxmind.clone()),
-            state: RefCell::new(Rc::new(empty_state(&config, &health))),
+            state: RefCell::new(Rc::new(empty_state(&config, &health, asleep_rx))),
             conns: Rc::new(ConnRegistry::default()),
             close_on_policy_switch: Cell::new(options.close_connections_on_policy_switch),
             block_quic: Cell::new(block_quic_mode(&options.block_quic).unwrap_or("default")),
@@ -441,6 +448,8 @@ impl EngineCtx {
             selections: RefCell::new(options.selections.clone()),
             mode_override: Cell::new(options.mode()),
             public_ip_refresh: Rc::new(Notify::new()),
+            asleep: asleep_tx,
+            network_epoch: network_epoch_tx,
             local_proxy_abort: RefCell::new(None),
             config_source: RefCell::new(None),
             proxy_provider_status: RefCell::new(HashMap::new()),
@@ -960,6 +969,7 @@ impl EngineCtx {
         let state = Rc::new(RuntimeState {
             base_config,
             aux_cancel: tokio::sync::watch::channel(false).0,
+            asleep: self.asleep.subscribe(),
             compiled_modules_enabled,
             module_compile_warnings,
             config,
@@ -1087,8 +1097,36 @@ impl EngineCtx {
     }
 }
 
+/// 休眠闸门等待：当 `sleep` 生效时挂起后台探测/刷新任务直到收到 `wake`。
+pub(crate) async fn wait_awake(asleep: &mut tokio::sync::watch::Receiver<bool>) {
+    while *asleep.borrow_and_update() {
+        if asleep.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 后台资源下载失败的指数退避：60s → 5m → 30m → 6h（若配置了更短刷新周期则不大于该周期）。
+pub(crate) fn retry_backoff(failures: u32, max_cap: Option<std::time::Duration>) -> std::time::Duration {
+    let secs = match failures {
+        0 | 1 => 60,
+        2 => 300,
+        3 => 1800,
+        _ => 21_600,
+    };
+    let d = std::time::Duration::from_secs(secs);
+    match max_cap {
+        Some(cap) if cap > std::time::Duration::from_secs(60) => d.min(cap),
+        _ => d,
+    }
+}
+
 /// 构造期间的占位状态（立即被 `apply_config` 替换）。
-fn empty_state(config: &RuntimeConfig, health: &Arc<HealthStore>) -> RuntimeState {
+fn empty_state(
+    config: &RuntimeConfig,
+    health: &Arc<HealthStore>,
+    asleep: tokio::sync::watch::Receiver<bool>,
+) -> RuntimeState {
     // 占位状态只供首次 apply_config 校验接口计划及继承空 health/session 使用；
     // 不为尚未生效的用户规则构造 Router，也不复制整份节点/规则两次。
     let mut placeholder =
@@ -1099,6 +1137,7 @@ fn empty_state(config: &RuntimeConfig, health: &Arc<HealthStore>) -> RuntimeStat
     RuntimeState {
         base_config: placeholder.clone(),
         aux_cancel: tokio::sync::watch::channel(false).0,
+        asleep,
         compiled_modules_enabled: Vec::new(),
         module_compile_warnings: Vec::new(),
         config: placeholder,
@@ -1125,5 +1164,38 @@ fn empty_state(config: &RuntimeConfig, health: &Arc<HealthStore>) -> RuntimeStat
         geo_started: Cell::new(true),
         needs_geo: false,
         tasks: RefCell::new(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod sleep_backoff_tests {
+    use super::{retry_backoff, wait_awake};
+    use std::time::Duration;
+
+    #[test]
+    fn retry_backoff_escalates_and_caps() {
+        assert_eq!(retry_backoff(0, None), Duration::from_secs(60));
+        assert_eq!(retry_backoff(1, None), Duration::from_secs(60));
+        assert_eq!(retry_backoff(2, None), Duration::from_secs(300));
+        assert_eq!(retry_backoff(3, None), Duration::from_secs(1800));
+        assert_eq!(retry_backoff(4, None), Duration::from_secs(21_600));
+        assert_eq!(retry_backoff(9, Some(Duration::from_secs(600))), Duration::from_secs(600));
+    }
+
+    #[tokio::test]
+    async fn wait_awake_suspends_during_sleep_and_resumes_on_wake() {
+        let (tx, mut rx) = tokio::sync::watch::channel(true);
+        let h = tokio::spawn(async move {
+            wait_awake(&mut rx).await;
+            true
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!h.is_finished(), "must remain suspended while asleep");
+        tx.send_replace(false);
+        let done = tokio::time::timeout(Duration::from_millis(200), h)
+            .await
+            .expect("must wake promptly")
+            .unwrap();
+        assert!(done);
     }
 }

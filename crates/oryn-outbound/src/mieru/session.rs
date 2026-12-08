@@ -330,17 +330,18 @@ async fn run(
     }
     let (mut app_read, mut app_write) = tokio::io::split(bridge);
     let mut buf = vec![0u8; carrier.chunk];
-    let mut timer = tokio::time::interval(Duration::from_millis(20));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_recv = Instant::now();
     let mut last_ack = Instant::now();
+    let mut last_window: u16 = WINDOW as u16;
     macro_rules! send_ack {
         () => {{
             let mut ack = Frame::new(8, id, next_send, vec![]);
             ack.ack = next_recv;
-            ack.window = receive_window(output.len(), reorder_bytes, recv_limit(slots, limit));
+            let w = receive_window(output.len(), reorder_bytes, recv_limit(slots, limit));
+            ack.window = w;
             carrier.write(ack).await?;
             last_ack = Instant::now();
+            last_window = w;
             unacked = 0;
         }};
     }
@@ -360,6 +361,14 @@ async fn run(
                             .min(window_limit(slots, limit))));
         let can_receive = !closed && (carrier.packet || output.len() <= 32 * 1024);
         let contiguous = output.make_contiguous();
+        // 有未确认段、未发 ACK 或上次通告零窗口时按 20ms 检查重传/开窗；完全静默时退避至 15s，避免 50 Hz 空转。
+        let next_tick = if !pending.is_empty() || unacked > 0 || last_window == 0 {
+            Duration::from_millis(20)
+        } else {
+            let idle_left = Duration::from_secs(120).saturating_sub(last_recv.elapsed());
+            let ka_left = Duration::from_secs(15).saturating_sub(last_ack.elapsed());
+            idle_left.min(ka_left).max(Duration::from_millis(50))
+        };
         tokio::select! {
             _ = tokio::time::sleep_until(ack_at), if carrier.packet && unacked > 0 => {
                 send_ack!();
@@ -370,7 +379,7 @@ async fn run(
                     return Ok(());
                 }
                 let limit = recv_limit(slots, limit);
-                let was_zero = receive_window(output.len(), reorder_bytes, limit) == 0;
+                let was_zero = last_window == 0 || receive_window(output.len(), reorder_bytes, limit) == 0;
                 output.drain(..n);
                 // 窗口随缓存收缩到 0 后，应用排空必须马上通告新窗口，
                 // 否则对端要等空闲确认才继续，下载被卡成「一阵一停」。
@@ -395,7 +404,9 @@ async fn run(
                     .ok_or_else(|| bad("Mieru sequence exhausted"))?;
                 // 数据段顺带确认，攒着的确认随之清零
                 frame.ack = next_recv;
-                frame.window = receive_window(output.len(), reorder_bytes, recv_limit(slots, limit));
+                let w = receive_window(output.len(), reorder_bytes, recv_limit(slots, limit));
+                frame.window = w;
+                last_window = w;
                 if carrier.packet {
                     carrier.write(frame.clone()).await?;
                     unacked = 0;
@@ -535,7 +546,7 @@ async fn run(
                     output.extend(frame.payload);
                 }
             }
-            _ = timer.tick(), if carrier.packet => {
+            _ = tokio::time::sleep(next_tick), if carrier.packet => {
                 if last_recv.elapsed() > Duration::from_secs(120) {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "Mieru peer timed out"));
                 }
@@ -556,7 +567,12 @@ async fn run(
                         sender.on_loss(seq, next_send);
                     }
                 }
-                if unacked > 0 || (established && last_ack.elapsed() >= Duration::from_millis(500)) {
+                let idle_ack_interval = if !pending.is_empty() || last_window == 0 {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(15)
+                };
+                if unacked > 0 || (established && last_ack.elapsed() >= idle_ack_interval) {
                     send_ack!();
                 }
             }

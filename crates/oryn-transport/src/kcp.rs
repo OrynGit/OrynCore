@@ -576,8 +576,6 @@ async fn run(
         .clamp(8, 4096)
         .min(rate_window(spec.downlink_capacity));
     let tti = Duration::from_millis(u64::from(spec.tti.clamp(10, 500)));
-    let mut tick = tokio::time::interval(tti);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buf = vec![0u8; MAX_WIRE_PACKET + 1];
     let mut pending = VecDeque::<Segment>::new();
     let mut sent = VecDeque::<Sent>::new();
@@ -717,6 +715,14 @@ async fn run(
                 break;
             }
         }
+        // 有未确认数据或处于关闭阶段时按 tti 驱动重传；完全静默时退避至下一次心跳/超时点，消除 20–50 Hz 空转。
+        let next_tick = if !sent.is_empty() || closing_since.is_some() {
+            tti
+        } else {
+            let ping_wait = Duration::from_secs(3).saturating_sub(last_ping.elapsed());
+            let idle_wait = Duration::from_secs(30).saturating_sub(last_incoming.elapsed());
+            ping_wait.min(idle_wait).max(Duration::from_millis(50))
+        };
         tokio::select! {
             _ = tx.closed() => return Ok(()),
             // 流被丢弃：告诉对端结束这个会话再退出。直接丢弃的话对端会带着整个发送窗口一直重传到
@@ -853,7 +859,7 @@ async fn run(
                     }
                 }
             },
-            _ = tick.tick() => {
+            _ = tokio::time::sleep(next_tick) => {
                 let now = Instant::now();
                 let rto = Duration::from_millis(u64::from(control.rto_ms));
                 let first = first_unacked(&sent, pending.front().map_or(send_next, |seg| seg.number));

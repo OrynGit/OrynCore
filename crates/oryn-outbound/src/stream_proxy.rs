@@ -593,10 +593,76 @@ impl Outbound for StreamProxyOutbound {
             StreamProtocol::Vmess(_) => "vmess",
         }
     }
-    #[cfg(feature = "quic")]
     fn session_control(&self) -> Option<Arc<dyn crate::SessionControl>> {
-        self.quic.as_ref().map(|q| {
-            Arc::new(crate::QuicControl(q.client.clone())) as Arc<dyn crate::SessionControl>
+        struct StreamPoolControl {
+            h2: Option<oryn_transport::GrpcPool>,
+            xhttp_download: Option<oryn_transport::GrpcPool>,
+            #[cfg(feature = "quic")]
+            quic: Option<Arc<oryn_quic::QuicClient>>,
+        }
+        impl crate::SessionControl for StreamPoolControl {
+            fn on_network_changed(&self) {
+                if let Some(p) = &self.h2 {
+                    p.clear();
+                }
+                if let Some(p) = &self.xhttp_download {
+                    p.clear();
+                }
+                #[cfg(feature = "quic")]
+                if let Some(q) = &self.quic {
+                    q.on_network_changed();
+                }
+            }
+            fn on_sleep(&self) {
+                if let Some(p) = &self.h2 {
+                    p.clear();
+                }
+                if let Some(p) = &self.xhttp_download {
+                    p.clear();
+                }
+                #[cfg(feature = "quic")]
+                if let Some(q) = &self.quic {
+                    q.on_sleep();
+                }
+            }
+            fn on_wake(&self) {
+                if let Some(p) = &self.h2 {
+                    p.clear();
+                }
+                if let Some(p) = &self.xhttp_download {
+                    p.clear();
+                }
+                #[cfg(feature = "quic")]
+                if let Some(q) = &self.quic {
+                    q.on_wake();
+                }
+            }
+            fn on_config_replaced(&self) {
+                if let Some(p) = &self.h2 {
+                    p.clear();
+                }
+                if let Some(p) = &self.xhttp_download {
+                    p.clear();
+                }
+                #[cfg(feature = "quic")]
+                if let Some(q) = &self.quic {
+                    q.on_network_changed();
+                }
+            }
+        }
+        #[cfg(feature = "quic")]
+        let quic = self.quic.as_ref().map(|q| q.client.clone());
+        #[cfg(feature = "quic")]
+        let has_any = self.h2.is_some() || self.xhttp_download.is_some() || quic.is_some();
+        #[cfg(not(feature = "quic"))]
+        let has_any = self.h2.is_some() || self.xhttp_download.is_some();
+        has_any.then(|| {
+            Arc::new(StreamPoolControl {
+                h2: self.h2.clone(),
+                xhttp_download: self.xhttp_download.clone(),
+                #[cfg(feature = "quic")]
+                quic,
+            }) as Arc<dyn crate::SessionControl>
         })
     }
     async fn connect_tcp(&self, target: &TargetAddr) -> io::Result<BoxStream> {

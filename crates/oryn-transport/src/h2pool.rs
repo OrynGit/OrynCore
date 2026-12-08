@@ -613,6 +613,21 @@ impl GrpcPool {
         pool
     }
 
+    /// 休眠或网络切换时清空池内全部空闲/旧连接并中止清理任务。
+    pub fn clear(&self) {
+        if let Some(cleaner) = self.cleaner.lock().unwrap().take() {
+            cleaner.abort();
+        }
+        if let Ok(mut guard) = self.conns.try_lock() {
+            guard.clear();
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let conns = self.conns.clone();
+            handle.spawn(async move {
+                conns.lock().await.clear();
+            });
+        }
+    }
+
     /// 为 XHTTP 建立一份共享连接池视图。连接存储仍与原池共享，
     /// 但此视图把 xmux 的并发、连接数和寿命限制应用到 acquire。
     fn with_xhttp_reuse(&self, reuse: &oryn_config::XHttpReuseSpec) -> Self {
@@ -922,9 +937,10 @@ impl GrpcPool {
 
             let stream = dial.take().expect("dial is used once")().await?;
             let conn = Arc::new(handshake(stream, self.chrome, self.xhttp_reuse.as_ref()).await?);
-            // 先发布完整连接和首条流名额，再归还 opening，不能留下容量计数空档。
+            // 先发布完整连接和首条流名额，再归还 opening，并确保空闲清理任务已拉起。
             conn.active.store(1, Ordering::Release);
             self.conns.lock().await.push(conn.clone());
+            self.start_cleaner();
             drop(opening);
             return Ok((Lease(conn), true));
         }
@@ -932,19 +948,25 @@ impl GrpcPool {
 
     fn start_cleaner(&self) {
         let mut cleaner = self.cleaner.lock().unwrap();
-        if cleaner.is_some() {
+        if cleaner.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
         let conns = Arc::downgrade(&self.conns);
+        let cleaner_slot = Arc::downgrade(&self.cleaner);
         *cleaner = Some(tokio::spawn(async move {
             let mut tick = tokio::time::interval(IDLE_CHECK);
+            tick.tick().await;
             loop {
                 tick.tick().await;
                 let Some(conns) = conns.upgrade() else { break };
-                conns
-                    .lock()
-                    .await
-                    .retain(|c| c.alive() && !c.idle_expired());
+                let mut guard = conns.lock().await;
+                guard.retain(|c| c.alive() && !c.idle_expired());
+                if guard.is_empty() {
+                    if let Some(slot) = cleaner_slot.upgrade() {
+                        *slot.lock().unwrap() = None;
+                    }
+                    break;
+                }
             }
         }));
     }

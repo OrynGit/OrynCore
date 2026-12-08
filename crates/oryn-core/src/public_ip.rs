@@ -21,7 +21,9 @@ pub fn spawn(ctx: &Rc<EngineCtx>, state: &Rc<RuntimeState>) {
 
 async fn run(ctx: Rc<EngineCtx>, state: Weak<RuntimeState>, url: String) {
     let mut fail_streak: u32 = 0;
+    let mut asleep = ctx.asleep.subscribe();
     loop {
+        crate::context::wait_awake(&mut asleep).await;
         let Some(st) = state.upgrade() else { return };
         let direct = st.routing.outbounds[st.config.direct_index()].clone();
         drop(st);
