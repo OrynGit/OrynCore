@@ -11,7 +11,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ORYN_BUILD_VERSION");
     println!("cargo:rerun-if-changed=build.rs");
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     watch_git_paths(&manifest_dir);
 
     let build_version = resolve_build_version(&manifest_dir);
