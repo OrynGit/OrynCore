@@ -69,6 +69,9 @@ extern "C" {
 // Core 版本号（静态字符串，不需要释放）。
 const char *oryn_version(void);
 
+// Core 编译版本号（静态字符串，不需要释放）。
+const char *oryn_build_version(void);
+
 // 生成一份新的 MITM CA，返回 JSON，其中两个字段是 Base64 DER。
 // 私钥只应由 PacketTunnel 写入受 Data Protection 保护的 App Group 文件。
 char *oryn_mitm_generate_ca(void);

@@ -36,6 +36,17 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
+if [[ -z "${ORYN_BUILD_VERSION:-}" ]]; then
+  build_date="$(date +%Y%m%d)"
+  git_sha="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  git_dirty=""
+  if [[ "$git_sha" != "unknown" ]] && [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+    git_dirty="-dirty"
+  fi
+  export ORYN_BUILD_VERSION="${build_date}-${git_sha}${git_dirty}"
+fi
+CORE_VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p;}' "$ROOT/Cargo.toml" | head -n 1)"
+
 cd "$ROOT"
 flags=(-p oryn-ffi)
 if [[ "$PROFILE" == "release" ]]; then
@@ -88,4 +99,8 @@ if [[ "$PLATFORMS" == *macos* ]]; then
   args+=(-library "$UNIVERSAL/liboryncore.a" -headers "$HEADERS")
 fi
 xcodebuild -create-xcframework "${args[@]}" -output "$OUT" >/dev/null
-echo "==> $OUT"
+cat > "$OUT/oryn-build-info.txt" <<EOF
+VERSION=${CORE_VERSION}
+BUILD_VERSION=${ORYN_BUILD_VERSION}
+EOF
+echo "==> $OUT (version=${CORE_VERSION}, build=${ORYN_BUILD_VERSION})"

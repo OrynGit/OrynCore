@@ -139,6 +139,12 @@ pub extern "C" fn oryn_version() -> *const c_char {
     VERSION.as_ptr() as *const c_char
 }
 
+/// Core 编译版本号（静态字符串，不需要释放）。
+#[no_mangle]
+pub extern "C" fn oryn_build_version() -> *const c_char {
+    oryn_core::BUILD_VERSION_BYTES.as_ptr() as *const c_char
+}
+
 /// 生成一份新的 MITM CA，返回 JSON，其中两个字段是 Base64 DER。
 /// 私钥只应由 PacketTunnel 写入受 Data Protection 保护的 App Group 文件。
 #[no_mangle]
@@ -522,6 +528,10 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .starts_with("0."));
+            assert_eq!(
+                CStr::from_ptr(oryn_build_version()).to_str().unwrap(),
+                oryn_core::BUILD_VERSION
+            );
         }
     }
 }

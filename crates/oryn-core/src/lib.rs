@@ -156,3 +156,9 @@ mod resource_profile_tests;
 
 /// Core 版本号。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Core 编译版本号（格式为 `YYYYMMDD-<git短哈希>[-dirty]`）。
+pub const BUILD_VERSION: &str = env!("ORYN_BUILD_VERSION");
+
+/// Core 编译版本号（含结尾 `\0`，供 C ABI 零分配返回）。
+pub const BUILD_VERSION_BYTES: &[u8] = concat!(env!("ORYN_BUILD_VERSION"), "\0").as_bytes();
