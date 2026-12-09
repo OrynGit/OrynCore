@@ -30,17 +30,49 @@ enum Dir {
     Down,
 }
 
-fn read_side(dir: Dir) -> &'static str {
-    match dir {
-        Dir::Up => "read from app",
-        Dir::Down => "read from remote",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    App,
+    Remote,
+}
+
+struct CopyError {
+    side: Side,
+    what: &'static str,
+    err: io::Error,
+}
+
+impl CopyError {
+    fn new((side, what): (Side, &'static str), err: io::Error) -> Self {
+        Self { side, what, err }
+    }
+
+    /// 本机应用主动 RST 或系统后台冻结清理 socket（如 Android Hans / Cached App Freezer）
+    /// 导致的连接重置或断管属于客户端正常终止，不计入代理故障。
+    fn is_abnormal(&self) -> bool {
+        match self.side {
+            Side::Remote => true,
+            Side::App => !matches!(
+                self.err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ),
+        }
     }
 }
 
-fn write_side(dir: Dir) -> &'static str {
+fn read_side(dir: Dir) -> (Side, &'static str) {
     match dir {
-        Dir::Up => "write to remote",
-        Dir::Down => "write to app",
+        Dir::Up => (Side::App, "read from app"),
+        Dir::Down => (Side::Remote, "read from remote"),
+    }
+}
+
+fn write_side(dir: Dir) -> (Side, &'static str) {
+    match dir {
+        Dir::Up => (Side::Remote, "write to remote"),
+        Dir::Down => (Side::App, "write to app"),
     }
 }
 
@@ -49,13 +81,8 @@ pub struct RelayEnd {
     pub reason: String,
     /// 从开始转发到收到远端第一个字节的时间；远端一直没发数据时为 None。
     pub first_down: Option<Duration>,
-    /// 因读写错误或空闲超时而结束（不是双方正常关闭）。
+    /// 因远端故障、意外错误或无响应超时而结束（正常关闭、本机应用侧重置与半关闭回收为 false）。
     pub abnormal: bool,
-}
-
-/// 给 I/O 错误加上发生位置，便于区分是应用侧还是出站侧出了问题。
-fn tag(what: &'static str) -> impl FnOnce(io::Error) -> io::Error {
-    move |e| io::Error::new(e.kind(), format!("{what}: {e}"))
 }
 
 /// 4→64 KiB 自适应读缓冲：初始分配 4 KiB，每次恰好填满后翻倍至 64 KiB，供 `DynamicBufReader` 与 `OffloadReadHalf` 共用。
@@ -247,6 +274,36 @@ where
     RR: AsyncBufRead + Unpin,
     RW: AsyncWrite + Unpin,
 {
+    relay_buf_halves_with_timeouts(
+        lr,
+        lw,
+        rr,
+        rw,
+        conn,
+        stats,
+        IDLE_TIMEOUT,
+        HALF_CLOSED_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_buf_halves_with_timeouts<LR, LW, RR, RW>(
+    lr: LR,
+    lw: LW,
+    rr: RR,
+    rw: RW,
+    conn: &ConnGuard,
+    stats: &Stats,
+    idle_timeout: Duration,
+    half_closed_timeout: Duration,
+) -> RelayEnd
+where
+    LR: AsyncBufRead + Unpin,
+    LW: AsyncWrite + Unpin,
+    RR: AsyncBufRead + Unpin,
+    RW: AsyncWrite + Unpin,
+{
     let started = Instant::now();
     let activity = Cell::new(false);
     let first_down = Cell::new(None);
@@ -255,7 +312,7 @@ where
     let down = CopyBuf::new(rr, lw, Dir::Down, conn, stats, &activity, &first_down);
     let cancelled = conn.cancelled();
     // 单次 sleep_until 到完整空闲期限再检脏位：静默长连接从 60 次/10 分钟降至 1 次/10 分钟（降 60× 唤醒）。
-    let idle_sleep = tokio::time::sleep(IDLE_TIMEOUT);
+    let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(up, down, cancelled, idle_sleep);
 
     let mut up_done = false;
@@ -265,24 +322,24 @@ where
             r = &mut up, if !up_done => {
                 up_done = true;
                 activity.set(false);
-                idle_sleep.as_mut().reset(tokio::time::Instant::now() + HALF_CLOSED_TIMEOUT);
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + half_closed_timeout);
                 if let Err(e) = r {
                     return RelayEnd {
                         first_down: first_down.get().map(|t| t.duration_since(started)),
-                        reason: format!("upload (app to remote) failed: {e}"),
-                        abnormal: true,
+                        reason: format!("upload (app to remote) failed: {}: {}", e.what, e.err),
+                        abnormal: e.is_abnormal(),
                     };
                 }
             }
             r = &mut down, if !down_done => {
                 down_done = true;
                 activity.set(false);
-                idle_sleep.as_mut().reset(tokio::time::Instant::now() + HALF_CLOSED_TIMEOUT);
+                idle_sleep.as_mut().reset(tokio::time::Instant::now() + half_closed_timeout);
                 if let Err(e) = r {
                     return RelayEnd {
                         first_down: first_down.get().map(|t| t.duration_since(started)),
-                        reason: format!("download (remote to app) failed: {e}"),
-                        abnormal: true,
+                        reason: format!("download (remote to app) failed: {}: {}", e.what, e.err),
+                        abnormal: e.is_abnormal(),
                     };
                 }
             }
@@ -296,20 +353,23 @@ where
             _ = &mut idle_sleep => {
                 // 数据面仅置位布尔标记，整段空闲窗口到期才检查一次，零热路径时钟读取与零 10s 周期唤醒。
                 if activity.replace(false) {
-                    let next = if up_done || down_done { HALF_CLOSED_TIMEOUT } else { IDLE_TIMEOUT };
+                    let next = if up_done || down_done { half_closed_timeout } else { idle_timeout };
                     idle_sleep.as_mut().reset(tokio::time::Instant::now() + next);
                 } else {
-                    let which = if up_done {
-                        "upload finished, download idle"
+                    let (which, abnormal) = if up_done {
+                        // 应用已半关闭后远端未响应视为异常；已有下行数据则属正常回收。
+                        ("upload finished, download idle", first_down.get().is_none())
                     } else if down_done {
-                        "download finished, upload idle"
+                        // 远端已正常 FIN，客户端停在 CLOSE_WAIT（如连接池或后台冻结）属正常回收。
+                        ("download finished, upload idle", false)
                     } else {
-                        "both directions idle"
+                        // 双向静默超时：已有下行数据属长连接正常回收，从未收到响应属异常。
+                        ("both directions idle", first_down.get().is_none())
                     };
                     return RelayEnd {
                         first_down: first_down.get().map(|t| t.duration_since(started)),
                         reason: format!("idle timeout: {which}"),
-                        abnormal: true,
+                        abnormal,
                     };
                 }
             }
@@ -381,7 +441,7 @@ where
     Rd: AsyncBufRead + Unpin,
     Wr: AsyncWrite + Unpin,
 {
-    type Output = io::Result<()>;
+    type Output = Result<(), CopyError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -394,7 +454,7 @@ where
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(())) => this.unflushed = false,
                         Poll::Ready(Err(e)) => {
-                            return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+                            return Poll::Ready(Err(CopyError::new(write_side(this.dir), e)));
                         }
                     }
                 }
@@ -409,14 +469,14 @@ where
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Ok(())) => this.unflushed = false,
                             Poll::Ready(Err(e)) => {
-                                return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+                                return Poll::Ready(Err(CopyError::new(write_side(this.dir), e)));
                             }
                         }
                     }
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(tag(read_side(this.dir))(e)));
+                    return Poll::Ready(Err(CopyError::new(read_side(this.dir), e)));
                 }
                 Poll::Ready(Ok([])) => {
                     this.shutting_down = true;
@@ -460,7 +520,7 @@ where
             }
 
             if let Some(e) = write_err {
-                return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+                return Poll::Ready(Err(CopyError::new(write_side(this.dir), e)));
             }
 
             if written == 0 {
@@ -469,7 +529,7 @@ where
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(())) => this.unflushed = false,
                         Poll::Ready(Err(e)) => {
-                            return Poll::Ready(Err(tag(write_side(this.dir))(e)));
+                            return Poll::Ready(Err(CopyError::new(write_side(this.dir), e)));
                         }
                     }
                 }
@@ -555,5 +615,156 @@ mod tests {
                 .unwrap();
         assert!(end.abnormal);
         assert!(end.reason.contains("write to remote"), "{}", end.reason);
+    }
+
+    struct ErrStream {
+        read_err: Option<io::ErrorKind>,
+        write_err: Option<io::ErrorKind>,
+    }
+
+    impl AsyncRead for ErrStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(kind) = self.read_err.take() {
+                Poll::Ready(Err(kind.into()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for ErrStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(kind) = self.write_err.take() {
+                Poll::Ready(Err(kind.into()))
+            } else {
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn test_guard() -> (std::rc::Rc<crate::stats::ConnRegistry>, ConnGuard, Stats) {
+        use crate::stats::ConnRegistry;
+        use oryn_router::{FlowContext, Network};
+        let registry = std::rc::Rc::new(ConnRegistry::default());
+        let flow = FlowContext::new(
+            1,
+            Network::Tcp,
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        );
+        let guard = registry.register(&flow, vec!["P".into()], "MATCH".into());
+        (registry, guard, Stats::default())
+    }
+
+    #[tokio::test]
+    async fn app_side_reset_on_read_is_not_abnormal() {
+        let (_registry, guard, stats) = test_guard();
+        let local = ErrStream {
+            read_err: Some(io::ErrorKind::ConnectionReset),
+            write_err: None,
+        };
+        let (remote, _peer) = tokio::io::duplex(1024);
+        let end = relay(local, remote, &guard, &stats).await;
+        assert!(!end.abnormal, "{}", end.reason);
+        assert!(end.reason.contains("read from app"), "{}", end.reason);
+    }
+
+    #[tokio::test]
+    async fn app_side_reset_on_write_is_not_abnormal() {
+        let (_registry, guard, stats) = test_guard();
+        let local = ErrStream {
+            read_err: None,
+            write_err: Some(io::ErrorKind::ConnectionReset),
+        };
+        let (remote, mut peer) = tokio::io::duplex(1024);
+        peer.write_all(b"reply").await.unwrap();
+        let end = relay(local, remote, &guard, &stats).await;
+        assert!(!end.abnormal, "{}", end.reason);
+        assert!(end.reason.contains("write to app"), "{}", end.reason);
+    }
+
+    #[tokio::test]
+    async fn remote_read_reset_remains_abnormal() {
+        let (_registry, guard, stats) = test_guard();
+        let (_app, local) = tokio::io::duplex(1024);
+        let remote = ErrStream {
+            read_err: Some(io::ErrorKind::ConnectionReset),
+            write_err: None,
+        };
+        let end = relay(local, remote, &guard, &stats).await;
+        assert!(end.abnormal, "{}", end.reason);
+        assert!(end.reason.contains("read from remote"), "{}", end.reason);
+    }
+
+    #[tokio::test]
+    async fn half_closed_download_finished_upload_idle_is_not_abnormal() {
+        let (_registry, guard, stats) = test_guard();
+        let (_app, local) = tokio::io::duplex(1024);
+        let (remote, mut peer) = tokio::io::duplex(1024);
+        peer.write_all(b"pong").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let (lr, lw) = tokio::io::split(local);
+        let (rr, rw) = tokio::io::split(remote);
+        let end = relay_buf_halves_with_timeouts(
+            DynamicBufReader::new(lr),
+            lw,
+            DynamicBufReader::new(rr),
+            rw,
+            &guard,
+            &stats,
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(!end.abnormal, "{}", end.reason);
+        assert!(
+            end.reason.contains("download finished, upload idle"),
+            "{}",
+            end.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn half_closed_upload_finished_without_reply_is_abnormal() {
+        let (_registry, guard, stats) = test_guard();
+        let (mut app, local) = tokio::io::duplex(1024);
+        let (remote, _peer) = tokio::io::duplex(1024);
+        app.write_all(b"ping").await.unwrap();
+        app.shutdown().await.unwrap();
+        let (lr, lw) = tokio::io::split(local);
+        let (rr, rw) = tokio::io::split(remote);
+        let end = relay_buf_halves_with_timeouts(
+            DynamicBufReader::new(lr),
+            lw,
+            DynamicBufReader::new(rr),
+            rw,
+            &guard,
+            &stats,
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(end.abnormal, "{}", end.reason);
+        assert!(
+            end.reason.contains("upload finished, download idle"),
+            "{}",
+            end.reason
+        );
     }
 }
