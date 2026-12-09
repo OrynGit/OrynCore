@@ -357,7 +357,7 @@ impl Engine {
                     queued_bytes,
                     thread: Some(thread),
                 });
-                info!("Oryn Core {} started", crate::VERSION);
+                info!("Oryn Core {} ({}) started", crate::VERSION, crate::BUILD_VERSION);
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -447,7 +447,12 @@ fn run_command_value(handle: Option<&EngineHandle>, req: Value) -> Value {
 
 fn run_command_reply(handle: Option<&EngineHandle>, req: Value) -> CommandReply {
     match req.get("cmd").and_then(Value::as_str) {
-        Some("version") => return CommandReply::Value(json!({ "version": crate::VERSION })),
+        Some("version") => {
+            return CommandReply::Value(json!({
+                "version": crate::VERSION,
+                "build_version": crate::BUILD_VERSION,
+            }))
+        }
         Some("logs") => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
             return CommandReply::Value(json!({ "logs": logging::recent(limit) }));
@@ -2546,6 +2551,15 @@ mod utun_tests {
             assert_eq!(on["state"], "idle");
             assert_eq!(on["node"]["hostname"], "lab");
         });
+    }
+
+    #[test]
+    fn version_command_includes_build_version() {
+        let reply = run_command(None, br#"{"cmd":"version"}"#);
+        assert_eq!(reply["version"], crate::VERSION);
+        assert_eq!(reply["build_version"], crate::BUILD_VERSION);
+        assert!(!crate::BUILD_VERSION.is_empty());
+        assert!(crate::BUILD_VERSION.contains('-'));
     }
 }
 

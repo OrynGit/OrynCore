@@ -55,7 +55,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some("version" | "-v" | "--version") => {
-            println!("oryn {}", oryn_core::VERSION);
+            println!("oryn {} ({})", oryn_core::VERSION, oryn_core::BUILD_VERSION);
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -260,8 +260,9 @@ fn run(args: &Args, signals: mpsc::Receiver<Signal>) -> Result<(), String> {
     }
     .map_err(|e| format!("failed to start: {e}"))?;
     log::info!(
-        "oryn {} running ({}); config {}",
+        "oryn {} ({}) running ({}); config {}",
         oryn_core::VERSION,
+        oryn_core::BUILD_VERSION,
         tunnel.as_ref().map(|t| format!("TUN {}", t.name())).unwrap_or_else(|| "proxy only".into()),
         args.config.display()
     );
