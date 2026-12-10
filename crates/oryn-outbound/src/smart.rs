@@ -423,6 +423,164 @@ fn host(target: &TargetAddr) -> String {
         TargetAddr::Ip(a) => a.ip().to_string(),
     }
 }
+
+/// 归一化租约的客户端标识：同一本机的回环（`127.0.0.0/8`、`::1`）与 Oryn TUN 双栈地址
+/// （`198.18.0.0/24`、`fd00:6f72:796e::/64`）统一归为 `0.0.0.0`，避免同设备的 IPv4 / IPv6 或
+/// TUN / 本地代理请求分裂为不同租约；局域网不同客户端 IP 仍保持隔离（IPv4-mapped IPv6 还原为 IPv4）。
+fn lease_client(source: Option<SocketAddr>) -> IpAddr {
+    const LOCAL: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    let Some(src) = source else {
+        return LOCAL;
+    };
+    let ip = match src.ip() {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    let is_local_device = match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || matches!(v4.octets(), [198, 18, 0, _])
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || matches!(v6.segments(), [0xfd00, 0x6f72, 0x796e, 0, _, _, _, _])
+        }
+    };
+    if is_local_device {
+        LOCAL
+    } else {
+        ip
+    }
+}
+
+/// 返回域名所属的内置站点标识（不含 `site:` 前缀）。
+///
+/// 内置 Google 站点将 Google 全部核心域名（含各国家及地区域名、品牌顶级域、YouTube 及其视频与静态资源域、
+/// reCAPTCHA、登录与核心 API 域）归并为同一站点 `site:google`，使同会话内跨域名请求共享同一策略并同步切换。
+/// 刻意排除广告/统计域与第三方托管平台（如 `doubleclick.net`、`google-analytics.com`、`appspot.com`、
+/// `web.app`、`blogspot.com`），避免上游拦截或无关站点故障污染 Google 统计与租约。
+fn builtin_site(host: &str) -> Option<&'static str> {
+    if is_google_domain(host) {
+        Some("google")
+    } else {
+        None
+    }
+}
+
+fn is_cc_label(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_lowercase() && b[1].is_ascii_lowercase()
+}
+
+fn is_brand_tld_suffix(suffix: &str, allow_extra_tlds: bool) -> bool {
+    if suffix == "com" || suffix == "cat" || is_cc_label(suffix) {
+        return true;
+    }
+    if let Some(cc) = suffix
+        .strip_prefix("co.")
+        .or_else(|| suffix.strip_prefix("com."))
+    {
+        if is_cc_label(cc) {
+            return true;
+        }
+    }
+    allow_extra_tlds && matches!(suffix, "org" | "net" | "dev" | "ne.jp" | "off.ai")
+}
+
+/// 判断 `host` 是否为 `<brand>.<地区或通用后缀>` 或其子域名。
+/// 逐标签检查 `<brand>.` 后的完整剩余后缀，既支持 `google.google.co.jp`，
+/// 也避免匹配 `google.github.io`、`google.com.evil.com`、`notgoogle.com` 或单标签 `google`。
+fn matches_brand_country_domain(host: &str, brand: &str, allow_extra_tlds: bool) -> bool {
+    let bytes = host.as_bytes();
+    let brand_bytes = brand.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let end = bytes[start..]
+            .iter()
+            .position(|&b| b == b'.')
+            .map_or(bytes.len(), |p| start + p);
+        if &bytes[start..end] == brand_bytes && end < bytes.len() {
+            let suffix = &host[end + 1..];
+            if is_brand_tld_suffix(suffix, allow_extra_tlds) {
+                return true;
+            }
+        }
+        if end == bytes.len() {
+            break;
+        }
+        start = end + 1;
+    }
+    false
+}
+
+fn matches_domain_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || host
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn is_google_domain(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.contains("..") {
+        return false;
+    }
+    // 1. Google 封闭品牌顶级域（至少两级，排除单标签主机名）
+    if [".google", ".youtube", ".goog", ".gle"]
+        .iter()
+        .any(|tld| host.ends_with(tld) && host.len() > tld.len())
+    {
+        return true;
+    }
+    // 2. Google / YouTube 全部国家及地区域名（覆盖全部官方 supported_domains 及各地区子域名）
+    if matches_brand_country_domain(host, "google", true)
+        || matches_brand_country_domain(host, "youtube", false)
+    {
+        return true;
+    }
+    // 3. Google 登录、reCAPTCHA、YouTube 播放与核心生态域名
+    const GOOGLE_DOMAINS: &[&str] = &[
+        "android.com",
+        "chrome.com",
+        "g.co",
+        "g.page",
+        "ggpht.cn",
+        "ggpht.com",
+        "gmail.com",
+        "goo.gl",
+        "googleapis.cn",
+        "googleapis.com",
+        "googleblog.com",
+        "googlemail.com",
+        "googlesource.com",
+        "googleusercontent.com",
+        "googlevideo.com",
+        "googlezip.net",
+        "gstatic.cn",
+        "gstatic.com",
+        "gvt1.com",
+        "gvt2.com",
+        "gvt3.com",
+        "recaptcha.net",
+        "withgoogle.com",
+        "withyoutube.com",
+        "youtu.be",
+        "youtube-nocookie.com",
+        "youtubeeducation.com",
+        "youtubegaming.com",
+        "youtubekids.com",
+        "yt.be",
+        "ytimg.com",
+    ];
+    GOOGLE_DOMAINS
+        .iter()
+        .any(|&d| matches_domain_suffix(host, d))
+}
+
 impl Smart {
     fn target_and_site_key(&self, target: &TargetAddr) -> (String, Option<String>) {
         let host = host(target);
@@ -433,6 +591,9 @@ impl Smart {
                 })
             {
                 return (format!("service:{id}"), None);
+            }
+            if let Some(site) = builtin_site(&host) {
+                return (format!("site:{site}"), None);
             }
             let site = if self.spec.tuning.site_prior {
                 crate::psl::domain_str(&host)
@@ -450,7 +611,7 @@ impl Smart {
         self.target_and_site_key(target).0
     }
 
-    /// 可注册域名（公共后缀列表）；本身就是可注册域名、IP 或显式服务时没有站点先验。
+    /// 可注册域名（公共后缀列表）；本身就是可注册域名、IP、内置站点或显式服务时没有站点先验。
     #[cfg(test)]
     fn site_key(&self, target: &TargetAddr) -> Option<String> {
         self.target_and_site_key(target).1
@@ -460,10 +621,7 @@ impl Smart {
         // 域名规范化与 PSL 解析移出组锁；HMAC 使用预计算密钥并在栈上格式化十六进制摘要。
         let (plain, site_plain) = self.target_and_site_key(meta.target);
         let udp = meta.network == Network::Udp;
-        let client = meta
-            .source
-            .map(|s| s.ip())
-            .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+        let client = lease_client(meta.source);
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         let hmac = state.hmac_key();
@@ -568,83 +726,124 @@ impl Smart {
         });
         let &(mut chosen, best, _) = scored.first()?;
         let lease_ref = LeaseRef(client, target, udp);
-        let active_lease = state
-            .leases
-            .get(&lease_ref as &dyn LeaseLookup)
-            .is_some_and(|l| now.duration_since(l.used) < idle);
-        if !active_lease {
-            state.new_leases = state.new_leases.wrapping_add(1);
-            if t.explore_ratio > 0.0
-                && state
-                    .new_leases
-                    .is_multiple_of((1.0 / t.explore_ratio).round().max(1.0) as u64)
-            {
-                chosen = scored
-                    .iter()
-                    .min_by(|a, b| {
-                        let na = a.2.map_or(0.0, |(_, n)| n);
-                        let nb = b.2.map_or(0.0, |(_, n)| n);
-                        na.total_cmp(&nb)
-                    })
-                    .map_or(chosen, |&(i, _, _)| i);
-            }
-        }
-        // 租约路径在 failure-window 内有可归因失败（承载或本目标）时，新连接暂时绕开它，
-        // 但不改写租约：偶发失败不让出口漂移，持续失败经评分与确认门迁移（OrynCore#52）。
         let window = Duration::from_secs(t.failure_window_secs);
         let recent = |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < window);
-        let held_suspended = state
-            .leases
-            .get(&lease_ref as &dyn LeaseLookup)
-            .filter(|l| now.duration_since(l.used) < idle)
-            .is_some_and(|l| {
-                let p = &l.path;
-                state
-                    .paths
-                    .get(p)
-                    .is_some_and(|ph| ph.failures > 0 && recent(ph.last_failure))
-                    || state
-                        .targets
-                        .get(&TargetRef(target, udp, &p.0, p.1) as &dyn TargetLookup)
-                        .is_some_and(|e| recent(e.last_failure))
-            });
-        let mut bypass = false;
-        if let Some(lease) = state.leases.get_mut(&lease_ref as &dyn LeaseLookup) {
-            if now.duration_since(lease.used) < idle {
-                if let Some(&(current, score, _)) = scored.iter().find(|&&(i, _, _)| {
-                    let c = &self.candidates[i];
-                    lease.path.0 == c.node && lease.path.1 == c.family
-                }) {
-                    if now.duration_since(lease.created) < Duration::from_secs(t.min_hold_secs)
-                        || best <= score * (1.0 + t.switch_margin)
-                    {
-                        chosen = current;
-                        lease.confirmations = 0;
+        let path_suspended = |state: &State, node: &str, family: Family, is_udp: bool| {
+            state
+                .paths
+                .get(&PathRef(node, family) as &dyn PathLookup)
+                .is_some_and(|ph| ph.failures > 0 && recent(ph.last_failure))
+                || state
+                    .targets
+                    .get(&TargetRef(target, is_udp, node, family) as &dyn TargetLookup)
+                    .is_some_and(|e| recent(e.last_failure))
+        };
+        // 同客户端、同目标已有活跃 TCP 租约时，UDP（如 HTTP/3 / QUIC）在对应节点支持 UDP、
+        // 通过熔断与可靠性门槛且自身无近期 UDP 失败的前提下跟随该节点，并随 TCP 租约同步切换；
+        // TCP 租约在 failure-window 内被旁路时，UDP 同样暂时避开该节点且不改写租约。
+        let tcp_follow = if udp {
+            state
+                .leases
+                .get(&LeaseRef(client, target, false) as &dyn LeaseLookup)
+                .filter(|l| now.duration_since(l.used) < idle)
+                .and_then(|tcp_lease| {
+                    let tcp_node = tcp_lease.path.0.as_str();
+                    if path_suspended(&state, tcp_node, tcp_lease.path.1, false) {
+                        scored
+                            .iter()
+                            .find(|&&(i, _, _)| self.candidates[i].node != tcp_node)
+                            .map(|&(i, _, _)| (i, true))
                     } else {
-                        let c = &self.candidates[chosen];
-                        if now.duration_since(lease.evaluated) >= Duration::from_secs(10) {
-                            let same = lease
-                                .challenger
-                                .as_ref()
-                                .is_some_and(|ch| ch.0 == c.node && ch.1 == c.family);
-                            lease.confirmations = if same { lease.confirmations + 1 } else { 1 };
-                            if !same {
-                                lease.challenger = Some(PathKey(c.node.clone(), c.family));
-                            }
-                            lease.evaluated = now;
-                        }
-                        if lease.confirmations < t.switch_confirmations {
-                            chosen = current;
-                        }
+                        scored
+                            .iter()
+                            .find(|&&(i, _, _)| {
+                                let c = &self.candidates[i];
+                                c.node == tcp_node
+                                    && !path_suspended(&state, &c.node, c.family, true)
+                            })
+                            .map(|&(i, _, _)| (i, false))
                     }
+                })
+        } else {
+            None
+        };
+        let mut bypass = false;
+        if let Some((followed, is_bypass)) = tcp_follow {
+            chosen = followed;
+            bypass = is_bypass;
+            if let Some(lease) = state.leases.get_mut(&lease_ref as &dyn LeaseLookup) {
+                if now.duration_since(lease.used) < idle {
                     lease.used = now;
-                    if chosen == current && held_suspended {
-                        if let Some(&(other, _, _)) = scored.iter().find(|&&(i, _, _)| {
-                            let c = &self.candidates[i];
-                            lease.path.0 != c.node || lease.path.1 != c.family
-                        }) {
-                            chosen = other;
-                            bypass = true;
+                    lease.confirmations = 0;
+                }
+            }
+        } else {
+            let active_lease = state
+                .leases
+                .get(&lease_ref as &dyn LeaseLookup)
+                .is_some_and(|l| now.duration_since(l.used) < idle);
+            if !active_lease {
+                state.new_leases = state.new_leases.wrapping_add(1);
+                if t.explore_ratio > 0.0
+                    && state
+                        .new_leases
+                        .is_multiple_of((1.0 / t.explore_ratio).round().max(1.0) as u64)
+                {
+                    chosen = scored
+                        .iter()
+                        .min_by(|a, b| {
+                            let na = a.2.map_or(0.0, |(_, n)| n);
+                            let nb = b.2.map_or(0.0, |(_, n)| n);
+                            na.total_cmp(&nb)
+                        })
+                        .map_or(chosen, |&(i, _, _)| i);
+                }
+            }
+            // 租约路径在 failure-window 内有可归因失败（承载或本目标）时，新连接暂时绕开它，
+            // 但不改写租约：偶发失败不让出口漂移，持续失败经评分与确认门迁移（OrynCore#52）。
+            let held_suspended = state
+                .leases
+                .get(&lease_ref as &dyn LeaseLookup)
+                .filter(|l| now.duration_since(l.used) < idle)
+                .is_some_and(|l| path_suspended(&state, &l.path.0, l.path.1, udp));
+            if let Some(lease) = state.leases.get_mut(&lease_ref as &dyn LeaseLookup) {
+                if now.duration_since(lease.used) < idle {
+                    if let Some(&(current, score, _)) = scored.iter().find(|&&(i, _, _)| {
+                        let c = &self.candidates[i];
+                        lease.path.0 == c.node && lease.path.1 == c.family
+                    }) {
+                        if now.duration_since(lease.created) < Duration::from_secs(t.min_hold_secs)
+                            || best <= score * (1.0 + t.switch_margin)
+                        {
+                            chosen = current;
+                            lease.confirmations = 0;
+                        } else {
+                            let c = &self.candidates[chosen];
+                            if now.duration_since(lease.evaluated) >= Duration::from_secs(10) {
+                                let same = lease
+                                    .challenger
+                                    .as_ref()
+                                    .is_some_and(|ch| ch.0 == c.node && ch.1 == c.family);
+                                lease.confirmations =
+                                    if same { lease.confirmations + 1 } else { 1 };
+                                if !same {
+                                    lease.challenger = Some(PathKey(c.node.clone(), c.family));
+                                }
+                                lease.evaluated = now;
+                            }
+                            if lease.confirmations < t.switch_confirmations {
+                                chosen = current;
+                            }
+                        }
+                        lease.used = now;
+                        if chosen == current && held_suspended {
+                            if let Some(&(other, _, _)) = scored.iter().find(|&&(i, _, _)| {
+                                let c = &self.candidates[i];
+                                lease.path.0 != c.node || lease.path.1 != c.family
+                            }) {
+                                chosen = other;
+                                bypass = true;
+                            }
                         }
                     }
                 }
@@ -2724,6 +2923,601 @@ mod tests {
         assert_eq!(smart.most_used_tag().as_deref(), Some("c"));
         smart.on_network_changed();
         assert_eq!(smart.most_used_tag(), None);
+    }
+
+    #[test]
+    fn smart_google_domains_share_single_site_key_and_reject_false_positives() {
+        let tuning = SmartTuning {
+            site_prior: true,
+            ..SmartTuning::default()
+        };
+        let smart = Arc::new(Smart {
+            resolver: None,
+            candidates: nodes(vec![("a", mock("a")), ("b", mock("b"))])
+                .candidates
+                .clone(),
+            spec: SmartSpec {
+                tuning,
+                ..SmartSpec::default()
+            },
+            state: Arc::new(Mutex::new(State {
+                tuning,
+                ..State::default()
+            })),
+        });
+        let dom = |h: &str| TargetAddr::Domain(h.into(), 443);
+
+        for host in [
+            // Google 核心与全部国家/地区域名模式
+            "google.com",
+            "www.google.com",
+            "WWW.GOOGLE.COM.",
+            "accounts.google.com",
+            "mail.google.com",
+            "play.google.com",
+            "google.co.jp",
+            "www.google.co.jp",
+            "accounts.google.com.hk",
+            "www.google.com.tw",
+            "www.google.com.sg",
+            "www.google.co.uk",
+            "www.google.de",
+            "www.google.fr",
+            "www.google.cn",
+            "www.google.cat",
+            "www.google.com.br",
+            "www.google.com.au",
+            "www.google.co.kr",
+            "www.google.co.in",
+            "www.google.ne.jp",
+            "www.google.off.ai",
+            "google.org",
+            "google.net",
+            "google.dev",
+            "google.google.co.jp",
+            "sub.google.com.co",
+            // Google 品牌顶级域
+            "dns.google",
+            "ai.google",
+            "labs.google",
+            "about.google",
+            "pki.goog",
+            "translate.goog",
+            "goo.gle",
+            "forms.gle",
+            "m.youtube",
+            // YouTube 与视频播放域
+            "youtube.com",
+            "www.youtube.com",
+            "m.youtube.com",
+            "music.youtube.com",
+            "accounts.youtube.com",
+            "www.youtube.co.jp",
+            "www.youtube.co.uk",
+            "youtube.de",
+            "youtube.com.hk",
+            "youtu.be",
+            "yt.be",
+            "i.ytimg.com",
+            "rr1---sn-o097znzk.googlevideo.com",
+            "manifest.googlevideo.com",
+            "www.youtube-nocookie.com",
+            "www.youtubeeducation.com",
+            "www.youtubekids.com",
+            "www.youtubegaming.com",
+            "withyoutube.com",
+            "yt3.ggpht.com",
+            "redirector.gvt1.com",
+            "gcp.gvt2.com",
+            "r1.gvt3.com",
+            // reCAPTCHA、登录、API 与静态资源域
+            "recaptcha.net",
+            "www.recaptcha.net",
+            "www.gstatic.com",
+            "fonts.gstatic.com",
+            "gstatic.cn",
+            "youtubei.googleapis.com",
+            "jnn-pa.googleapis.com",
+            "oauth2.googleapis.com",
+            "recaptchaenterprise.googleapis.com",
+            "fonts.googleapis.cn",
+            "lh3.googleusercontent.com",
+            "gmail.com",
+            "googlemail.com",
+            "g.co",
+            "goo.gl",
+            "g.page",
+            "withgoogle.com",
+            "googlezip.net",
+            "googlesource.com",
+            "googleblog.com",
+            "developer.android.com",
+            "www.chrome.com",
+        ] {
+            let target = dom(host);
+            assert_eq!(
+                smart.target_key(&target),
+                "site:google",
+                "expected site:google for {host}"
+            );
+            assert_eq!(
+                smart.site_key(&target),
+                None,
+                "builtin site should not add duplicate site_prior for {host}"
+            );
+        }
+
+        // explain 同样将各 Google / YouTube / reCAPTCHA 域名映射到 site:google
+        for host in [
+            "www.google.co.jp",
+            "accounts.google.com",
+            "www.recaptcha.net",
+            "www.youtube.com",
+            "rr2---sn-abc.googlevideo.com",
+        ] {
+            assert_eq!(
+                smart.explain(&dom(host), Network::Tcp)["target"],
+                "site:google",
+                "explain target mismatch for {host}"
+            );
+        }
+
+        // 非 Google、私有后缀、伪造域名以及刻意排除的广告/第三方托管域不得归入 site:google
+        for host in [
+            "example.com",
+            "apple.com",
+            "google.github.io",
+            "google.pages.dev",
+            "google.vercel.app",
+            "youtube.github.io",
+            "google.com.evil.com",
+            "www.google.co.uk.attacker.com",
+            "notgoogle.com",
+            "evil-google.com",
+            "myyoutube.com",
+            "mygooglevideo.com",
+            "fakerecaptcha.net",
+            "google",
+            "youtube",
+            ".google",
+            "google.12",
+            "google..com",
+            "doubleclick.net",
+            "googleads.g.doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "google-analytics.com",
+            "googletagmanager.com",
+            "my-app.appspot.com",
+            "my-app.web.app",
+            "my-app.firebaseapp.com",
+            "my-svc.run.app",
+            "my-blog.blogspot.com",
+        ] {
+            assert_ne!(
+                smart.target_key(&dom(host)),
+                "site:google",
+                "unexpected site:google match for {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_google_domains_share_policy_and_switch_synchronously() {
+        // 提高探索比例以验证：首条租约建立后，Google 全家桶命中同一租约不会因新会话探索分裂。
+        let tuning = SmartTuning {
+            explore_ratio: 0.2,
+            ..SmartTuning::default()
+        };
+        let smart = Arc::new(Smart {
+            resolver: None,
+            candidates: nodes(vec![("a", mock("a")), ("b", mock("b"))])
+                .candidates
+                .clone(),
+            spec: SmartSpec {
+                tuning,
+                ..SmartSpec::default()
+            },
+            state: Arc::new(Mutex::new(State {
+                tuning,
+                ..State::default()
+            })),
+        });
+        let domains = [
+            "accounts.google.com",
+            "www.google.com",
+            "www.google.co.jp",
+            "www.google.com.hk",
+            "www.recaptcha.net",
+            "www.gstatic.com",
+            "www.youtube.com",
+            "youtubei.googleapis.com",
+            "i.ytimg.com",
+            "rr1---sn-o097znzk.googlevideo.com",
+        ];
+        let dom = |h: &str| TargetAddr::Domain(h.into(), 443);
+
+        // 冷启动所有 Google / YouTube / reCAPTCHA 域名共享同一策略与同一条租约
+        let initial = smart.pick(&meta(&dom(domains[0]))).unwrap().tag().to_string();
+        for _ in 0..3 {
+            for host in domains {
+                assert_eq!(
+                    smart.pick(&meta(&dom(host))).unwrap().tag(),
+                    initial,
+                    "{host} must share initial policy"
+                );
+            }
+        }
+        assert_eq!(smart.state.lock().unwrap().leases.len(), 1);
+
+        let other = if initial == "a" { "b" } else { "a" };
+        let gkey = |node: &str| {
+            TargetKey(
+                digest(&[0; 16], "site:google"),
+                false,
+                PathKey(node.into(), Family::V4),
+            )
+        };
+        let lease_key = LeaseKey(
+            IpAddr::from([0, 0, 0, 0]),
+            digest(&[0; 16], "site:google"),
+            false,
+        );
+        // 让另一节点在 site:google 上显著领先，并越过 min-hold 期
+        {
+            let mut s = smart.state.lock().unwrap();
+            let t = s.tuning;
+            let now = Instant::now();
+            for _ in 0..40 {
+                s.targets
+                    .entry(gkey(&initial))
+                    .or_default()
+                    .record(true, Some(900.0), now, &t);
+                s.targets
+                    .entry(gkey(other))
+                    .or_default()
+                    .record(true, Some(30.0), now, &t);
+            }
+            let l = s.leases.get_mut(&lease_key).unwrap();
+            l.created = now.checked_sub(Duration::from_secs(300)).unwrap();
+            l.evaluated = now.checked_sub(Duration::from_secs(20)).unwrap();
+        }
+        // 前 2 次评估确认未达阈值（3 次）：所有域名继续共同停留在原策略
+        for step in 0..2 {
+            assert_eq!(
+                smart.pick(&meta(&dom("www.google.co.jp"))).unwrap().tag(),
+                initial,
+                "confirmation {step} should hold"
+            );
+            for host in domains {
+                assert_eq!(smart.pick(&meta(&dom(host))).unwrap().tag(), initial);
+            }
+            let mut s = smart.state.lock().unwrap();
+            let l = s.leases.get_mut(&lease_key).unwrap();
+            l.evaluated = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+        }
+        // 第 3 次确认触发切换：所有 Google / reCAPTCHA / YouTube 域名同步切到新策略
+        assert_eq!(
+            smart.pick(&meta(&dom("www.google.co.jp"))).unwrap().tag(),
+            other
+        );
+        for host in domains {
+            assert_eq!(
+                smart.pick(&meta(&dom(host))).unwrap().tag(),
+                other,
+                "{host} must switch synchronously"
+            );
+        }
+        assert_eq!(smart.state.lock().unwrap().leases.len(), 1);
+
+        // failure-window 内偶发失败：全部域名同步旁路，窗口过后同步回原租约
+        {
+            let mut s = smart.state.lock().unwrap();
+            let t = s.tuning;
+            s.targets
+                .entry(gkey(other))
+                .or_default()
+                .record(false, None, Instant::now(), &t);
+        }
+        for host in domains {
+            assert_eq!(
+                smart.pick(&meta(&dom(host))).unwrap().tag(),
+                initial,
+                "{host} must bypass synchronously"
+            );
+        }
+        {
+            let mut s = smart.state.lock().unwrap();
+            let past = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            s.targets.get_mut(&gkey(other)).unwrap().last_failure = Some(past);
+        }
+        for host in domains {
+            assert_eq!(smart.pick(&meta(&dom(host))).unwrap().tag(), other);
+        }
+
+        // 当前节点熔断时全部域名立即同步切换
+        {
+            let mut s = smart.state.lock().unwrap();
+            let t = s.tuning;
+            let p = s
+                .paths
+                .entry(PathKey(other.into(), Family::V4))
+                .or_default();
+            for _ in 0..t.consecutive_failures {
+                p.record(false, None, Instant::now(), &t);
+            }
+        }
+        for host in domains {
+            assert_eq!(
+                smart.pick(&meta(&dom(host))).unwrap().tag(),
+                initial,
+                "{host} must switch immediately on circuit open"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_custom_service_overrides_builtin_google_site() {
+        let mut spec = SmartSpec::default();
+        spec.services.push((
+            "yt_only".into(),
+            vec!["*.youtube.com".into(), "*.googlevideo.com".into()],
+        ));
+        let smart = Arc::new(Smart {
+            resolver: None,
+            candidates: nodes(vec![("a", mock("a"))]).candidates.clone(),
+            spec,
+            state: Arc::new(Mutex::new(State::default())),
+        });
+        let dom = |h: &str| TargetAddr::Domain(h.into(), 443);
+        assert_eq!(smart.target_key(&dom("www.youtube.com")), "service:yt_only");
+        assert_eq!(
+            smart.target_key(&dom("rr1---sn-a.googlevideo.com")),
+            "service:yt_only"
+        );
+        assert_eq!(smart.target_key(&dom("www.google.com")), "site:google");
+        assert_eq!(smart.target_key(&dom("www.google.co.jp")), "site:google");
+        assert_eq!(smart.target_key(&dom("www.recaptcha.net")), "site:google");
+    }
+
+    #[test]
+    fn smart_google_local_dual_stack_and_tcp_udp_stay_aligned() {
+        let make_smart = |fast_udp: bool| {
+            let candidates = vec![
+                Candidate {
+                    node: "slow".into(),
+                    family: Family::V4,
+                    outbound: mock("slow"),
+                    factor: 1.0,
+                    tcp_only: true,
+                    server: None,
+                    udp_only: false,
+                    supports_udp: false,
+                },
+                Candidate {
+                    node: "slow".into(),
+                    family: Family::Unknown,
+                    outbound: mock("slow"),
+                    factor: 1.0,
+                    tcp_only: false,
+                    server: None,
+                    udp_only: true,
+                    supports_udp: true,
+                },
+                Candidate {
+                    node: "fast".into(),
+                    family: Family::V4,
+                    outbound: mock("fast"),
+                    factor: 1.0,
+                    tcp_only: true,
+                    server: None,
+                    udp_only: false,
+                    supports_udp: false,
+                },
+                Candidate {
+                    node: "fast".into(),
+                    family: Family::Unknown,
+                    outbound: mock("fast"),
+                    factor: 1.0,
+                    tcp_only: false,
+                    server: None,
+                    udp_only: true,
+                    supports_udp: fast_udp,
+                },
+            ];
+            let smart = Arc::new(Smart {
+                resolver: None,
+                candidates,
+                spec: SmartSpec::default(),
+                state: Arc::new(Mutex::new(State::default())),
+            });
+            // 仅给 TCP 写延迟证据：UDP 侧两节点完全并列（默认按配置顺序会落到 slow）
+            {
+                let mut s = smart.state.lock().unwrap();
+                let t = s.tuning;
+                let now = Instant::now();
+                let key = |node: &str| {
+                    TargetKey(
+                        digest(&[0; 16], "site:google"),
+                        false,
+                        PathKey(node.into(), Family::V4),
+                    )
+                };
+                for _ in 0..30 {
+                    s.targets
+                        .entry(key("slow"))
+                        .or_default()
+                        .record(true, Some(900.0), now, &t);
+                    s.targets
+                        .entry(key("fast"))
+                        .or_default()
+                        .record(true, Some(30.0), now, &t);
+                }
+            }
+            smart
+        };
+        let dom = |h: &str| TargetAddr::Domain(h.into(), 443);
+        let pick_with = |s: &Arc<Smart>, src: &str, host: &str, net: Network| {
+            let target = dom(host);
+            s.pick(&PickMeta {
+                source: Some(src.parse().unwrap()),
+                target: &target,
+                network: net,
+            })
+            .unwrap()
+            .tag()
+            .to_string()
+        };
+
+        let smart = make_smart(true);
+        // 本机 IPv4 TUN / IPv6 TUN / IPv4 loopback / IPv6 loopback 共享同一份 TCP 租约
+        assert_eq!(
+            pick_with(&smart, "198.18.0.1:50000", "www.youtube.com", Network::Tcp),
+            "fast"
+        );
+        assert_eq!(
+            pick_with(
+                &smart,
+                "[fd00:6f72:796e::1]:50001",
+                "accounts.google.com",
+                Network::Tcp
+            ),
+            "fast"
+        );
+        assert_eq!(
+            pick_with(&smart, "127.0.0.1:50002", "www.recaptcha.net", Network::Tcp),
+            "fast"
+        );
+        assert_eq!(
+            pick_with(&smart, "[::1]:50003", "www.google.co.jp", Network::Tcp),
+            "fast"
+        );
+        assert_eq!(smart.state.lock().unwrap().leases.len(), 1);
+
+        // QUIC / UDP（googlevideo.com）自动跟随本机活跃 TCP 租约到 fast，而非并列落到 slow
+        assert_eq!(
+            pick_with(
+                &smart,
+                "198.18.0.1:50004",
+                "rr1---sn-xxx.googlevideo.com",
+                Network::Udp
+            ),
+            "fast"
+        );
+        assert_eq!(
+            pick_with(
+                &smart,
+                "[fd00:6f72:796e::1]:50005",
+                "www.youtube.com",
+                Network::Udp
+            ),
+            "fast"
+        );
+        assert_eq!(smart.state.lock().unwrap().leases.len(), 2);
+
+        // TCP 租约在 failure-window 内被旁路时，UDP 同样暂时避开失败节点且不改写租约
+        {
+            let mut s = smart.state.lock().unwrap();
+            let t = s.tuning;
+            let k = TargetKey(
+                digest(&[0; 16], "site:google"),
+                false,
+                PathKey("fast".into(), Family::V4),
+            );
+            s.targets
+                .entry(k)
+                .or_default()
+                .record(false, None, Instant::now(), &t);
+        }
+        assert_eq!(
+            pick_with(&smart, "198.18.0.1:50006", "www.youtube.com", Network::Tcp),
+            "slow"
+        );
+        assert_eq!(
+            pick_with(
+                &smart,
+                "198.18.0.1:50007",
+                "rr1---sn-xxx.googlevideo.com",
+                Network::Udp
+            ),
+            "slow"
+        );
+        {
+            let mut s = smart.state.lock().unwrap();
+            let k = TargetKey(
+                digest(&[0; 16], "site:google"),
+                false,
+                PathKey("fast".into(), Family::V4),
+            );
+            s.targets.get_mut(&k).unwrap().last_failure =
+                Instant::now().checked_sub(Duration::from_secs(60));
+        }
+        assert_eq!(
+            pick_with(
+                &smart,
+                "198.18.0.1:50008",
+                "rr1---sn-xxx.googlevideo.com",
+                Network::Udp
+            ),
+            "fast"
+        );
+
+        // TCP 路径熔断切到 slow 后，UDP 立即同步切到 slow
+        {
+            let mut s = smart.state.lock().unwrap();
+            let t = s.tuning;
+            let p = s
+                .paths
+                .entry(PathKey("fast".into(), Family::V4))
+                .or_default();
+            for _ in 0..t.consecutive_failures {
+                p.record(false, None, Instant::now(), &t);
+            }
+        }
+        assert_eq!(
+            pick_with(&smart, "198.18.0.1:50009", "www.google.com", Network::Tcp),
+            "slow"
+        );
+        assert_eq!(
+            pick_with(
+                &smart,
+                "198.18.0.1:50010",
+                "rr2---sn-yyy.googlevideo.com",
+                Network::Udp
+            ),
+            "slow"
+        );
+
+        // TCP 租约节点不支持 UDP 时，UDP 正常回落到支持 UDP 的候选节点
+        let no_udp_fast = make_smart(false);
+        assert_eq!(
+            pick_with(
+                &no_udp_fast,
+                "198.18.0.1:50011",
+                "www.youtube.com",
+                Network::Tcp
+            ),
+            "fast"
+        );
+        assert_eq!(
+            pick_with(
+                &no_udp_fast,
+                "198.18.0.1:50012",
+                "rr1---sn-xxx.googlevideo.com",
+                Network::Udp
+            ),
+            "slow"
+        );
+
+        // 局域网不同客户端 IP 仍保持独立租约；IPv4-mapped IPv6 与对应 IPv4 归一化为同一客户端
+        assert_eq!(
+            lease_client(Some("[::ffff:192.168.1.10]:1234".parse().unwrap())),
+            "192.168.1.10".parse::<IpAddr>().unwrap()
+        );
+        assert_ne!(
+            lease_client(Some("192.168.1.10:1234".parse().unwrap())),
+            lease_client(Some("192.168.1.20:1234".parse().unwrap()))
+        );
     }
 }
 
