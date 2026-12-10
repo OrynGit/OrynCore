@@ -740,7 +740,8 @@ impl Smart {
         };
         // 同客户端、同目标已有活跃 TCP 租约时，UDP（如 HTTP/3 / QUIC）在对应节点支持 UDP、
         // 通过熔断与可靠性门槛且自身无近期 UDP 失败的前提下跟随该节点，并随 TCP 租约同步切换；
-        // TCP 租约在 failure-window 内被旁路时，UDP 同样暂时避开该节点且不改写租约。
+        // TCP 租约路径熔断（即使已过 failure-window，尚无新 TCP 请求刷新租约）或处于 failure-window
+        // 旁路时，UDP 同样避开该节点（优先选无近期 UDP 失败的候选；熔断允许立即迁移，瞬时旁路不改写租约）。
         let tcp_follow = if udp {
             state
                 .leases
@@ -748,11 +749,25 @@ impl Smart {
                 .filter(|l| now.duration_since(l.used) < idle)
                 .and_then(|tcp_lease| {
                     let tcp_node = tcp_lease.path.0.as_str();
-                    if path_suspended(&state, tcp_node, tcp_lease.path.1, false) {
+                    let tcp_open = state
+                        .paths
+                        .get(&tcp_lease.path)
+                        .is_some_and(|ph| !ph.eligible(now));
+                    let tcp_suspended = path_suspended(&state, tcp_node, tcp_lease.path.1, false);
+                    if tcp_open || tcp_suspended {
                         scored
                             .iter()
-                            .find(|&&(i, _, _)| self.candidates[i].node != tcp_node)
-                            .map(|&(i, _, _)| (i, true))
+                            .find(|&&(i, _, _)| {
+                                let c = &self.candidates[i];
+                                c.node != tcp_node
+                                    && !path_suspended(&state, &c.node, c.family, true)
+                            })
+                            .or_else(|| {
+                                scored
+                                    .iter()
+                                    .find(|&&(i, _, _)| self.candidates[i].node != tcp_node)
+                            })
+                            .map(|&(i, _, _)| (i, !tcp_open))
                     } else {
                         scored
                             .iter()
@@ -3518,6 +3533,120 @@ mod tests {
             lease_client(Some("192.168.1.10:1234".parse().unwrap())),
             lease_client(Some("192.168.1.20:1234".parse().unwrap()))
         );
+    }
+
+    #[test]
+    fn smart_udp_avoids_stale_open_tcp_lease_and_udp_suspended_fallback() {
+        let make_three = || {
+            let mut candidates = Vec::new();
+            for name in ["a", "b", "c"] {
+                candidates.push(Candidate {
+                    node: name.into(),
+                    family: Family::V4,
+                    outbound: mock(name),
+                    factor: 1.0,
+                    tcp_only: true,
+                    server: None,
+                    udp_only: false,
+                    supports_udp: false,
+                });
+                candidates.push(Candidate {
+                    node: name.into(),
+                    family: Family::Unknown,
+                    outbound: mock(name),
+                    factor: 1.0,
+                    tcp_only: false,
+                    server: None,
+                    udp_only: true,
+                    supports_udp: true,
+                });
+            }
+            Arc::new(Smart {
+                resolver: None,
+                candidates,
+                spec: SmartSpec::default(),
+                state: Arc::new(Mutex::new(State::default())),
+            })
+        };
+        let dom = |h: &str| TargetAddr::Domain(h.into(), 443);
+        let pick_net = |s: &Arc<Smart>, host: &str, net: Network| {
+            let t = dom(host);
+            s.pick(&PickMeta {
+                source: Some("198.18.0.1:51000".parse().unwrap()),
+                target: &t,
+                network: net,
+            })
+            .unwrap()
+            .tag()
+            .to_string()
+        };
+
+        // 场景 1：TCP 租约路径熔断且已超过 failure-window（但冷却仍未结束，且尚无新 TCP 请求改写租约），
+        // UDP 不得被陈旧 TCP 租约钉在已熔断节点 a 上，应直接迁移到 b。
+        let s1 = make_three();
+        assert_eq!(pick_net(&s1, "www.youtube.com", Network::Tcp), "a");
+        assert_eq!(
+            pick_net(&s1, "rr1---sn-x.googlevideo.com", Network::Udp),
+            "a"
+        );
+        {
+            let mut s = s1.state.lock().unwrap();
+            let t = s.tuning;
+            let now = Instant::now();
+            let p = s.paths.entry(PathKey("a".into(), Family::V4)).or_default();
+            for _ in 0..t.consecutive_failures {
+                p.record(false, None, now, &t);
+            }
+            // 模拟已过 failure-window（30s），但 open_until 冷却仍在（例如退避到 120s）
+            p.last_failure = now.checked_sub(Duration::from_secs(60));
+            p.open_until = Some(now + Duration::from_secs(120));
+        }
+        assert_eq!(
+            pick_net(&s1, "rr1---sn-x.googlevideo.com", Network::Udp),
+            "b"
+        );
+        // 熔断迁移应立即更新 UDP 租约到 b
+        let udp_lease_key = LeaseKey(
+            IpAddr::from([0, 0, 0, 0]),
+            digest(&[0; 16], "site:google"),
+            true,
+        );
+        assert_eq!(s1.state.lock().unwrap().leases[&udp_lease_key].path.0, "b");
+
+        // 场景 2：TCP 租约 a 处于瞬时 failure-window 旁路，且备选 b 在 UDP 上也有近期失败，
+        // UDP 旁路应跳过 b 选择健康的 c，且不改写原 UDP 租约。
+        let s2 = make_three();
+        assert_eq!(pick_net(&s2, "www.youtube.com", Network::Tcp), "a");
+        assert_eq!(
+            pick_net(&s2, "rr1---sn-x.googlevideo.com", Network::Udp),
+            "a"
+        );
+        {
+            let mut s = s2.state.lock().unwrap();
+            let t = s.tuning;
+            let now = Instant::now();
+            s.targets
+                .entry(TargetKey(
+                    digest(&[0; 16], "site:google"),
+                    false,
+                    PathKey("a".into(), Family::V4),
+                ))
+                .or_default()
+                .record(false, None, now, &t);
+            s.targets
+                .entry(TargetKey(
+                    digest(&[0; 16], "site:google"),
+                    true,
+                    PathKey("b".into(), Family::Unknown),
+                ))
+                .or_default()
+                .record(false, None, now, &t);
+        }
+        assert_eq!(
+            pick_net(&s2, "rr1---sn-x.googlevideo.com", Network::Udp),
+            "c"
+        );
+        assert_eq!(s2.state.lock().unwrap().leases[&udp_lease_key].path.0, "a");
     }
 }
 
