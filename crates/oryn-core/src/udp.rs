@@ -479,12 +479,17 @@ async fn run_session_io(
         (Some(d), true) => TargetAddr::Domain(d.clone(), destination.port()),
         _ => TargetAddr::Ip(destination),
     };
+    let pick_domain = match (&target, &flow.domain) {
+        (TargetAddr::Ip(_), Some(d)) => Some(TargetAddr::Domain(d.clone(), destination.port())),
+        _ => None,
+    };
+    let pick_target = pick_domain.as_ref().unwrap_or(&target);
     let start = state.routing.outbounds[decision.outbound].clone();
     let resolved = resolve(
         &start,
         &PickMeta {
             source: Some(source),
-            target: &target,
+            target: pick_target,
             network: Network::Udp,
         },
     );
